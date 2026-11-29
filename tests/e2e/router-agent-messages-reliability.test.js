@@ -8,6 +8,7 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import { replaceFile } from "./support/platform.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   routerRegistry,
   routerSocketPath,
@@ -704,7 +705,7 @@ test("notice deliveries follow the same pending, re-send, ack, and new-launch ru
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "120" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(120) },
   });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");

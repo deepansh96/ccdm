@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   routerRegistry,
   routerSocketPath,
@@ -137,7 +139,7 @@ test("an open request appears with its ID, both conversations, opened_at, expire
     "gamma-thread-1": { type: 11, parentId: "gamma-channel", name: "inspector" },
   });
   writeThreadKey(workspace, "gamma-thread-1", "gamma-thread-secret-key");
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400) };
   await routerWithWebhooks(workspace, ["demo", "beta", "gamma"], { env });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -161,7 +163,7 @@ test("an open request appears with its ID, both conversations, opened_at, expire
     () => `beta req1: ${JSON.stringify(beta.events)}`,
   );
 
-  // Nested request from beta -> gamma thread (depth 2) with short timeout (2 min = 800ms).
+  // Nested request from beta -> gamma thread (depth 2) with short timeout (2 min = 800 ms; 3.2 s on Windows).
   const req2 = await beta.request("agent_request", {
     target: "gamma/gamma-thread-1",
     text: secretBody2,
@@ -232,7 +234,7 @@ test("an open request appears with its ID, both conversations, opened_at, expire
   await waitFor(
     () => beta.events.some((event) => event.event === "agent_message" && event.kind === "notice" && event.request_id === req2Id && event.outcome === "expired"),
     () => `beta expired notice for ${req2Id}: ${JSON.stringify(beta.events)}`,
-    6000,
+    agentScaledMs(6000),
   );
 
   const afterExpiry = await readStatus(workspace);
