@@ -582,6 +582,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
           send(connection.socket, { type: "event", event: "scope_changed", scope });
         }
       }
+      agentMessages.onRoutesRefreshed();
     },
     close() {
       keysWatcher?.close();

@@ -20,8 +20,31 @@ const INITIAL_RETRY_CAP_MS = 250;
 const MAX_RETRY_CAP_MS = 15000;
 const PEER_MARK_TAKEN = "📥";
 const PEER_MARK_NOT_ACCEPTED = "🚫";
+const PEER_MARK_UNKNOWN_TARGET = "❓";
+const PEER_MARK_AMBIGUOUS_TARGET = "🔀";
 const PEER_MARK_TARGET_OFFLINE = "💤";
+const PEER_MARK_TARGET_CLOSED = "🔒";
+const PEER_MARK_TEXT_TOO_LONG = "📏";
+const PEER_MARK_DEPTH_EXCEEDED = "🪜";
 const PEER_MARK_FAILED = "⚠️";
+
+const normalizeEmoji = emoji => emoji.replace(/[\ufe0e\ufe0f]/g, "");
+
+const PEER_REFUSAL_MARKS = new Map([
+  [normalizeEmoji(PEER_MARK_NOT_ACCEPTED), "not_accepted"],
+  [normalizeEmoji(PEER_MARK_UNKNOWN_TARGET), "unknown_target"],
+  [normalizeEmoji(PEER_MARK_AMBIGUOUS_TARGET), "ambiguous_target"],
+  [normalizeEmoji(PEER_MARK_TARGET_OFFLINE), "target_offline"],
+  [normalizeEmoji(PEER_MARK_TARGET_CLOSED), "target_closed"],
+  [normalizeEmoji(PEER_MARK_TEXT_TOO_LONG), "text_too_long"],
+  [normalizeEmoji(PEER_MARK_DEPTH_EXCEEDED), "depth_exceeded"],
+  [normalizeEmoji(PEER_MARK_FAILED), "request_failed"],
+]);
+
+function refusalCodeForPeerMark(emoji) {
+  if (typeof emoji !== "string" || !emoji) return null;
+  return PEER_REFUSAL_MARKS.get(normalizeEmoji(emoji)) ?? null;
+}
 
 function readMinuteMs(env = process.env) {
   const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
@@ -58,7 +81,9 @@ function createPeerChannel({ context, getTable = null, log }) {
   const assemblies = new Map();
   let handlers = {
     onRequest: null,
+    onRequestPart1: null,
     onReply: null,
+    onReaction: null,
     isKnownRequest: null,
     isKnownReply: null,
   };
@@ -232,7 +257,27 @@ function createPeerChannel({ context, getTable = null, log }) {
           return;
         }
 
+        const earlyHandled = await handlers.onRequestPart1?.({
+          peerChannelId: channelId,
+          fromMachine: senderPeerLabel,
+          toMachine: envelope.to_machine,
+          requestId: envelope.id,
+          part1MessageId: messageId,
+          part1TimestampMs,
+          part1Timestamp: new Date(part1TimestampMs).toISOString(),
+          from: envelope.from,
+          target: envelope.target,
+          depth: envelope.depth,
+          timeoutMinutes: envelope.timeout_minutes,
+          chars: envelope.chars,
+          parts: envelope.parts,
+        });
         const key = `${senderPeerLabel}:request:${envelope.id}`;
+        if (earlyHandled) {
+          assemblies.delete(key);
+          return;
+        }
+
         let entry = assemblies.get(key);
         if (!entry) {
           entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
@@ -361,9 +406,43 @@ function createPeerChannel({ context, getTable = null, log }) {
     return enqueueInbound(() => processInboundMessage(message));
   }
 
-  function handleReaction(_reaction, _user) {
-    // Swallowed in #420; peer marks are acted on from #422.
-    return enqueueInbound(() => {});
+  async function processInboundReaction(reaction, user) {
+    if (closed || !reaction || !user) return;
+    const table = getTable?.() ?? null;
+    if (!table?.peerChannelId || !table?.machineLabel) return;
+    const channelId = String(reaction.message?.channelId ?? reaction.message?.channel?.id ?? "");
+    if (channelId !== table.peerChannelId) return;
+
+    if (user.partial && typeof user.fetch === "function") {
+      try {
+        await user.fetch();
+      } catch {
+        // Proceed with the ID we already have; bot check below still guards trust.
+      }
+    }
+    if (user.bot !== true) return;
+
+    const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    const reactorPeerLabel = peerLabelForBot(table, user.id, ownBotId);
+    if (!reactorPeerLabel) return;
+
+    if (reaction.emoji?.id) return;
+    const emoji = reaction.emoji?.name;
+    if (typeof emoji !== "string" || !emoji) return;
+
+    const messageId = reaction.message?.id ? String(reaction.message.id) : "";
+    if (!messageId) return;
+
+    await handlers.onReaction?.({
+      peerChannelId: channelId,
+      fromMachine: reactorPeerLabel,
+      messageId,
+      emoji,
+    });
+  }
+
+  function handleReaction(reaction, user) {
+    return enqueueInbound(() => processInboundReaction(reaction, user));
   }
 
   function sleepTracked(ms) {
@@ -521,10 +600,16 @@ function createPeerChannel({ context, getTable = null, log }) {
 }
 
 module.exports = {
+  PEER_MARK_AMBIGUOUS_TARGET,
+  PEER_MARK_DEPTH_EXCEEDED,
   PEER_MARK_FAILED,
   PEER_MARK_NOT_ACCEPTED,
   PEER_MARK_TAKEN,
+  PEER_MARK_TARGET_CLOSED,
   PEER_MARK_TARGET_OFFLINE,
+  PEER_MARK_TEXT_TOO_LONG,
+  PEER_MARK_UNKNOWN_TARGET,
   createPeerChannel,
   isPermanentDiscordFailure,
+  refusalCodeForPeerMark,
 };
