@@ -860,6 +860,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     channelId,
     messages,
     existingParts = [],
+    allowedStates = new Set(["open"]),
     checkExpiryBeforeFirstAttempt = true,
     onPartPosted,
     onPart1Timestamp,
@@ -876,7 +877,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       let backoffMs = baseRetryMs;
       let attempted = false;
       for (;;) {
-        if (closed || exchange.state !== "open") {
+        if (closed || !allowedStates.has(exchange.state)) {
           return { ok: false, permanent: false, reason: "exchange closed" };
         }
         if ((checkExpiryBeforeFirstAttempt || attempted) && currentNowMs() >= exchange.expires_at_ms) {
@@ -915,7 +916,7 @@ function createPeerChannel({ context, getTable = null, log }) {
             };
           }
           const remainingMs = exchange.expires_at_ms - currentNowMs();
-          if (closed || exchange.state !== "open" || remainingMs <= 0) {
+          if (closed || !allowedStates.has(exchange.state) || remainingMs <= 0) {
             return { ok: false, permanent: false, expired: true, reason: error.message };
           }
           log?.(`peer_channel_post_retry id=${exchange.request_id} part=${index + 1}/${messages.length} error=${error.message}`);
@@ -925,7 +926,10 @@ function createPeerChannel({ context, getTable = null, log }) {
       }
     }
 
-    const lastPartTimestamp = timestamps[messages.length - 1] ?? null;
+    let lastPartTimestamp = timestamps[messages.length - 1] ?? null;
+    if (!lastPartTimestamp && messageIds[messages.length - 1]) {
+      lastPartTimestamp = await fetchMessageTimestamp(channelId, messageIds[messages.length - 1]);
+    }
     const lastPartTimestampMs = lastPartTimestamp ? Date.parse(lastPartTimestamp) : NaN;
     return {
       ok: true,
@@ -980,6 +984,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       channelId,
       messages,
       existingParts: exchange.peer_reply_post_parts ?? [],
+      allowedStates: new Set(["open", "replied"]),
       checkExpiryBeforeFirstAttempt: false,
       onPartPosted,
     });

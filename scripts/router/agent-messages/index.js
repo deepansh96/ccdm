@@ -264,6 +264,8 @@ function createAgentMessages({
   const seenPeerRequests = new Set();
   const seenPeerReplyMessageIds = new Set();
   const seenPeerReplies = new Set();
+  // Peer Channel marks already placed by this Router: `${channelId}:${messageId}:${normalizedEmoji}`.
+  const placedPeerMarks = new Set();
   // sending project -> timestamps (ms) of counted requests in the sliding window
   const rateTimestamps = new Map();
   // serialized [op, project, conversation_id, from_launch, idempotency_key] -> { at_ms, ok, result?, code?, message? }
@@ -338,6 +340,20 @@ function createAgentMessages({
     });
     try {
       await Promise.race([exchange.postReady, timedOut]);
+    } finally {
+      clearTrackedTimeout(timer);
+    }
+  }
+
+  async function waitForReplyReady(exchange, maxWaitMs) {
+    if (!exchange.replyReady) return;
+    const waitMs = Math.max(0, maxWaitMs);
+    let timer = null;
+    const timedOut = new Promise(resolve => {
+      timer = trackTimeout(resolve, waitMs);
+    });
+    try {
+      await Promise.race([exchange.replyReady, timedOut]);
     } finally {
       clearTrackedTimeout(timer);
     }
@@ -695,8 +711,8 @@ function createAgentMessages({
     }
   }
 
-  async function markExchangePost(exchange, side, postRef, emoji) {
-    const key = `${side}:${emoji}`;
+  async function markExchangePost(exchange, side, postRef, emoji, { kind = "request" } = {}) {
+    const key = kind === "reply" ? `reply:${side}:${emoji}` : `${side}:${emoji}`;
     if (exchange.marks.has(key)) return;
     const settled = await markPost(postRef.channel_id, postRef.message_id, emoji, exchange.request_id);
     if (!settled) return;
@@ -704,6 +720,7 @@ function createAgentMessages({
     await appendBestEffort({
       type: "mark",
       request_id: exchange.request_id,
+      ...(kind === "reply" ? { kind } : {}),
       side,
       emoji,
     });
@@ -836,7 +853,8 @@ function createAgentMessages({
     return Boolean(
       (exchange.sender_post && !exchange.marks.has(`sender:${emoji}`))
       || (exchange.receiver_post && !exchange.marks.has(`receiver:${emoji}`))
-      || (exchange.from?.machine && emoji === MARK_FAILED && exchange.peer_channel_id && exchange.peer_message_id && !exchange.marks.has(`peer:${PEER_MARK_FAILED}`)),
+      || (exchange.from?.machine && emoji === MARK_FAILED && exchange.reply_sender_post && !exchange.marks.has(`reply:sender:${emoji}`))
+      || (exchange.from?.machine && exchange.state === "failed" && emoji === MARK_FAILED && exchange.peer_channel_id && exchange.peer_message_id && !exchange.marks.has(`peer:${PEER_MARK_FAILED}`)),
     );
   }
 
@@ -848,10 +866,21 @@ function createAgentMessages({
     }
   }
 
+  async function markReplySide(exchange, side, emoji) {
+    if (closed) return;
+    const postRef = side === "sender" ? exchange.reply_sender_post : exchange.reply_receiver_post;
+    if (postRef) {
+      await markExchangePost(exchange, side, postRef, emoji, { kind: "reply" });
+    }
+  }
+
   async function markExpiredPosts(exchange) {
     if (closed) return;
     await markRequestSide(exchange, "sender", MARK_FAILED);
     await markRequestSide(exchange, "receiver", MARK_FAILED);
+    if (exchange.from?.machine && exchange.reply_sender_post) {
+      await markReplySide(exchange, "sender", MARK_FAILED);
+    }
   }
 
   async function markRepliedPosts(exchange) {
@@ -987,34 +1016,39 @@ function createAgentMessages({
   }
 
   async function expireRequest(exchange) {
-    if (closed) return;
-    await waitForPostReady(exchange, recoveryReadyWaitMs());
-    if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
-    if (exchange.to?.machine && exchange.peer_post_parts[0]?.message_id) {
-      const table = getTable?.() ?? null;
-      const peer = table?.peers?.get(exchange.to.machine) ?? null;
-      if (exchange.peer_channel_id && peer?.bot_user_id) {
-        await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
-          channelId: exchange.peer_channel_id,
-          part1MessageId: exchange.peer_post_parts[0].message_id,
-          requestId: exchange.request_id,
-          peerLabel: exchange.to.machine,
-          peerBotId: peer.bot_user_id,
-          shouldCheckMarks: () => !closed && exchange.state === "open" && !exchange.pending_fail_reason,
-        }));
-      }
+    if (closed || exchange.expiring) return;
+    exchange.expiring = true;
+    try {
+      await waitForPostReady(exchange, recoveryReadyWaitMs());
       if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
+      if (exchange.to?.machine && exchange.peer_post_parts[0]?.message_id) {
+        const table = getTable?.() ?? null;
+        const peer = table?.peers?.get(exchange.to.machine) ?? null;
+        if (exchange.peer_channel_id && peer?.bot_user_id) {
+          await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
+            channelId: exchange.peer_channel_id,
+            part1MessageId: exchange.peer_post_parts[0].message_id,
+            requestId: exchange.request_id,
+            peerLabel: exchange.to.machine,
+            peerBotId: peer.bot_user_id,
+            shouldCheckMarks: () => !closed && exchange.state === "open" && !exchange.pending_fail_reason,
+          }));
+        }
+        if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
+      }
+      if (usesDiscordClock(exchange) && activePeerChannel.discordNowMs() <= exchange.expires_at_ms) {
+        scheduleExpiry(exchange);
+        return;
+      }
+      const expired = await withExchangeLock(exchange, async () => {
+        if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return false;
+        return transitionToExpired(exchange, { bestEffort: true });
+      });
+      if (!expired) return;
+      await withDeadline(null, () => notifyExpired(exchange));
+    } finally {
+      exchange.expiring = false;
     }
-    if (usesDiscordClock(exchange) && activePeerChannel.discordNowMs() <= exchange.expires_at_ms) {
-      scheduleExpiry(exchange);
-      return;
-    }
-    const expired = await withExchangeLock(exchange, async () => {
-      if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return false;
-      return transitionToExpired(exchange, { bestEffort: true });
-    });
-    if (!expired) return;
-    await withDeadline(null, () => notifyExpired(exchange));
   }
 
   function scheduleExpiry(exchange, delayMs = null) {
@@ -1557,8 +1591,11 @@ function createAgentMessages({
   }
 
   async function markPeerPart1({ channelId, messageId, emoji, requestId, code = null }) {
+    const key = `${channelId}:${messageId}:${normalizeEmoji(emoji)}`;
+    if (placedPeerMarks.has(key)) return true;
     const settled = await activePeerChannel.markMessage(channelId, messageId, emoji, requestId);
     if (!settled) return false;
+    placedPeerMarks.add(key);
     await appendBestEffort({
       type: "peer_mark",
       request_id: requestId,
@@ -1955,6 +1992,7 @@ function createAgentMessages({
       peer_post_parts: [],
       peer_post_done: false,
       peer_reply_post_parts: [],
+      peer_reply_post_done: false,
       peer_state: null,
       text,
       ts: nowIso,
@@ -1972,6 +2010,7 @@ function createAgentMessages({
       reply_sender_post: null,
       reply_sender_post_chunks: [],
       reply_sender_post_done: false,
+      reply_sender_post_linked_url: null,
       reply_receiver_post: null,
       reply_receiver_post_chunks: [],
       reply_receiver_post_done: false,
@@ -1979,10 +2018,12 @@ function createAgentMessages({
       expired_at_ms: null,
       pending_fail_reason: null,
       fail_reason: null,
+      fail_code: null,
       fail_delivery_id: null,
       fail_at_ms: null,
       marks: new Set(),
       postReady: null,
+      replyReady: null,
       timer: null,
       fail_timer: null,
       lock: null,
@@ -2024,13 +2065,16 @@ function createAgentMessages({
     ts,
     requestPost,
     replyPost,
+    deliverReply = true,
   }) {
-    await markPeerPart1({
-      channelId: peerChannelId,
-      messageId: part1MessageId,
-      emoji: PEER_MARK_TAKEN,
-      requestId: exchange.request_id,
-    });
+    if (peerChannelId && part1MessageId) {
+      await markPeerPart1({
+        channelId: peerChannelId,
+        messageId: part1MessageId,
+        emoji: PEER_MARK_TAKEN,
+        requestId: exchange.request_id,
+      });
+    }
     if (closed) return;
 
     const replierUrl = replyPost?.channel_id && replyPost?.message_id
@@ -2058,7 +2102,9 @@ function createAgentMessages({
       });
     }
 
-    await deliverReplyAskerSide(exchange, { from, text, ts, post: asker.post });
+    if (deliverReply) {
+      await deliverReplyAskerSide(exchange, { from, text, ts, post: asker.post });
+    }
   }
 
   async function handleInboundPeerReply(inbound) {
@@ -2169,6 +2215,10 @@ function createAgentMessages({
       exchange.peer_state = "received";
       exchange.reply_delivery_id = replyDeliveryId;
       exchange.reply_info = { from, text, ts, contextPct: undefined };
+      exchange.peer_reply_channel_id = peerChannelId;
+      exchange.peer_reply_message_id = part1MessageId;
+      exchange.peer_reply_request_post = requestPost ?? null;
+      exchange.peer_reply_post = replyPost ?? null;
       recordSeenPeerReply({ fromMachine, requestId, messageIds: partMessageIds });
       accepted = { from, ts };
     });
@@ -2525,10 +2575,184 @@ function createAgentMessages({
     await runRecoveredRequestPublish(exchange);
   }
 
+  async function finishOutboundPeerReply(exchange, {
+    table,
+    guildId,
+    replierRoute,
+    from,
+    replyText,
+    ts,
+    contextPct,
+    fromLaunch,
+    idempotencyKey,
+  }) {
+    if (!activePeerChannel.hasClockSample()) {
+      await activePeerChannel.syncClock();
+    }
+    if (closed) return { ok: false, closed: true };
+
+    const ownMachine = table?.machineLabel ?? exchange.to_machine;
+    const replier = await withDeadline(null, () => postReplyReplierSide(exchange, {
+      guildId,
+      replierRoute,
+      from,
+      text: replyText,
+      contextPct,
+      linkChannelId: exchange.peer_channel_id,
+    }));
+    if (closed) return { ok: false, closed: true };
+
+    const peerResult = await withDeadline(null, () => activePeerChannel.postReply(exchange, {
+      from,
+      text: replyText,
+      requestPost: exchange.receiver_post,
+      replyPost: replier.post,
+      ownMachine,
+      onPartPosted: async ({ partIndex, partCount, messageId, timestamp }) => {
+        exchange.peer_reply_post_parts[partIndex] = { message_id: messageId, timestamp };
+        await appendBestEffort({
+          type: "peer_post_part",
+          request_id: exchange.request_id,
+          kind: "reply",
+          channel_id: exchange.peer_channel_id,
+          part_index: partIndex,
+          part_count: partCount,
+          message_id: messageId,
+          ...(timestamp ? { discord_timestamp: timestamp } : {}),
+        });
+      },
+    }));
+    if (closed) return { ok: false, closed: true };
+
+    const isLate = !peerResult.ok
+      ? Boolean(peerResult.expired)
+      : (!Number.isFinite(peerResult.lastPartTimestampMs) || peerResult.lastPartTimestampMs > exchange.expires_at_ms);
+
+    const cacheKey = fromLaunch && idempotencyKey
+      ? idempotencyKeyFromParts("agent_reply", from.project, from.conversation_id, fromLaunch, idempotencyKey)
+      : null;
+
+    if (isLate) {
+      if (exchange.state !== "expired") {
+        await transitionToExpired(exchange, { bestEffort: true });
+      }
+      await withDeadline(null, async () => {
+        await markRequestSide(exchange, "receiver", MARK_FAILED);
+        await markReplySide(exchange, "sender", MARK_FAILED);
+      });
+      const message = `request ${exchange.request_id} has expired`;
+      if (cacheKey) {
+        storeIdempotency(cacheKey, {
+          at_ms: Date.now(),
+          ok: false,
+          code: "request_expired",
+          message,
+        });
+      }
+      await recordRefusal({
+        op: "agent_reply", from, to: exchange.from, requestId: exchange.request_id,
+        code: "request_expired", message, fromLaunch, idempotencyKey,
+      }).catch(error => log?.(`peer_reply_refusal_ledger_failed id=${exchange.request_id} error=${error.message}`));
+      return { ok: false, code: "request_expired", message };
+    }
+
+    if (!peerResult.ok) {
+      const reason = peerResult.reason ?? "Peer Channel reply post failed";
+      if (exchange.state !== "failed") {
+        await transitionToFailed(exchange, reason, { bestEffort: true });
+      }
+      await withDeadline(null, async () => {
+        await markRequestSide(exchange, "receiver", MARK_FAILED);
+        await markReplySide(exchange, "sender", MARK_FAILED);
+      });
+      const message = `request ${exchange.request_id} failed: ${reason}`;
+      if (cacheKey) {
+        storeIdempotency(cacheKey, {
+          at_ms: Date.now(),
+          ok: false,
+          code: "request_failed",
+          message,
+        });
+      }
+      await recordRefusal({
+        op: "agent_reply", from, to: exchange.from, requestId: exchange.request_id,
+        code: "request_failed", message, fromLaunch, idempotencyKey,
+      }).catch(error => log?.(`peer_reply_refusal_ledger_failed id=${exchange.request_id} error=${error.message}`));
+      return { ok: false, code: "request_failed", message };
+    }
+
+    exchange.peer_reply_post_done = true;
+    exchange.state = "replied";
+    exchange.reply_info = {
+      from,
+      text: replyText,
+      ts,
+      contextPct,
+      from_launch: fromLaunch ?? exchange.reply_info?.from_launch ?? null,
+      idempotency_key: idempotencyKey ?? exchange.reply_info?.idempotency_key ?? null,
+    };
+
+    const result = peerReplyResult(exchange.request_id, exchange.from.machine);
+    if (cacheKey) {
+      storeIdempotency(cacheKey, {
+        at_ms: Date.now(),
+        ok: true,
+        result: { ...result },
+      });
+    }
+
+    await withDeadline(null, async () => {
+      await linkReplyReplierSide(exchange, {
+        from,
+        replierRoute,
+        replierPost: replier.post,
+        counterpartUrl: messageLink(guildId, peerResult.channel_id, peerResult.message_id),
+      });
+      await markRequestSide(exchange, "receiver", MARK_REPLIED);
+    });
+
+    log?.(`agent_reply id=${exchange.request_id} from=${from.project} to=${exchange.from.machine}:${exchange.from.project} peer=true`);
+    return { ok: true, result };
+  }
+
   async function runRecoveredReplyPublish(exchange) {
     if (closed || exchange.state !== "replied" || !exchange.reply_info) return;
     const table = getTable?.() ?? null;
     const { from, text, ts, contextPct } = exchange.reply_info;
+    if (exchange.from?.machine) {
+      await withExchangeLock(exchange, async () => {
+        if (closed || exchange.state !== "replied" || !exchange.reply_info) return;
+        const currentTable = getTable?.() ?? table;
+        const replierRoute = routeForConversation(currentTable, from, exchange.to_channel_id);
+        await finishOutboundPeerReply(exchange, {
+          table: currentTable,
+          guildId: currentTable?.guildId ?? null,
+          replierRoute,
+          from,
+          replyText: text,
+          ts,
+          contextPct,
+          fromLaunch: exchange.reply_info.from_launch ?? null,
+          idempotencyKey: exchange.reply_info.idempotency_key ?? null,
+        });
+      });
+      return;
+    }
+    if (exchange.to?.machine && from?.machine) {
+      await withDeadline(null, () => publishInboundPeerReply(exchange, {
+        guildId: table?.guildId ?? null,
+        table,
+        peerChannelId: exchange.peer_reply_channel_id ?? exchange.peer_channel_id,
+        part1MessageId: exchange.peer_reply_message_id,
+        from,
+        text,
+        ts,
+        requestPost: exchange.peer_reply_request_post ?? null,
+        replyPost: exchange.peer_reply_post ?? null,
+        deliverReply: exchange.reply_recover_deliver !== false,
+      }));
+      return;
+    }
     const replierRoute = routeForConversation(table, from, exchange.to_channel_id);
     await withDeadline(null, () => publishReply(exchange, {
       guildId: table?.guildId ?? null,
@@ -2867,6 +3091,9 @@ function createAgentMessages({
       }
 
       await waitForPostReady(exchange, recoveryReadyWaitMs());
+      await waitForReplyReady(exchange, recoveryReadyWaitMs());
+      const settledAfterRecovery = lookupIdempotency(cacheKey, Date.now());
+      if (settledAfterRecovery) return replayIdempotency(settledAfterRecovery);
       return withExchangeLock(exchange, async () => {
         if (exchange.state === "open" && exchange.pending_fail_reason) {
           const reason = exchange.pending_fail_reason;
@@ -2948,7 +3175,6 @@ function createAgentMessages({
 
         if (isInboundPeer) {
           const replyText = args.text.trim();
-          const ownMachine = ctx.table.machineLabel ?? exchange.to_machine;
           await ledger.append({
             type: "reply",
             at: ts,
@@ -2963,89 +3189,30 @@ function createAgentMessages({
           });
 
           clearExpiry(exchange);
+          exchange.reply_info = {
+            from,
+            text: replyText,
+            ts,
+            contextPct,
+            from_launch: fromLaunch,
+            idempotency_key: args.idempotency_key,
+          };
 
-          const replier = await withDeadline(null, () => postReplyReplierSide(exchange, {
+          const outcome = await finishOutboundPeerReply(exchange, {
+            table: ctx.table,
             guildId,
             replierRoute,
             from,
-            text: replyText,
+            replyText,
+            ts,
             contextPct: args.context_pct,
-            linkChannelId: exchange.peer_channel_id,
-          }));
-
-          const peerResult = await withDeadline(null, () => activePeerChannel.postReply(exchange, {
-            from,
-            text: replyText,
-            requestPost: exchange.receiver_post,
-            replyPost: replier.post,
-            ownMachine,
-            onPartPosted: async ({ partIndex, partCount, messageId, timestamp }) => {
-              exchange.peer_reply_post_parts[partIndex] = { message_id: messageId, timestamp };
-              await appendBestEffort({
-                type: "peer_post_part",
-                request_id: exchange.request_id,
-                kind: "reply",
-                channel_id: exchange.peer_channel_id,
-                part_index: partIndex,
-                part_count: partCount,
-                message_id: messageId,
-                ...(timestamp ? { discord_timestamp: timestamp } : {}),
-              });
-            },
-          }));
-
-          const isLate = !peerResult.ok
-            ? Boolean(peerResult.expired)
-            : (!Number.isFinite(peerResult.lastPartTimestampMs) || peerResult.lastPartTimestampMs > exchange.expires_at_ms);
-
-          if (isLate) {
-            await transitionToExpired(exchange, { bestEffort: true });
-            await withDeadline(null, async () => {
-              await markRequestSide(exchange, "receiver", MARK_FAILED);
-              if (replier.post) {
-                await markPost(replier.post.channel_id, replier.post.message_id, MARK_FAILED, exchange.request_id);
-              }
-            });
-            const message = `request ${args.request_id} has expired`;
-            await recordRefusal({
-              op: "agent_reply", from, to: exchange.from, requestId: args.request_id,
-              code: "request_expired", message, fromLaunch, idempotencyKey: args.idempotency_key,
-            });
-            throw new OpError("request_expired", message);
-          }
-
-          if (!peerResult.ok) {
-            const reason = peerResult.reason ?? "Peer Channel reply post failed";
-            await transitionToFailed(exchange, reason, { bestEffort: true });
-            await withDeadline(null, async () => {
-              await markRequestSide(exchange, "receiver", MARK_FAILED);
-              if (replier.post) {
-                await markPost(replier.post.channel_id, replier.post.message_id, MARK_FAILED, exchange.request_id);
-              }
-            });
-            const message = `request ${args.request_id} failed: ${reason}`;
-            await recordRefusal({
-              op: "agent_reply", from, to: exchange.from, requestId: args.request_id,
-              code: "request_failed", message, fromLaunch, idempotencyKey: args.idempotency_key,
-            });
-            throw new OpError("request_failed", message);
-          }
-
-          exchange.state = "replied";
-          exchange.reply_info = { from, text: replyText, ts, contextPct };
-
-          await withDeadline(null, async () => {
-            await linkReplyReplierSide(exchange, {
-              from,
-              replierRoute,
-              replierPost: replier.post,
-              counterpartUrl: messageLink(guildId, peerResult.channel_id, peerResult.message_id),
-            });
-            await markRequestSide(exchange, "receiver", MARK_REPLIED);
+            fromLaunch,
+            idempotencyKey: args.idempotency_key,
           });
-
-          log?.(`agent_reply id=${exchange.request_id} from=${from.project} to=${exchange.from.machine}:${exchange.from.project} peer=true`);
-          return peerReplyResult(exchange.request_id, exchange.from.machine);
+          if (!outcome.ok) {
+            throw new OpError(outcome.code ?? "request_failed", outcome.message ?? `request ${args.request_id} failed`);
+          }
+          return outcome.result;
         }
 
         const senderListener = findListener(exchange.from);
@@ -3171,7 +3338,6 @@ function createAgentMessages({
     const table = getTable?.() ?? null;
     const exchangeLastAtMs = new Map();
     const ackedDeliveryIds = new Set();
-    const placedPeerMarks = new Set();
     const inboundPeerRefusals = [];
 
     const addRateTimestamp = (project, atMs) => {
@@ -3224,6 +3390,12 @@ function createAgentMessages({
             peer_part1_ready: null,
             resolve_peer_part1: null,
             peer_reply_post_parts: [],
+            peer_reply_post_done: false,
+            peer_reply_channel_id: null,
+            peer_reply_message_id: null,
+            peer_reply_request_post: null,
+            peer_reply_post: null,
+            reply_recover_deliver: true,
             peer_state: isOutboundPeer ? "not seen" : null,
             text: record.text,
             ts: record.at,
@@ -3250,10 +3422,12 @@ function createAgentMessages({
             expired_at_ms: null,
             pending_fail_reason: null,
             fail_reason: null,
+            fail_code: null,
             fail_delivery_id: null,
             fail_at_ms: null,
             marks: new Set(),
             postReady: Promise.resolve(),
+            replyReady: null,
             timer: null,
             fail_timer: null,
             lock: null,
@@ -3305,6 +3479,14 @@ function createAgentMessages({
               message_id: record.message_id,
               timestamp: record.discord_timestamp ?? null,
             };
+            let complete = record.part_count > 0;
+            for (let i = 0; i < record.part_count; i += 1) {
+              if (!exchange.peer_reply_post_parts[i]?.message_id) {
+                complete = false;
+                break;
+              }
+            }
+            if (complete) exchange.peer_reply_post_done = true;
           }
           break;
         }
@@ -3343,7 +3525,10 @@ function createAgentMessages({
         }
         case "mark": {
           const exchange = exchanges.get(record.request_id);
-          if (exchange) exchange.marks.add(`${record.side}:${record.emoji}`);
+          if (exchange) {
+            const key = record.kind === "reply" ? `reply:${record.side}:${record.emoji}` : `${record.side}:${record.emoji}`;
+            exchange.marks.add(key);
+          }
           break;
         }
         case "peer_mark": {
@@ -3353,6 +3538,8 @@ function createAgentMessages({
             if (exchange) {
               exchange.marks.add(`peer:${record.emoji}`);
             }
+          } else if (record.direction === "received" && exchange && record.code) {
+            exchange.received_peer_refusal = { code: record.code };
           }
           break;
         }
@@ -3396,9 +3583,18 @@ function createAgentMessages({
               text: record.text,
               ts: record.at,
               contextPct: record.context_pct,
+              from_launch: record.from_launch ?? null,
+              idempotency_key: record.idempotency_key ?? null,
+              at_ms: atMs,
             };
           }
           if (record.from?.machine) {
+            if (exchange) {
+              exchange.peer_reply_channel_id = record.peer_channel_id ?? exchange.peer_channel_id ?? null;
+              exchange.peer_reply_message_id = record.peer_message_id ?? null;
+              exchange.peer_reply_request_post = record.request_post ?? null;
+              exchange.peer_reply_post = record.reply_post ?? null;
+            }
             recordSeenPeerReply({
               fromMachine: record.from.machine,
               requestId: record.request_id,
@@ -3406,19 +3602,17 @@ function createAgentMessages({
                 ? record.peer_part_message_ids
                 : (record.peer_message_id ? [record.peer_message_id] : []),
             });
-          } else if (now - atMs < IDEMPOTENCY_TTL_MS && record.from_launch) {
+          } else if (!record.to?.machine && now - atMs < IDEMPOTENCY_TTL_MS && record.from_launch) {
             const cacheKey = idempotencyKeyFromParts(
               "agent_reply", record.from.project, record.from.conversation_id, record.from_launch, record.idempotency_key,
             );
             storeIdempotency(cacheKey, {
               at_ms: atMs,
               ok: true,
-              result: record.to?.machine
-                ? peerReplyResult(record.request_id, record.to.machine)
-                : {
-                  request_id: record.request_id,
-                  delivered_to_live_session: Boolean(record.delivered_to_live_session),
-                },
+              result: {
+                request_id: record.request_id,
+                delivered_to_live_session: Boolean(record.delivered_to_live_session),
+              },
             });
           }
           break;
@@ -3548,6 +3742,39 @@ function createAgentMessages({
 
     const startNow = Date.now();
     for (const exchange of exchanges.values()) {
+      const lastPeerReplyPart = exchange.peer_reply_post_parts.length > 0
+        ? exchange.peer_reply_post_parts[exchange.peer_reply_post_parts.length - 1]
+        : null;
+      const lastPeerReplyTsMs = lastPeerReplyPart?.timestamp ? Date.parse(lastPeerReplyPart.timestamp) : NaN;
+      const outboundPeerReplySettledInTime = Boolean(
+        exchange.state === "replied"
+        && exchange.from?.machine
+        && exchange.peer_reply_post_done
+        && Number.isFinite(lastPeerReplyTsMs)
+        && lastPeerReplyTsMs <= exchange.expires_at_ms,
+      );
+      if (
+        outboundPeerReplySettledInTime
+        && exchange.reply_info?.from_launch
+        && exchange.reply_info?.idempotency_key
+        && now - (exchange.reply_info.at_ms ?? 0) < IDEMPOTENCY_TTL_MS
+      ) {
+        const cacheKey = idempotencyKeyFromParts(
+          "agent_reply",
+          exchange.reply_info.from.project,
+          exchange.reply_info.from.conversation_id,
+          exchange.reply_info.from_launch,
+          exchange.reply_info.idempotency_key,
+        );
+        if (!lookupIdempotency(cacheKey, now)) {
+          storeIdempotency(cacheKey, {
+            at_ms: exchange.reply_info.at_ms,
+            ok: true,
+            result: peerReplyResult(exchange.request_id, exchange.from.machine),
+          });
+        }
+      }
+
       const needsOutboundPeerRequestRecovery = Boolean(
         exchange.to?.machine
         && exchange.state === "open"
@@ -3565,7 +3792,60 @@ function createAgentMessages({
         && exchange.peer_message_id
         && !exchange.marks.has(`peer:${PEER_MARK_TAKEN}`),
       );
+      const needsOutboundPeerReplyRecovery = Boolean(
+        exchange.state === "replied"
+        && exchange.from?.machine
+        && exchange.reply_info
+        && Date.parse(exchange.reply_info.ts) >= retentionCutoff
+        && (
+          !exchange.reply_sender_post_done
+          || !outboundPeerReplySettledInTime
+          || (Boolean(exchange.reply_sender_post) && !exchange.reply_sender_post_linked_url)
+          || (Boolean(exchange.receiver_post) && !exchange.marks.has(`receiver:${MARK_REPLIED}`))
+        ),
+      );
+      const replyDeliveryPending = Boolean(
+        exchange.reply_delivery_id
+        && !deliveries.has(exchange.reply_delivery_id)
+        && !ackedDeliveryIds.has(exchange.reply_delivery_id)
+        && !droppedDeliveryIds.has(exchange.reply_delivery_id),
+      );
+      const peerReplyChannelId = exchange.peer_reply_channel_id ?? exchange.peer_channel_id;
+      const expectedRepointUrl = exchange.peer_reply_request_post?.channel_id
+        && exchange.peer_reply_request_post?.message_id
+        && table?.guildId
+        ? messageLink(table.guildId, exchange.peer_reply_request_post.channel_id, exchange.peer_reply_request_post.message_id)
+        : null;
+      const needsInboundPeerReplyRecovery = Boolean(
+        exchange.state === "replied"
+        && exchange.to?.machine
+        && exchange.reply_info?.from?.machine
+        && Date.parse(exchange.reply_info.ts) >= retentionCutoff
+        && (
+          (Boolean(peerReplyChannelId && exchange.peer_reply_message_id)
+            && !placedPeerMarks.has(`${peerReplyChannelId}:${exchange.peer_reply_message_id}:${normalizeEmoji(PEER_MARK_TAKEN)}`))
+          || !exchange.reply_receiver_post_done
+          || (Boolean(exchange.sender_post) && !exchange.marks.has(`sender:${MARK_REPLIED}`))
+          || (Boolean(exchange.sender_post && expectedRepointUrl) && exchange.sender_post_linked_url !== expectedRepointUrl)
+          || replyDeliveryPending
+        ),
+      );
       if (
+        exchange.state === "open"
+        && exchange.to?.machine
+        && exchange.received_peer_refusal?.code
+      ) {
+        const refusalCode = exchange.received_peer_refusal.code;
+        const reason = `peer machine ${exchange.to.machine} refused request (${refusalCode})`;
+        withExchangeLock(exchange, async () => {
+          if (closed || exchange.state !== "open") return false;
+          return transitionToFailed(exchange, reason, { bestEffort: true, code: refusalCode });
+        }).then(failed => {
+          if (failed && !closed) {
+            return recoverFailedNotice(exchange, { deliverNotice: true });
+          }
+        }).catch(error => log?.(`agent_message_recover_received_refusal_failed id=${exchange.request_id} error=${error.message}`));
+      } else if (
         needsOutboundPeerRequestRecovery
         || needsInboundPeerMark
         || (
@@ -3579,15 +3859,19 @@ function createAgentMessages({
         exchange.postReady = recoverRequestPublish(exchange)
           .catch(error => log?.(`agent_message_recover_request_failed id=${exchange.request_id} error=${error.message}`));
       } else if (
-        exchange.state === "replied"
-        && exchange.reply_delivery_id
-        && exchange.reply_info
-        && Date.parse(exchange.reply_info.ts) >= retentionCutoff
-        && !deliveries.has(exchange.reply_delivery_id)
-        && !ackedDeliveryIds.has(exchange.reply_delivery_id)
-        && !droppedDeliveryIds.has(exchange.reply_delivery_id)
+        needsOutboundPeerReplyRecovery
+        || needsInboundPeerReplyRecovery
+        || (
+          exchange.state === "replied"
+          && !exchange.to?.machine
+          && !exchange.from?.machine
+          && exchange.reply_info
+          && Date.parse(exchange.reply_info.ts) >= retentionCutoff
+          && replyDeliveryPending
+        )
       ) {
-        recoverReplyPublish(exchange)
+        exchange.reply_recover_deliver = replyDeliveryPending;
+        exchange.replyReady = recoverReplyPublish(exchange)
           .catch(error => log?.(`agent_message_recover_reply_failed id=${exchange.request_id} error=${error.message}`));
       } else if (
         exchange.state === "failed"
@@ -3604,10 +3888,11 @@ function createAgentMessages({
         }
       } else if (
         exchange.state === "expired"
-        && exchange.expired_delivery_id
+        && (exchange.expired_delivery_id || exchange.from?.machine)
         && (exchange.expired_at_ms ?? 0) >= retentionCutoff
       ) {
-        const deliverNotice = !deliveries.has(exchange.expired_delivery_id)
+        const deliverNotice = Boolean(exchange.expired_delivery_id)
+          && !deliveries.has(exchange.expired_delivery_id)
           && !ackedDeliveryIds.has(exchange.expired_delivery_id)
           && !droppedDeliveryIds.has(exchange.expired_delivery_id);
         if (deliverNotice || needsMarks(exchange, MARK_FAILED)) {
@@ -3617,12 +3902,13 @@ function createAgentMessages({
       }
     }
 
+    const queuedRefusalMarks = new Set();
     for (const refusal of inboundPeerRefusals) {
       const emoji = peerMarkForRefusalCode(refusal.code);
       if (!emoji) continue;
       const markKey = `${refusal.channelId}:${refusal.messageId}:${normalizeEmoji(emoji)}`;
-      if (placedPeerMarks.has(markKey)) continue;
-      placedPeerMarks.add(markKey);
+      if (placedPeerMarks.has(markKey) || queuedRefusalMarks.has(markKey)) continue;
+      queuedRefusalMarks.add(markKey);
       recoverPeerRefusalMark({ ...refusal, emoji })
         .catch(error => log?.(`agent_message_recover_peer_refusal_mark_failed id=${refusal.requestId ?? "-"} error=${error.message}`));
     }
