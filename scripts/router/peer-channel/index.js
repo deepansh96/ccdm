@@ -45,9 +45,25 @@ const PEER_REFUSAL_MARKS = new Map([
   [normalizeEmoji(PEER_MARK_FAILED), "request_failed"],
 ]);
 
+const PEER_MARK_FOR_REFUSAL_CODE = new Map([
+  ["not_accepted", PEER_MARK_NOT_ACCEPTED],
+  ["unknown_target", PEER_MARK_UNKNOWN_TARGET],
+  ["ambiguous_target", PEER_MARK_AMBIGUOUS_TARGET],
+  ["target_offline", PEER_MARK_TARGET_OFFLINE],
+  ["target_closed", PEER_MARK_TARGET_CLOSED],
+  ["text_too_long", PEER_MARK_TEXT_TOO_LONG],
+  ["depth_exceeded", PEER_MARK_DEPTH_EXCEEDED],
+  ["request_failed", PEER_MARK_FAILED],
+]);
+
 function refusalCodeForPeerMark(emoji) {
   if (typeof emoji !== "string" || !emoji) return null;
   return PEER_REFUSAL_MARKS.get(normalizeEmoji(emoji)) ?? null;
+}
+
+function peerMarkForRefusalCode(code) {
+  if (typeof code !== "string" || !code) return null;
+  return PEER_MARK_FOR_REFUSAL_CODE.get(code) ?? null;
 }
 
 function readMinuteMs(env = process.env) {
@@ -94,6 +110,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   const assemblies = new Map();
   // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
   let clockOffsetMs = null;
+  let clockOffsetHighMs = null;
   let clockSyncPromise = null;
   let suppressClockCallback = false;
   let lastCatchUpAtIso = null;
@@ -123,7 +140,9 @@ function createPeerChannel({ context, getTable = null, log }) {
     if (typeof createdTimestamp === "string") {
       const tsMs = Date.parse(createdTimestamp);
       if (Number.isFinite(tsMs)) {
-        applyClockOffset(tsMs - localMidMs);
+        const exact = tsMs - localMidMs;
+        clockOffsetHighMs = exact;
+        applyClockOffset(exact);
         return;
       }
     }
@@ -134,6 +153,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         // [dateMs, dateMs + 999]. Preserve a more precise offset when consistent.
         const low = dateMs - localMidMs;
         const high = dateMs + 999 - localMidMs;
+        clockOffsetHighMs = high;
         if (clockOffsetMs === null || clockOffsetMs < low || clockOffsetMs > high) {
           applyClockOffset(low);
         }
@@ -141,10 +161,27 @@ function createPeerChannel({ context, getTable = null, log }) {
     }
   }
 
+  // A Discord message returned by Discord cannot have been stamped in the future
+  // of Discord's clock, so its millisecond timestamp refines a floored HTTP Date
+  // estimate without ever exceeding the observed HTTP Date second.
+  function observeMessageTimestamp(timestampMs, localNowMs = Date.now()) {
+    if (closed || !Number.isFinite(timestampMs) || !Number.isFinite(localNowMs)) return;
+    if (clockOffsetMs === null || clockOffsetHighMs === null) return;
+    const minOffset = timestampMs - localNowMs;
+    if (minOffset > clockOffsetMs && minOffset <= clockOffsetHighMs) {
+      applyClockOffset(minOffset);
+    }
+  }
+
   const unsubscribeClock = onDiscordResponse(observeDiscordResponse);
 
   function hasClockSample() {
     return clockOffsetMs !== null;
+  }
+
+  function clockUncertaintyMs() {
+    if (clockOffsetMs === null || clockOffsetHighMs === null) return 0;
+    return Math.max(0, clockOffsetHighMs - clockOffsetMs);
   }
 
   function discordOffsetMs() {
@@ -248,6 +285,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       sha256: envelope.sha256,
       senderPost: envelope.sender_post ?? null,
       text: bodies.join(""),
+      fromStartupCatchUp: Boolean(entry.fromStartupCatchUp),
     };
   }
 
@@ -285,7 +323,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     };
   }
 
-  async function processInboundMessage(message, { onlyReplyForRequestId = null } = {}) {
+  async function processInboundMessage(message, { onlyReplyForRequestId = null, fromStartupCatchUp = false } = {}) {
     if (closed || !message) return;
     const table = getTable?.() ?? null;
     if (!table?.peerChannelId || !table?.machineLabel) return;
@@ -328,6 +366,7 @@ function createPeerChannel({ context, getTable = null, log }) {
 
         const part1TimestampMs = extractTimestampMs(message);
         if (!Number.isFinite(part1TimestampMs)) return;
+        observeMessageTimestamp(part1TimestampMs, now);
 
         if (handlers.isKnownRequest?.({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
           return;
@@ -351,6 +390,7 @@ function createPeerChannel({ context, getTable = null, log }) {
             sha256: envelope.sha256,
             senderPost: envelope.sender_post ?? null,
             text: body,
+            fromStartupCatchUp: Boolean(fromStartupCatchUp),
           });
           return;
         }
@@ -369,6 +409,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
           parts: envelope.parts,
+          fromStartupCatchUp: Boolean(fromStartupCatchUp),
         });
         const key = `${senderPeerLabel}:request:${envelope.id}`;
         if (earlyHandled) {
@@ -378,8 +419,18 @@ function createPeerChannel({ context, getTable = null, log }) {
 
         let entry = assemblies.get(key);
         if (!entry) {
-          entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
+          entry = {
+            createdAtMs: now,
+            expiresAtMs: null,
+            envelope: null,
+            part1MessageId: null,
+            part1TimestampMs: null,
+            fromStartupCatchUp: Boolean(fromStartupCatchUp),
+            parts: new Map(),
+          };
           assemblies.set(key, entry);
+        } else if (fromStartupCatchUp) {
+          entry.fromStartupCatchUp = true;
         }
         if (!entry.envelope) {
           const cappedTimeout = Math.min(envelope.timeout_minutes, MAX_TIMEOUT_MINUTES);
@@ -408,6 +459,7 @@ function createPeerChannel({ context, getTable = null, log }) {
 
         const part1TimestampMs = extractTimestampMs(message);
         if (!Number.isFinite(part1TimestampMs)) return;
+        observeMessageTimestamp(part1TimestampMs, now);
 
         if (handlers.isKnownReply?.({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
           return;
@@ -471,8 +523,18 @@ function createPeerChannel({ context, getTable = null, log }) {
     const key = `${senderPeerLabel}:${parsed.kind}:${parsed.id}`;
     let entry = assemblies.get(key);
     if (!entry) {
-      entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
+      entry = {
+        createdAtMs: now,
+        expiresAtMs: null,
+        envelope: null,
+        part1MessageId: null,
+        part1TimestampMs: null,
+        fromStartupCatchUp: Boolean(fromStartupCatchUp),
+        parts: new Map(),
+      };
       assemblies.set(key, entry);
+    } else if (fromStartupCatchUp) {
+      entry.fromStartupCatchUp = true;
     }
     if (entry.envelope && parsed.total !== entry.envelope.parts) return;
     if (!entry.parts.has(parsed.part)) {
@@ -729,10 +791,11 @@ function createPeerChannel({ context, getTable = null, log }) {
       });
 
       if (inWindow.length > 0) {
+        const isStartup = trigger === "startup";
         await enqueueInbound(async () => {
           for (const msg of inWindow) {
             if (closed) return;
-            await processInboundMessage(msg);
+            await processInboundMessage(msg, { fromStartupCatchUp: isStartup });
           }
         });
       }
@@ -922,6 +985,23 @@ function createPeerChannel({ context, getTable = null, log }) {
     });
   }
 
+  async function fetchMessageTimestamp(channelId, messageId) {
+    if (closed || !channelId || !messageId) return null;
+    try {
+      const msg = await withDeadline(null, () => discordRequest(
+        "GET",
+        `/channels/${channelId}/messages/${messageId}`,
+        { token: context.token },
+      ));
+      return typeof msg?.timestamp === "string" && Number.isFinite(Date.parse(msg.timestamp))
+        ? msg.timestamp
+        : null;
+    } catch (error) {
+      log?.(`peer_channel_fetch_timestamp_failed channel=${channelId} message=${messageId} error=${error.message}`);
+      return null;
+    }
+  }
+
   function close() {
     closed = true;
     unsubscribeClock();
@@ -934,6 +1014,8 @@ function createPeerChannel({ context, getTable = null, log }) {
     postRequest,
     postReply,
     markMessage,
+    fetchMessageTimestamp,
+    enqueueInbound,
     handleMessage,
     handleReaction,
     readExchangeBeforeExpiry,
@@ -941,6 +1023,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     lastCatchUpAt,
     setHandlers,
     hasClockSample,
+    clockUncertaintyMs,
     discordOffsetMs,
     discordNowMs,
     toLocalMs,
@@ -962,5 +1045,7 @@ module.exports = {
   PEER_MARK_UNKNOWN_TARGET,
   createPeerChannel,
   isPermanentDiscordFailure,
+  normalizeEmoji,
+  peerMarkForRefusalCode,
   refusalCodeForPeerMark,
 };
