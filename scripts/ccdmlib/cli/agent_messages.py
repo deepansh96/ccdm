@@ -1,4 +1,4 @@
-"""`ccdm agent-messages allow|revoke|list|log`: manage Agent Message Grants and inspect history."""
+"""`ccdm agent-messages allow|accept|revoke|list|log`: manage Agent Message Grants and Accepts and inspect history."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from datetime import datetime
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..platform.paths import state_root
 from .list import REGISTRY, _read_registry, fail
@@ -34,6 +35,8 @@ _VALID_OPS = frozenset(("agent_request", "agent_reply"))
 _VALID_POST_KINDS = frozenset(("request", "reply"))
 _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
+_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
 
 
 class _CommandError(Exception):
@@ -81,6 +84,15 @@ def _targets_list(project: str, entry: Dict[str, Any]) -> List[str]:
     return list(raw)
 
 
+def _accepts_list(project: str, entry: Dict[str, Any]) -> List[str]:
+    raw = entry.get("agent_message_accepts")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() != "" for item in raw):
+        raise _CommandError(f"project {project}: agent_message_accepts must be a list of non-empty strings")
+    return list(raw)
+
+
 def _is_remote(entry: Dict[str, Any]) -> bool:
     return str(entry.get("path") or "").startswith("remote:")
 
@@ -90,13 +102,53 @@ def _guest_count(entry: Dict[str, Any]) -> int:
     return len(guests) if isinstance(guests, list) else 0
 
 
+def _parse_peer_pair(value: Any) -> Optional[Tuple[str, str]]:
+    if not isinstance(value, str):
+        return None
+    colon = value.find(":")
+    if colon <= 0 or colon != value.rfind(":"):
+        return None
+    label = value[:colon]
+    project = value[colon + 1 :]
+    if not _LABEL_RE.fullmatch(label):
+        return None
+    if not project or project == "root" or _BAD_PEER_PROJECT_RE.search(project):
+        return None
+    return label, project
+
+
+def _own_label(registry: Dict[str, Any]) -> Optional[str]:
+    machine = registry.get("machine")
+    if isinstance(machine, dict) and isinstance(machine.get("label"), str) and machine["label"]:
+        return machine["label"]
+    return None
+
+
+def _validate_peer_pair(registry: Dict[str, Any], raw: str, *, for_accept: bool = False) -> Tuple[str, str]:
+    pair = _parse_peer_pair(raw)
+    if pair is None:
+        raise _CommandError(f"malformed peer project {raw!r}: expected <label>:<project>")
+    label, project = pair
+    own = _own_label(registry)
+    if own is not None and label == own:
+        hint = "local projects do not use accept" if for_accept else "omit the label for a local project"
+        raise _CommandError(f"peer label {label!r} is this machine's own label; {hint}")
+    peers = registry.get("peers")
+    if not isinstance(peers, dict) or label not in peers:
+        raise _CommandError(f"unknown peer: {label}")
+    return label, project
+
+
 def _allow(args: argparse.Namespace) -> int:
     source = args.source
     target = args.target
     guest_count = 0
+    peer_label: Optional[str] = None
+    peer_project: Optional[str] = None
+    machine_label: Optional[str] = None
 
     def apply(registry: Dict[str, Any]) -> None:
-        nonlocal guest_count
+        nonlocal guest_count, peer_label, peer_project, machine_label
         projects = registry.get("projects")
         if not isinstance(projects, dict):
             raise _CommandError("registry.json has no projects object")
@@ -105,11 +157,15 @@ def _allow(args: argparse.Namespace) -> int:
             raise _CommandError(f"unknown project: {source}")
         if _is_remote(from_entry):
             raise _CommandError(f"remote project cannot send Agent Requests: {source}")
-        to_entry = projects.get(target)
-        if not isinstance(to_entry, dict):
-            raise _CommandError(f"unknown project: {target}")
-        if _is_remote(to_entry):
-            raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
+        if ":" in target:
+            peer_label, peer_project = _validate_peer_pair(registry, target)
+            machine_label = _own_label(registry)
+        else:
+            to_entry = projects.get(target)
+            if not isinstance(to_entry, dict):
+                raise _CommandError(f"unknown project: {target}")
+            if _is_remote(to_entry):
+                raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
         guest_count = _guest_count(from_entry)
         targets = _targets_list(source, from_entry)
         if target in targets:
@@ -128,14 +184,83 @@ def _allow(args: argparse.Namespace) -> int:
         print(f"Allowed Agent Requests: {source} -> {target}")
     else:
         print(f"Already allowed: {source} -> {target}")
+    if peer_label is not None and peer_project is not None:
+        if machine_label:
+            print(
+                f"Reminder: peer {peer_label} must also accept with "
+                f"`scripts/ccdm agent-messages accept {machine_label}:{source} {peer_project}`."
+            )
+        else:
+            print(f"Reminder: peer {peer_label} must also accept requests from {source} to {peer_project}.")
+    return 0
+
+
+def _accept(args: argparse.Namespace) -> int:
+    source = args.source
+    target = args.target
+    peer_label: Optional[str] = None
+
+    def apply(registry: Dict[str, Any]) -> None:
+        nonlocal peer_label
+        projects = registry.get("projects")
+        if not isinstance(projects, dict):
+            raise _CommandError("registry.json has no projects object")
+        to_entry = projects.get(target)
+        if not isinstance(to_entry, dict):
+            raise _CommandError(f"unknown project: {target}")
+        if _is_remote(to_entry):
+            raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
+        peer_label, _ = _validate_peer_pair(registry, source, for_accept=True)
+        accepts = _accepts_list(target, to_entry)
+        if source in accepts:
+            raise _NoChange()
+        to_entry["agent_message_accepts"] = [*accepts, source]
+
+    changed = _locked_update(apply)
+    if changed:
+        print(f"Accepted Agent Requests: {source} => {target}")
+    else:
+        print(f"Already accepted: {source} => {target}")
+    print(
+        f"Note: this machine cannot see peer {peer_label}'s guests; "
+        f"guests in {source} may be able to trigger Agent Requests to {target}."
+    )
     return 0
 
 
 def _revoke(args: argparse.Namespace) -> int:
     source = args.source
     target = args.target
+    source_labelled = ":" in source
+    target_labelled = ":" in target
+    if source_labelled and target_labelled:
+        fail("cannot specify a peer label on both sides of revoke")
 
-    def apply(registry: Dict[str, Any]) -> None:
+    if source_labelled:
+        def apply_accept(registry: Dict[str, Any]) -> None:
+            projects = registry.get("projects")
+            if not isinstance(projects, dict):
+                raise _CommandError("registry.json has no projects object")
+            to_entry = projects.get(target)
+            if not isinstance(to_entry, dict):
+                raise _CommandError(f"unknown project: {target}")
+            accepts = _accepts_list(target, to_entry)
+            remaining = [item for item in accepts if item != source]
+            if len(remaining) == len(accepts):
+                raise _NoChange()
+            if remaining:
+                to_entry["agent_message_accepts"] = remaining
+            else:
+                to_entry.pop("agent_message_accepts", None)
+
+        changed = _locked_update(apply_accept)
+        if changed:
+            print(f"Revoked Agent Message Accept: {source} => {target}")
+        else:
+            print(f"Nothing to remove: {source} => {target} (accept) was not accepted.")
+        return 0
+
+    def apply_grant(registry: Dict[str, Any]) -> None:
         projects = registry.get("projects")
         if not isinstance(projects, dict):
             raise _CommandError("registry.json has no projects object")
@@ -151,7 +276,7 @@ def _revoke(args: argparse.Namespace) -> int:
         else:
             from_entry.pop("agent_message_targets", None)
 
-    changed = _locked_update(apply)
+    changed = _locked_update(apply_grant)
     if changed:
         print(f"Revoked Agent Requests: {source} -> {target}")
     else:
@@ -159,7 +284,7 @@ def _revoke(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_projects() -> Dict[str, Any]:
+def _read_registry_data() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     try:
         data = json.loads(_read_registry())
     except FileNotFoundError:
@@ -171,11 +296,22 @@ def _read_projects() -> Dict[str, Any]:
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         fail("registry.json has no projects object")
-    return projects
+    return data, projects
+
+
+def _is_stale_peer_pair(raw: str, recorded_peers: Set[str], own_label: Optional[str]) -> bool:
+    pair = _parse_peer_pair(raw)
+    if pair is None:
+        return True
+    label, _ = pair
+    return label not in recorded_peers or (own_label is not None and label == own_label)
 
 
 def _list(args: argparse.Namespace) -> int:
-    projects = _read_projects()
+    data, projects = _read_registry_data()
+    raw_peers = data.get("peers")
+    recorded_peers = set(raw_peers.keys()) if isinstance(raw_peers, dict) else set()
+    own = _own_label(data)
     only: Optional[str] = args.project
     rows: List[Dict[str, Any]] = []
     for source, entry in projects.items():
@@ -188,14 +324,34 @@ def _list(args: argparse.Namespace) -> int:
         for target in dict.fromkeys(targets):
             if only is not None and source != only and target != only:
                 continue
-            rows.append({"from": source, "to": target, "stale": target not in projects})
+            if ":" in target:
+                stale = _is_stale_peer_pair(target, recorded_peers, own)
+            else:
+                stale = target not in projects
+            rows.append({"from": source, "to": target, "stale": stale})
+
+    for project_name, entry in projects.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            accepts = _accepts_list(project_name, entry)
+        except _CommandError as error:
+            fail(str(error))
+        for peer_source in dict.fromkeys(accepts):
+            if only is not None and project_name != only and peer_source != only:
+                continue
+            stale = _is_stale_peer_pair(peer_source, recorded_peers, own)
+            rows.append({"from": peer_source, "to": project_name, "kind": "accept", "stale": stale})
 
     if args.as_json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     for row in rows:
         suffix = " (stale)" if row["stale"] else ""
-        print(f"{row['from']} -> {row['to']}{suffix}")
+        if row.get("kind") == "accept":
+            print(f"{row['from']} => {row['to']} (accept){suffix}")
+        else:
+            print(f"{row['from']} -> {row['to']}{suffix}")
     return 0
 
 
@@ -626,20 +782,27 @@ def _log(args: argparse.Namespace) -> int:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("agent-messages", help="Manage Agent Message Grants and inspect history.")
+    parser = subparsers.add_parser(
+        "agent-messages",
+        help="Manage Agent Message Grants and Accepts and inspect history.",
+    )
     verbs = parser.add_subparsers(
         title="commands", metavar="<command>", dest="agent_messages_command", required=True
     )
     allow = verbs.add_parser("allow", help="Grant one project permission to send Agent Requests to another.")
     allow.add_argument("source", metavar="<from>", help="Sending project name.")
-    allow.add_argument("target", metavar="<to>", help="Receiving project name.")
+    allow.add_argument("target", metavar="<to>", help="Receiving project name or <label>:<project>.")
     allow.set_defaults(func=_allow)
-    revoke = verbs.add_parser("revoke", help="Revoke one project's permission to send Agent Requests to another.")
-    revoke.add_argument("source", metavar="<from>", help="Sending project name.")
-    revoke.add_argument("target", metavar="<to>", help="Receiving project name.")
+    accept = verbs.add_parser("accept", help="Accept Agent Requests from a Peer Machine project into a local project.")
+    accept.add_argument("source", metavar="<label>:<project>", help="Sending peer project (<label>:<project>).")
+    accept.add_argument("target", metavar="<local_project>", help="Receiving local project name.")
+    accept.set_defaults(func=_accept)
+    revoke = verbs.add_parser("revoke", help="Revoke a local or peer Agent Message Grant or Accept.")
+    revoke.add_argument("source", metavar="<from>", help="Sending project name or <label>:<project>.")
+    revoke.add_argument("target", metavar="<to>", help="Receiving project name or <label>:<project>.")
     revoke.set_defaults(func=_revoke)
-    listing = verbs.add_parser("list", help="List Agent Message Grants.")
-    listing.add_argument("project", nargs="?", help="Filter grants involving one project.")
+    listing = verbs.add_parser("list", help="List Agent Message Grants and Accepts.")
+    listing.add_argument("project", nargs="?", help="Filter grants and accepts involving one project.")
     listing.add_argument("--json", dest="as_json", action="store_true", help="Print a JSON array.")
     listing.set_defaults(func=_list)
     log_parser = verbs.add_parser("log", help="Print Agent Message exchange history from the Router ledger.")

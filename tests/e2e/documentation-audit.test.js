@@ -773,7 +773,7 @@ test("CLAUDE.md.example names POSIX-only commands only under macOS:, in the whol
 // Root's command entries, with the usage entry, "Discord Polls" and "Voice
 // Messages": the lines from "Commands" up to "Channel Routing Rules". They are
 // final. A change that rewrites one on purpose updates this hash with it.
-const ROOT_ENTRIES_SHA256 = "e56b0f45cdd97ed1735d539aae60f5bcae8da5eee2e98b1502c4c9e6a8533584";
+const ROOT_ENTRIES_SHA256 = "0d38e2846b48c5ff3840948adbc16b92c56358ada59dbd19132cba7c010414b7";
 
 test("root's command, usage and voice entries in CLAUDE.md.example are unchanged", () => {
   const { lines } = wholeFile(ROOT_ENTRIES.file);
@@ -799,18 +799,38 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   const commands = listedCommands();
   assert.ok(commands.has("agent-messages"), "agent-messages is missing from scripts/ccdm --help");
   const verbs = listedCommands("agent-messages");
-  for (const verb of ["allow", "revoke", "list", "log"]) {
+  for (const verb of ["allow", "accept", "revoke", "list", "log"]) {
     assert.ok(verbs.has(verb), `agent-messages ${verb} is missing from scripts/ccdm agent-messages --help`);
   }
 
   const agents = fs.readFileSync("AGENTS.md", "utf8");
-  assert.match(agents, /Agent Message Grants[^\n]*never edited by project sessions[^\n]*scripts\/ccdm agent-messages allow\|revoke\|list/);
+  assert.match(
+    agents,
+    /Agent Message Grants[^\n]*Agent Message Accepts[^\n]*never edited by project sessions[^\n]*never hand-edited in `registry\.json`[^\n]*scripts\/ccdm agent-messages allow\|accept\|revoke\|list/,
+  );
+
+  const claudeExample = fs.readFileSync("CLAUDE.md.example", "utf8");
+  for (const phrase of [
+    "agent_message_accepts",
+    "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
+    "scripts/ccdm agent-messages revoke <from> <to>",
+    "scripts/ccdm agent-messages list [<project>] [--json]",
+    "(accept)",
+  ]) {
+    assert.match(claudeExample, new RegExp(escape(phrase)), `CLAUDE.md.example is missing "${phrase}"`);
+  }
 
   const rootCommands = fs.readFileSync(".mex/patterns/root-commands.md", "utf8");
   for (const phrase of [
     "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
     "scripts/ccdm agent-messages revoke <from> <to>",
     "scripts/ccdm agent-messages list [<project>] [--json]",
+    "agent_message_accepts",
+    "(accept)",
   ]) {
     assert.match(rootCommands, new RegExp(escape(phrase)), `root-commands.md is missing "${phrase}"`);
   }
@@ -818,8 +838,12 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   const grantPattern = fs.readFileSync(".mex/patterns/manage-agent-message-grants.md", "utf8");
   for (const phrase of [
     "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
     "scripts/ccdm agent-messages revoke <from> <to>",
     "scripts/ccdm agent-messages list",
+    "agent_message_accepts",
+    "from => to (accept)",
     "(stale)",
   ]) {
     assert.match(grantPattern, new RegExp(escape(phrase)), `manage-agent-message-grants.md is missing "${phrase}"`);

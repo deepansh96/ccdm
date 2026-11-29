@@ -14,8 +14,10 @@ triggers:
   - "restart yourself"
   - "agent messages"
   - "allow agent messages"
+  - "accept agent messages"
   - "revoke agent messages"
   - "agent message grants"
+  - "agent message accepts"
   - "peer"
   - "peer machine"
   - "peer setup"
@@ -134,20 +136,24 @@ If the new root does not come up, the user can read that log and watch the sessi
 - macOS: from a terminal, `./restart-root-agent.sh` and `./restart-root-codex-agent.sh [<channel_id>]` run the same command.
 - Windows: root Codex is not supported yet, so `--provider codex` is refused.
 
-### Agent Message Grants
-Triggers: `agent messages`, `allow agent messages`, `revoke agent messages`, `agent message grants`.
+### Agent Message Grants and Accepts
+Triggers: `agent messages`, `allow agent messages`, `accept agent messages`, `revoke agent messages`, `agent message grants`, `agent message accepts`.
 
-1. Allow one-way requests from `<from>` to `<to>` (both registered, neither `remote:`; `<from>` and `<to>` may match for a self-grant):
+1. Allow one-way requests from `<from>` to a local `<to>` (both registered, neither `remote:`; `<from>` and `<to>` may match for a self-grant) or to a recorded Peer Machine project `<label>:<project>`:
    `scripts/ccdm agent-messages allow <from> <to>`
-   If `<from>` has guests, the command prints a warning with the guest count and still records the grant; relay that warning to the user.
-2. Revoke a grant (including a stale target):
+   `scripts/ccdm agent-messages allow <from> <label>:<project>`
+   If `<from>` has guests, the command prints a warning with the guest count and still records the grant; relay that warning to the user. For a peer target, it also reminds you that `<label>` must run `accept`.
+2. Accept one-way requests from a recorded Peer Machine project `<label>:<project>` into a local registered non-`remote:` project:
+   `scripts/ccdm agent-messages accept <label>:<project> <local_project>`
+   The command states that this machine cannot see the other machine's guests; relay that note to the user.
+3. Revoke a local or peer Grant (`<from> <to>` or `<from> <label>:<project>`) or a peer Accept (`<label>:<project> <local_project>`), including stale entries (a label on both sides is refused):
    `scripts/ccdm agent-messages revoke <from> <to>`
-   Removing an absent grant exits 0 and says there was nothing to remove.
-3. List grants (optionally filtered by one project, with `--json` for structured output):
+   Removing an absent entry exits 0 and says there was nothing to remove.
+4. List Grants and Accepts (optionally filtered by one project across both, with `--json` for structured output including Accepts):
    `scripts/ccdm agent-messages list [<project>] [--json]`
-   Each line prints `from -> to` and flags unregistered targets as `(stale)`.
+   Grants print as `from -> to`, Accepts print as `from => to (accept)`, and unregistered local targets or unknown peer labels are flagged `(stale)`.
 
-Never edit `agent_message_targets` in `registry.json` by hand, and project sessions never edit grants. The command uses the shared registry lock, and the Router hot-reloads the change on the next send with no Router or session restart. See `patterns/manage-agent-message-grants.md`.
+Never edit `agent_message_targets` or `agent_message_accepts` in `registry.json` by hand, and project sessions never edit Grants or Accepts. The command uses the shared registry lock, and the Router hot-reloads the change on the next send and `list_agent_targets` with no Router or session restart. See `patterns/manage-agent-message-grants.md`.
 
 ### Peer Machines
 Triggers: `peer`, `peer machine`, `peer setup`, `add peer`, `remove peer`, `list peers`.

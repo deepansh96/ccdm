@@ -7,6 +7,7 @@
 const crypto = require("node:crypto");
 const { DiscordError, withDeadline } = require("../discord-rest.js");
 const { OpError } = require("../ops/errors.js");
+const { parsePeerPair } = require("../registry.js");
 const { createAgentMessageLedger } = require("./ledger.js");
 const {
   formatConversationLabel,
@@ -1743,9 +1744,24 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
   async function targets(ctx) {
     const senderRoute = ctx.table.projects.get(ctx.session.route.project);
     if (!senderRoute || senderRoute.remote) return { targets: [] };
+    const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
     const list = [];
     for (const targetName of senderRoute.agent_message_targets) {
       if (targetName === "root") continue;
+      if (targetName.includes(":")) {
+        const pair = parsePeerPair(targetName);
+        if (!pair) continue;
+        if (pair.label === ctx.table.machineLabel) continue;
+        const peer = ctx.table.peers?.get(pair.label);
+        if (!peer || !ctx.table.peerChannelId) continue;
+        if (ownBotId && peer.bot_user_id === ownBotId) continue;
+        list.push({
+          project: `${pair.label}:${pair.project}`,
+          peer: true,
+          machine: pair.label,
+        });
+        continue;
+      }
       const targetRoute = ctx.table.projects.get(targetName);
       if (!targetRoute || targetRoute.remote) continue;
       const channelListener = findListener({ project: targetRoute.project, conversation_id: targetRoute.channel_id });
