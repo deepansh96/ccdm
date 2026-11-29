@@ -19,12 +19,15 @@ const {
 const { editWebhookRecord, postRecord, reactMark } = require("./records.js");
 const { sha256Hex } = require("../peer-channel/envelope.js");
 const {
+  PEER_MARK_AMBIGUOUS_TARGET,
   PEER_MARK_DEPTH_EXCEEDED,
   PEER_MARK_FAILED,
   PEER_MARK_NOT_ACCEPTED,
   PEER_MARK_TAKEN,
+  PEER_MARK_TARGET_CLOSED,
   PEER_MARK_TARGET_OFFLINE,
   PEER_MARK_TEXT_TOO_LONG,
+  PEER_MARK_UNKNOWN_TARGET,
   createPeerChannel,
   refusalCodeForPeerMark,
 } = require("../peer-channel/index.js");
@@ -123,7 +126,7 @@ function statusConversation(conversation) {
     ...(conversation.machine ? { machine: conversation.machine } : {}),
     ...(conversation.thread_id
       ? { thread_id: conversation.thread_id, thread_name: conversation.thread_name ?? null }
-      : {}),
+      : (conversation.thread ? { thread: conversation.thread } : {})),
   };
 }
 
@@ -133,7 +136,9 @@ function noticeTargetOf(conversation) {
     provider: conversation.provider ?? null,
     conversation_id: conversation.conversation_id ?? null,
     ...(conversation.machine ? { machine: conversation.machine } : {}),
-    ...(conversation.thread_id ? { thread_id: conversation.thread_id, thread_name: conversation.thread_name ?? null } : {}),
+    ...(conversation.thread_id
+      ? { thread_id: conversation.thread_id, thread_name: conversation.thread_name ?? null }
+      : (conversation.thread ? { thread: conversation.thread } : {})),
   };
 }
 
@@ -512,9 +517,13 @@ function createAgentMessages({
       return { ok: true, to, targetListener: listener, archived: Boolean(channel.archived) };
     }
 
-    if (rawTarget.includes(":")) {
+    const slash = rawTarget.indexOf("/");
+    const targetHead = slash >= 0 ? rawTarget.slice(0, slash) : rawTarget;
+    const targetThreadSpec = slash >= 0 ? rawTarget.slice(slash + 1) : null;
+
+    if (targetHead.includes(":")) {
       if (!senderRoute || senderRoute.remote) return deny();
-      const pair = parsePeerPair(rawTarget);
+      const pair = parsePeerPair(targetHead);
       if (!pair) return deny();
       const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
       if (!ctx.table.machineLabel || !ctx.table.peerChannelId) return deny();
@@ -523,19 +532,20 @@ function createAgentMessages({
       if (!peer || (ownBotId && peer.bot_user_id === ownBotId)) return deny();
       const canonical = `${pair.label}:${pair.project}`;
       if (!senderRoute.agent_message_targets.has(canonical)) return deny();
+      if (slash >= 0 && !isNonEmptyString(targetThreadSpec)) return unknown();
       const to = {
         project: pair.project,
         provider: null,
         conversation_id: null,
         machine: pair.label,
+        ...(targetThreadSpec ? { thread: targetThreadSpec } : {}),
       };
-      return { ok: true, peer: true, to, targetListener: null, archived: false };
+      return { ok: true, peer: true, to, targetThread: targetThreadSpec, targetListener: null, archived: false };
     }
 
-    const slash = rawTarget.indexOf("/");
     if (slash >= 0) {
-      const projectName = rawTarget.slice(0, slash);
-      const threadSpec = rawTarget.slice(slash + 1);
+      const projectName = targetHead;
+      const threadSpec = targetThreadSpec;
       const projectRoute = projectName === "root" ? null : (ctx.table.projects.get(projectName) ?? null);
       if (!isGrantedProject(senderRoute, projectRoute)) return deny();
       if (!threadSpec) return unknown();
@@ -1255,6 +1265,7 @@ function createAgentMessages({
   }
 
   function isSameInboundPeerRequest(existing, { fromMachine, from, targetProject, targetThread, text }) {
+    const existingTargetThread = existing?.target_thread ?? existing?.to?.thread_id ?? null;
     return Boolean(
       existing
       && existing.from?.machine === fromMachine
@@ -1263,9 +1274,61 @@ function createAgentMessages({
       && existing.from?.conversation_id === from.conversation_id
       && (existing.from?.thread_id ?? null) === (from.thread_id ?? null)
       && existing.to?.project === targetProject
-      && (existing.to?.thread_id ?? null) === (targetThread ?? null)
+      && existingTargetThread === (targetThread ?? null)
       && existing.text === text,
     );
+  }
+
+  async function resolveInboundPeerTarget(targetRoute, threadSpec) {
+    if (!threadSpec) {
+      const to = conversationOf(targetRoute);
+      return { ok: true, to, targetListener: findListener(to), archived: false };
+    }
+    if (isId(threadSpec)) {
+      const byId = await fetchChannel(threadSpec);
+      if (isProjectPublicThread(byId, targetRoute)) {
+        const listener = findListener({ project: targetRoute.project, conversation_id: threadSpec, thread_id: threadSpec });
+        const to = {
+          project: targetRoute.project,
+          provider: listener?.route.type ?? targetRoute.type,
+          conversation_id: threadSpec,
+          thread_id: threadSpec,
+          thread_name: channelName(byId),
+        };
+        return { ok: true, to, targetListener: listener, archived: Boolean(byId.archived) };
+      }
+    }
+    const matches = [];
+    for (const connection of listThreadListeners(targetRoute.project)) {
+      const channel = await fetchChannel(connection.route.thread_id);
+      if (channel && channelName(channel) === threadSpec) matches.push({ connection, channel });
+    }
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        code: "unknown_target",
+        emoji: PEER_MARK_UNKNOWN_TARGET,
+        message: `unknown target: ${targetRoute.project}/${threadSpec}`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        code: "ambiguous_target",
+        emoji: PEER_MARK_AMBIGUOUS_TARGET,
+        message: `ambiguous target: multiple live threads in ${targetRoute.project} are named ${threadSpec}`,
+      };
+    }
+    const [{ connection, channel }] = matches;
+    const threadId = connection.route.thread_id;
+    const to = {
+      project: targetRoute.project,
+      provider: connection.route.type,
+      conversation_id: threadId,
+      thread_id: threadId,
+      thread_name: channelName(channel),
+    };
+    return { ok: true, to, targetListener: connection, archived: Boolean(channel.archived) };
   }
 
   function recordSeenPeer({ fromMachine, requestId, messageIds = [] }) {
@@ -1406,12 +1469,21 @@ function createAgentMessages({
       return true;
     }
 
-    const to = conversationOf(targetRoute);
+    const resolved = await resolveInboundPeerTarget(targetRoute, rawTarget.thread);
+    if (!resolved.ok) {
+      await refuseInbound({
+        code: resolved.code,
+        emoji: resolved.emoji,
+        message: resolved.message,
+      });
+      return true;
+    }
+
     await refuseInbound({
       code: "text_too_long",
       emoji: PEER_MARK_TEXT_TOO_LONG,
       message: `text exceeds max_characters limit (${limits.max_characters})`,
-      to,
+      to: resolved.to,
     });
     return true;
   }
@@ -1493,7 +1565,17 @@ function createAgentMessages({
       return;
     }
 
-    const to = conversationOf(targetRoute);
+    const resolvedTarget = await resolveInboundPeerTarget(targetRoute, rawTarget.thread);
+    if (!resolvedTarget.ok) {
+      await refuseInbound({
+        code: resolvedTarget.code,
+        emoji: resolvedTarget.emoji,
+        message: resolvedTarget.message,
+      });
+      return;
+    }
+
+    const { to, targetListener, archived } = resolvedTarget;
     const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
     if (typeof chars === "number" && chars > limits.max_characters) {
       await refuseInbound({
@@ -1514,7 +1596,15 @@ function createAgentMessages({
       return;
     }
 
-    const targetListener = findListener(to);
+    if (archived) {
+      await refuseInbound({
+        code: "target_closed",
+        emoji: PEER_MARK_TARGET_CLOSED,
+        message: `${formatConversationLabel(to)} is archived`,
+        to,
+      });
+      return;
+    }
     if (!isCapableListener(targetListener)) {
       await refuseInbound({
         code: "target_offline",
@@ -1572,6 +1662,7 @@ function createAgentMessages({
         peer_part_message_ids: partMessageIds,
         peer_part1_timestamp: part1Timestamp,
         timeout_minutes: cappedTimeoutMinutes,
+        ...(rawTarget.thread ? { target_thread: rawTarget.thread } : {}),
         ...(senderPost ? { sender_post: senderPost } : {}),
         text,
         depth,
@@ -1602,6 +1693,7 @@ function createAgentMessages({
       peer_message_id: part1MessageId,
       peer_part1_timestamp: part1Timestamp,
       sender_post_ref: senderPost,
+      target_thread: rawTarget.thread ?? null,
       timeout_minutes: cappedTimeoutMinutes,
       peer_post_parts: [],
       peer_post_done: false,
@@ -2254,7 +2346,7 @@ function createAgentMessages({
         throw new OpError(resolved.code, resolved.message);
       }
 
-      const { to, targetListener, archived, peer: isPeer = false } = resolved;
+      const { to, targetThread = null, targetListener, archived, peer: isPeer = false } = resolved;
       return withProjectSendLock(from.project, async () => {
         const limits = ctx.table.agentMessageLimits ?? DEFAULT_LIMITS;
         if (args.text.length > limits.max_characters) {
@@ -2368,6 +2460,7 @@ function createAgentMessages({
           to_launch: toLaunch,
           from_machine: fromMachine,
           peer_channel_id: peerChannelId,
+          target_thread: targetThread,
           timeout_minutes: timeoutMinutes,
           peer_post_parts: [],
           peer_post_done: false,
@@ -2791,6 +2884,7 @@ function createAgentMessages({
             to_machine: record.from?.machine ? (table?.machineLabel ?? null) : null,
             peer_channel_id: record.peer_channel_id ?? null,
             peer_message_id: record.peer_message_id ?? null,
+            target_thread: record.target_thread ?? record.to?.thread ?? null,
             timeout_minutes: record.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES,
             peer_post_parts: [],
             peer_post_done: false,

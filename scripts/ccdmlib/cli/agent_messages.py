@@ -619,6 +619,8 @@ def _public_conversation(conv: Dict[str, Any]) -> Dict[str, Any]:
     if conv.get("thread_id"):
         out["thread_id"] = conv["thread_id"]
         out["thread_name"] = conv.get("thread_name")
+    elif conv.get("thread"):
+        out["thread"] = conv["thread"]
     return out
 
 
@@ -631,6 +633,8 @@ def _format_conversation(conv: Optional[Dict[str, Any]], fallback_target: Option
             base = f"{conv['project']}/{conv['thread_id']} ({name})"
         else:
             base = f"{conv['project']}/{conv['thread_id']}"
+    elif conv.get("thread"):
+        base = f"{conv['project']}/{conv['thread']}"
     else:
         base = str(conv["project"])
     if conv.get("machine"):

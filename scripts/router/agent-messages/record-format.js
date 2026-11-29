@@ -29,9 +29,10 @@ function formatConversationLabel(conversation) {
   const base = conversation.provider
     ? `${conversation.project}-${conversation.provider}`
     : conversation.project;
-  const withThread = conversation.thread_id
-    ? `${base} › ${conversation.thread_name || conversation.thread_id}`
-    : base;
+  const threadLabel = conversation.thread_id
+    ? (conversation.thread_name || conversation.thread_id)
+    : (conversation.thread || null);
+  const withThread = threadLabel ? `${base} › ${threadLabel}` : base;
   return conversation.machine ? `${withThread} @ ${conversation.machine}` : withThread;
 }
 
