@@ -1,6 +1,6 @@
 ---
 name: root-commands
-description: Root's everyday commands on macOS and Windows (list, status, start, stop, restart, context report, usage report, restart yourself, Agent Message Grants, create a poll, transcribe a voice message), each with its triggers and its `scripts/ccdm` command.
+description: Root's everyday commands on macOS and Windows (list, status, start, stop, restart, context report, usage report, restart yourself, Agent Message Grants, Peer Machines, create a poll, transcribe a voice message), each with its triggers and its `scripts/ccdm` command.
 triggers:
   - "list"
   - "status"
@@ -16,6 +16,12 @@ triggers:
   - "allow agent messages"
   - "revoke agent messages"
   - "agent message grants"
+  - "peer"
+  - "peer machine"
+  - "peer setup"
+  - "add peer"
+  - "remove peer"
+  - "list peers"
   - "poll"
   - "voice message"
 edges:
@@ -25,11 +31,13 @@ edges:
     condition: when a start, stop or restart needs its checks and gotchas
   - target: patterns/manage-agent-message-grants.md
     condition: when allowing, revoking, or listing Agent Message Grants
+  - target: patterns/setup-peer-machines.md
+    condition: when setting up or updating Peer Machine settings across machines
   - target: patterns/register-project.md
     condition: when the request is to register or deregister a project
   - target: patterns/debug-discord-session.md
     condition: when a command here fails or a session does not answer
-last_updated: 2026-11-25
+last_updated: 2026-11-30
 ---
 
 # Root Commands
@@ -140,6 +148,22 @@ Triggers: `agent messages`, `allow agent messages`, `revoke agent messages`, `ag
    Each line prints `from -> to` and flags unregistered targets as `(stale)`.
 
 Never edit `agent_message_targets` in `registry.json` by hand, and project sessions never edit grants. The command uses the shared registry lock, and the Router hot-reloads the change on the next send with no Router or session restart. See `patterns/manage-agent-message-grants.md`.
+
+### Peer Machines
+Triggers: `peer`, `peer machine`, `peer setup`, `add peer`, `remove peer`, `list peers`.
+
+1. Set this machine's label (`^[a-z0-9][a-z0-9-]{0,31}$`):
+   `scripts/ccdm peer label <label>`
+2. Set the Peer Channel ID (must not be a project channel or root channel):
+   `scripts/ccdm peer channel <channel_id>`
+3. Record a Peer Machine by label and its root bot's Discord user ID (requires label and Peer Channel to be set first):
+   `scripts/ccdm peer add <label> <bot_user_id>`
+4. Remove a recorded Peer Machine (prints every Grant and Accept still naming `<label>:`; removing an unknown label exits 0 with nothing removed):
+   `scripts/ccdm peer remove <label>`
+5. Show this machine's label, Peer Channel, and recorded peers (`--json` for structured output):
+   `scripts/ccdm peer list [--json]`
+
+Only root manages Peer Machine settings, never hand-edit `registry.json`, and project sessions never edit them. The Peer Channel is created and permissioned once by hand in Discord; never create it or PATCH its permissions from a script. Changes use the shared registry lock and hot-reload in the Router with no Router or session restart. See `patterns/setup-peer-machines.md`.
 
 ### Create a poll
 Triggers: `poll`, `create a poll`.

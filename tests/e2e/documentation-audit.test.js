@@ -309,6 +309,7 @@ const runbookFiles = [
   ".mex/patterns/setup-chatgpt-codex-account.md",
   ".mex/patterns/setup-deepseek-codex.md",
   ".mex/patterns/setup-mimo-codex.md",
+  ".mex/patterns/setup-peer-machines.md",
 ];
 
 // Descriptive history, which records what was built and decided and is never
@@ -772,7 +773,7 @@ test("CLAUDE.md.example names POSIX-only commands only under macOS:, in the whol
 // Root's command entries, with the usage entry, "Discord Polls" and "Voice
 // Messages": the lines from "Commands" up to "Channel Routing Rules". They are
 // final. A change that rewrites one on purpose updates this hash with it.
-const ROOT_ENTRIES_SHA256 = "2fe86b3d82b8730522105ac8e440e74bcea3a8ecaee20cc0281cbfa4d92f1e41";
+const ROOT_ENTRIES_SHA256 = "e56b0f45cdd97ed1735d539aae60f5bcae8da5eee2e98b1502c4c9e6a8533584";
 
 test("root's command, usage and voice entries in CLAUDE.md.example are unchanged", () => {
   const { lines } = wholeFile(ROOT_ENTRIES.file);
@@ -784,6 +785,7 @@ test("root's command, usage and voice entries in CLAUDE.md.example are unchanged
     "#### 11. Usage report",
     "#### 12. Self-restart",
     "#### 13. Agent Message Grants",
+    "#### 14. Peer Machines",
     "### Discord Polls",
     "### Voice Messages",
   ]) {
@@ -828,6 +830,65 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   assert.match(registerPattern, /scripts\/ccdm agent-messages list/);
   assert.match(registerPattern, /scripts\/ccdm agent-messages revoke/);
   assert.match(registerPattern, /inherits a stale grant/i);
+});
+
+test("root's Peer Machine instructions name scripts/ccdm peer verbs and the hand-granted Peer Channel permissions rule", () => {
+  const commands = listedCommands();
+  assert.ok(commands.has("peer"), "peer is missing from scripts/ccdm --help");
+  const verbs = listedCommands("peer");
+  for (const verb of ["label", "channel", "add", "remove", "list"]) {
+    assert.ok(verbs.has(verb), `peer ${verb} is missing from scripts/ccdm peer --help`);
+  }
+
+  const agents = fs.readFileSync("AGENTS.md", "utf8");
+  assert.match(
+    agents,
+    /Peer Machine settings[^\n]*never edited by project sessions[^\n]*never hand-edited in `registry\.json`[^\n]*scripts\/ccdm peer label\|channel\|add\|remove\|list/,
+  );
+  assert.match(
+    agents,
+    /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*(?:PATCH|changed)[^\n]*script/i,
+  );
+
+  const claudeExample = fs.readFileSync("CLAUDE.md.example", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label <label>",
+    "scripts/ccdm peer channel <channel_id>",
+    "scripts/ccdm peer add <label> <bot_user_id>",
+    "scripts/ccdm peer remove <label>",
+    "scripts/ccdm peer list [--json]",
+  ]) {
+    assert.match(claudeExample, new RegExp(escape(phrase)), `CLAUDE.md.example is missing "${phrase}"`);
+  }
+  assert.match(claudeExample, /never hand-edit[^\n]*registry\.json/i);
+  assert.match(claudeExample, /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+
+  const rootCommands = fs.readFileSync(".mex/patterns/root-commands.md", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label <label>",
+    "scripts/ccdm peer channel <channel_id>",
+    "scripts/ccdm peer add <label> <bot_user_id>",
+    "scripts/ccdm peer remove <label>",
+    "scripts/ccdm peer list [--json]",
+  ]) {
+    assert.match(rootCommands, new RegExp(escape(phrase)), `root-commands.md is missing "${phrase}"`);
+  }
+  assert.match(rootCommands, /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+
+  const peerPattern = fs.readFileSync(".mex/patterns/setup-peer-machines.md", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label",
+    "scripts/ccdm peer channel",
+    "scripts/ccdm peer add",
+    "scripts/ccdm peer remove",
+    "scripts/ccdm peer list",
+    "Peer Channel",
+  ]) {
+    assert.match(peerPattern, new RegExp(escape(phrase)), `setup-peer-machines.md is missing "${phrase}"`);
+  }
+  assert.match(peerPattern, /created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+  assert.match(peerPattern, /both machines/i);
+  assert.match(fs.readFileSync(".mex/patterns/INDEX.md", "utf8"), /\[setup-peer-machines\.md\]\(setup-peer-machines\.md\)/);
 });
 
 test("every scripts/ccdm command in the skills and CLAUDE.md.example exists, with the variables the skills read", () => {

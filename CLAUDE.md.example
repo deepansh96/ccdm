@@ -42,6 +42,7 @@ Read the `registry.json` file in this project's root directory.
 - `root_allowed_user_ids`: extra users (besides the owner) who may talk to you in root channels. Guests can never reach you.
 - `category_ids`: CCDM-managed category IDs that guest roles are denied on
 - `codex_accounts` / `default_codex_account`: named Codex Homes
+- `machine` (`label`), `peers`, `peer_channel_id`: optional Peer Machine settings, managed only through `scripts/ccdm peer`
 
 **Projects** (`projects` object) — registered projects:
 - `path`: project directory
@@ -245,6 +246,25 @@ scripts/ccdm agent-messages list [<project>] [--json]
 - `revoke <from> <to>` removes the grant (including a stale target whose project was deregistered). It is idempotent; revoking an absent grant exits 0 and says there was nothing to remove.
 - `list [<project>] [--json]` prints one `from -> to` line per grant, flags targets that are no longer registered as `(stale)`, filters by `<project>` when given, and outputs JSON with `--json`.
 - The Router hot-reloads the registry, so `allow` and `revoke` take effect on the next send with no Router or session restart.
+
+#### 14. Peer Machines (`peer`, `setup peer`, `add peer`, `remove peer`, `list peers`)
+
+Manage this machine's Peer Machine settings with `scripts/ccdm peer`. The command is the same on macOS and Windows; only root manages peer settings, never hand-edit `registry.json`, and project sessions never edit them:
+
+```sh
+scripts/ccdm peer label <label>
+scripts/ccdm peer channel <channel_id>
+scripts/ccdm peer add <label> <bot_user_id>
+scripts/ccdm peer remove <label>
+scripts/ccdm peer list [--json]
+```
+
+- The Peer Channel is created and permissioned once by hand in Discord (private to the owner and the Peer Machines' root bots); never create it or PATCH its permissions from a script.
+- Setup is three commands per machine: `label`, `channel`, then `add`. `add` requires this machine's label and the Peer Channel to be set first.
+- Labels match `^[a-z0-9][a-z0-9-]{0,31}$`. Commands refuse anything the Router would reject (invalid syntax, peer label matching own label, non-Discord IDs, duplicate peer bot user IDs, or a Peer Channel that is already a project or root channel).
+- `remove <label>` removes the peer and prints every Agent Message Grant and Agent Message Accept left stale (still naming `<label>:`). Removing an unknown label exits 0 and says there is nothing to remove.
+- `list [--json]` shows this machine's label, the Peer Channel, and each recorded peer with its bot user ID.
+- Repeating a command with the same values changes nothing and exits 0. Every write uses the shared registry lock and hot-reloads in the Router with no Router or session restart.
 
 ### Discord Polls
 
