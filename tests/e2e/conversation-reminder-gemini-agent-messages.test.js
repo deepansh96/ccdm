@@ -9,6 +9,7 @@ import { PYTHON } from "./support/platform.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   routerEnv,
   routerRegistry,
@@ -244,7 +245,7 @@ test("Gemini channel Agent Messages leave reminder state unchanged across reques
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   writeProjectKey(workspace, "demo", "demo-gemini-key");
   writeProjectKey(workspace, "beta", "beta-gemini-key");
@@ -579,7 +580,7 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   if (WIN) await startThreadHost(workspace);
 

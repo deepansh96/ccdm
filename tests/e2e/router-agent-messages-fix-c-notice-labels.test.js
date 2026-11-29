@@ -12,6 +12,7 @@ import {
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   routerEnv,
   routerRegistry,
@@ -175,7 +176,7 @@ const promptTexts = (dir) => agyEvents(dir)
 test("Claude sender receives beta-codex and thread labels on expired and failed notices", async () => {
   const workspace = createNoticeWorkspace("claude");
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   writeThreadKey(workspace, BETA_THREAD_ID, "beta-thread-key");
@@ -316,7 +317,7 @@ test("Codex sender receives beta-codex and thread labels on expired and failed n
   fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
 
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   writeThreadKey(workspace, BETA_THREAD_ID, "beta-thread-key");
@@ -423,7 +424,7 @@ test("Gemini sender receives beta-codex and thread labels on expired and failed 
   });
 
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   writeThreadKey(workspace, BETA_THREAD_ID, "beta-thread-key");

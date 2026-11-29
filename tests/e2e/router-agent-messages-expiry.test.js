@@ -8,6 +8,8 @@ import { replaceFile } from "./support/platform.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   rawRouterSocket,
   routerRegistry,
@@ -168,10 +170,8 @@ test("an unanswered request expires at its timeout with ⚠️ on both request p
     "beta-thread-1": { type: 11, parentId: "beta-channel", name: "deploy-check" },
   });
   writeThreadKey(workspace, "beta-thread-1", "thread-key-1");
-  // A request that expires before delivery is dropped by design, so a loaded
-  // Windows runner needs a longer minute to deliver it first.
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1000" : "200" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(200) },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -186,7 +186,7 @@ test("an unanswered request expires at its timeout with ⚠️ on both request p
   });
   assert.equal(betaThread.hello.type, "hello_ok");
 
-  // Channel-to-channel request with 2 short minutes (400 ms; 2 s on Windows).
+  // Channel-to-channel request with 2 short minutes (400 ms; 1.6 s on Windows).
   const sent = await demo.request("agent_request", {
     target: "beta",
     text: "Please check build logs",
@@ -295,7 +295,7 @@ test("a request answered in time never gets ⚠️ or a notice, and revoking the
   }));
   const router = await routerWithWebhooks(workspace, ["demo", "beta"], {
     env: {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250),
       CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "20",
     },
   });
@@ -327,9 +327,9 @@ test("a request answered in time never gets ⚠️ or a notice, and revoking the
     () => `demo on-time reply: ${JSON.stringify(demo.events)}`,
   );
 
-  // Wait past expires_at (500ms) plus margin, then fence with a real owner message.
+  // Wait past expires_at (500 ms; 2 s on Windows) plus margin, then fence with a real owner message.
   const remainingMs = Date.parse(sentOnTime.result.expires_at) - Date.now();
-  if (remainingMs > 0) await new Promise((resolve) => setTimeout(resolve, remainingMs + 150));
+  if (remainingMs > 0) await new Promise((resolve) => setTimeout(resolve, remainingMs + agentScaledMs(150)));
   await fenceOwnerMessage(workspace, demo, "demo-channel", "fence-after-ontime-expiry");
 
   assert.deepEqual(
@@ -416,7 +416,7 @@ test("a reply whose project moved to another channel is request_failed and close
   }));
   const router = await routerWithWebhooks(workspace, ["demo", "beta"], {
     env: {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250),
       CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "20",
     },
   });

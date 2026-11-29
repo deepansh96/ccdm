@@ -9,6 +9,7 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   listenAsRouter,
   proofReply,
@@ -984,10 +985,8 @@ test("in a Claude thread session, Agent Messages wait for running turns, deliver
 
 test("in a Claude thread session, a request expiring while held is dropped and the thread's own expiry notice waits for the running turn to end", async () => {
   const workspace = claudeGateWorkspace();
-  // A request that expires before delivery is dropped by design, so a loaded
-  // Windows runner needs a longer minute to deliver the outgoing one first.
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1000" : "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   await startThreadSupervisor(workspace);
   const beta = await connectAgentProject(workspace, "beta", "beta-key");

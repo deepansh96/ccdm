@@ -7,6 +7,8 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import { replaceFile } from "./support/platform.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   rawRouterSocket,
   routerRegistry,
@@ -97,7 +99,7 @@ test("requests and replies enforce default max_characters of 4000, refuse 4001 w
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "200" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(200) },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -218,9 +220,8 @@ test("requests_per_hour enforces default 20 per sending project over a sliding w
     "beta-archived": { type: 11, parentId: "beta-channel", name: "closed-thread", archived: true },
   });
   writeThreadKey(workspace, "demo-thread-1", "demo-thread-key");
-  // Attempts 1..21 must all land inside one window. Windows runners need well
-  // over 4.5 s for them, so the window is longer there.
-  const windowMs = process.platform === "win32" ? 15000 : 4500;
+  // Attempts 1..21 must all land inside one window (4.5 s; 18 s on Windows).
+  const windowMs = agentScaledMs(4500);
   await routerWithWebhooks(workspace, ["demo", "beta", "gamma", "offline"], {
     env: { CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS: String(windowMs) },
   });
@@ -263,7 +264,7 @@ test("requests_per_hour enforces default 20 per sending project over a sliding w
   assert.equal(firstReply.ok, true, JSON.stringify(firstReply));
 
   // Separate attempt 1 from attempts 2..20 so we can observe the sliding window freeing exactly 1 slot.
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  await new Promise((resolve) => setTimeout(resolve, agentScaledMs(900)));
 
   // Attempts 2..17 (16 accepted + replied).
   for (let i = 2; i <= 17; i += 1) {
@@ -340,7 +341,7 @@ test("requests_per_hour enforces default 20 per sending project over a sliding w
   assert.equal(gammaSent.ok, true, JSON.stringify(gammaSent));
 
   // Wait until attempt 1 slides out of the window (attempts 2..20 are still inside it).
-  const waitMs = t1 + windowMs + 150 - Date.now();
+  const waitMs = t1 + windowMs + agentScaledMs(150) - Date.now();
   if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
 
   const afterSlide = await demo.request("agent_request", {
@@ -370,14 +371,14 @@ test("open_requests enforces default 5 per sending conversation, frees slots on 
   });
   writeThreadKey(workspace, "demo-thread-1", "demo-thread-key");
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
   const demoThread = await connectAgentThread(workspace, "demo", "demo-thread-1", "demo-thread-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
 
-  // Open 5 requests from demo channel: #1 expires after 2 short minutes (1000ms), #2..#5 stay open longer.
+  // Open 5 requests from demo channel: #1 expires after 2 short minutes (1 s; 4 s on Windows), #2..#5 stay open longer.
   const openIds = [];
   for (let i = 1; i <= 5; i += 1) {
     const sent = await demo.request("agent_request", {
@@ -449,6 +450,7 @@ test("open_requests enforces default 5 per sending conversation, frees slots on 
   await waitFor(
     () => demo.events.some((event) => event.event === "agent_message" && event.kind === "notice" && event.request_id === openIds[0]),
     () => `expiry notice for ${openIds[0]}: ${JSON.stringify(demo.events)}`,
+    agentScaledMs(5000),
   );
   const afterExpiry = await demo.request("agent_request", {
     target: "beta",

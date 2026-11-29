@@ -6,6 +6,8 @@ import test from "node:test";
 
 import {
   ROOT_TOKEN,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   routerRegistry,
   routerSocketPath,
@@ -86,13 +88,13 @@ test("an expiry whose ledger write fails once retries automatically, marks both 
     agent_message_limits: { open_requests: 1 },
   });
   const router = await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
 
-  // Open one request occupying the single open_requests slot (2 short minutes = 500ms).
+  // Open one request occupying the single open_requests slot (2 short minutes = 500 ms; 2 s on Windows).
   const sent = await demo.request("agent_request", {
     target: "beta",
     text: "Expire after transient ledger failure",
