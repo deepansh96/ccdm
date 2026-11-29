@@ -292,6 +292,17 @@ Agent Message scenarios drive the real Router (`scripts/router.js`), `scripts/cc
 - **Providers (request, reply, refusal, offline target, expiry, reconnect, duplicate delivery, own-turn isolation, and thread sender/target):** `claude-agent-messages.test.js`, `claude-agent-messages-gate.test.js`, `codex-agent-messages.test.js`, and `gemini-agent-messages.test.js`.
 - **Reminders and thread lifecycle:** `conversation-reminder-router-claude.test.js`, `conversation-reminder-thread-lifecycle.test.js`, `conversation-reminder-codex-agent-messages.test.js`, `conversation-reminder-gemini-agent-messages.test.js`, `conversation-reminder-discovery.test.js`, `thread-turn-reactions.test.js`, and `thread-capacity.test.js`.
 
+### Two Routers on One Fake Discord
+
+Cross-machine scenarios run two real `scripts/router.js serve` processes against one shared Contract-Checking Fake Discord, each with its own Test Workspace, registry, bot token, home directory, and Router state directory:
+
+- Start the first workspace with `createRouterWorkspace(registryA, { token?, botUser? })`, then create the second workspace on the first one's fake with `createPeerWorkspace(workspaceA, registryB, { token?, botUser? })` from `tests/e2e/support/router.js`. `createPeerWorkspace` points the second workspace's `CCDM_TEST_DISCORD_STATE` at the first workspace's state directory while keeping `CCDM_TEST_STATE`, `HOME`, `repoDir`, `registry.json`, and `routerStateDir` isolated per machine.
+- Start and stop each Router independently with `startRouter(workspaceA)` / `routerA.stop()` and `startRouter(workspaceB)` / `routerB.stop()`. Stopping or restarting one Router leaves the other connected, and the restarted Router logs back in as the same bot user.
+- Each bot token maps to a persistent bot identity in `fixtures.discord.botUsers` (defaulting to `fixture-bot-user-id` for the first token and `fixture-bot-user-id-2` for the second, or set explicitly with `registerBotUser(workspace, token, { id, username, tag? })`). `GET /api/v10/users/@me`, channel posts, and reactions resolve the bot user from the `Authorization: Bot <token>` header and reject malformed or unauthenticated requests into `malformedRequests`.
+- Each gateway client keeps its own delivery cursor and records every delivery in `deliveredMessages`, `deliveredReactions`, and `deliveredThreads` with its `clientUserId`. A channel message posted by a bot (not through a webhook) or a reaction a bot adds crosses once to every other connected gateway client with that bot as author/user, and is never echoed back to the poster.
+- `injectDiscordMessage(workspace, ...)` and `injectDiscordReaction(workspace, ...)` write to the shared fake Discord and deliver once to every connected client as any author: the owner, a third bot (`author: { id, username, bot: true }`), a webhook (`webhookId`), or a registered bot (`asBot: token`).
+- `tests/e2e/peer-harness-contract.test.js` covers the two-Router harness contract across Linux, macOS, and Windows.
+
 ## Diagnostics
 
 Command results include command metadata, cwd, redacted environment, stdout, stderr, exit code, signal, fixture state, and file snapshots. Diagnostics redact env values, headers, registry values, `.env` files, command lines, request bodies, OAuth tokens, Discord bot tokens, token-shaped strings, and `Authorization` headers before attaching failure context.

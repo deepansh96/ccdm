@@ -1818,8 +1818,9 @@ async function stopHeldChild(child) {
 // Node's os.homedir() reads USERPROFILE on Windows and os.tmpdir() reads TEMP/TMP;
 // Python reads USERPROFILE and tries TMPDIR before TEMP/TMP. SystemRoot, windir
 // and ComSpec come from the host because Windows programs fail to start without them.
-function workspaceEnv({ root, homeDir, tmpDir, stateDir, fixtureDir, platform = process.platform, hostEnv = process.env }) {
+function workspaceEnv({ root, homeDir, tmpDir, stateDir, discordStateDir, fixtureDir, platform = process.platform, hostEnv = process.env }) {
   const env = {
+    ...(discordStateDir ? { CCDM_TEST_DISCORD_STATE: discordStateDir } : {}),
     CCDM_TEST_STATE: stateDir,
     HOME: homeDir,
     NODE_OPTIONS: "",
@@ -1907,7 +1908,8 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
   const homeDir = path.join(tmpRoot, "home");
   const tmpDir = path.join(tmpRoot, "tmp");
   const fixtureDir = path.join(tmpRoot, "fixtures");
-  const env = workspaceEnv({ root, homeDir, tmpDir, stateDir, fixtureDir });
+  const discordStateDir = options.discordStateDir ?? null;
+  const env = workspaceEnv({ root, homeDir, tmpDir, stateDir, discordStateDir, fixtureDir });
   for (const dir of [repoDir, homeDir, tmpDir, stateDir, env.APPDATA, env.LOCALAPPDATA]) {
     if (dir) fs.mkdirSync(dir, { recursive: true });
   }
@@ -1923,6 +1925,7 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
   writeState(undefined, stateDir);
 
   const workspace = Object.freeze({
+    ...(discordStateDir ? { discordStateDir } : {}),
     env: Object.freeze(env),
     fixtureDir,
     homeDir,

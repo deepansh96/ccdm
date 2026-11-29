@@ -4,6 +4,7 @@ const https = require("node:https");
 const net = require("node:net");
 const path = require("node:path");
 
+const { nextEventSeq, resolveBotUser, tokenFromAuthorization } = require("./fake-discord-bots.cjs");
 const { replaceStateFile, withStateLock } = require("./state-lock.cjs");
 
 const originalHttpRequest = http.request.bind(http);
@@ -31,7 +32,9 @@ if (process.env.CCDM_TEST_WALL_OFFSET_FILE) {
 }
 
 const stateDir = process.env.CCDM_TEST_STATE;
+const discordStateDir = process.env.CCDM_TEST_DISCORD_STATE || stateDir;
 const stateFile = stateDir ? path.join(stateDir, "state.json") : null;
+const discordStateFile = discordStateDir ? path.join(discordStateDir, "state.json") : null;
 
 function initialState() {
   return {
@@ -58,34 +61,42 @@ function initialState() {
   };
 }
 
-function readState() {
-  if (!stateFile || !fs.existsSync(stateFile)) return initialState();
-  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+function readStateFrom(file) {
+  if (!file || !fs.existsSync(file)) return initialState();
+  return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function writeState(state) {
-  if (!stateDir || !stateFile) return;
-  fs.mkdirSync(stateDir, { recursive: true });
-  const tmp = path.join(stateDir, `.state.${process.pid}.${Date.now()}.tmp`);
+function writeStateTo(dir, file, state) {
+  if (!dir || !file) return;
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.state.${process.pid}.${Date.now()}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  replaceStateFile(tmp, stateFile);
+  replaceStateFile(tmp, file);
+}
+
+function readState() {
+  return readStateFrom(discordStateFile);
 }
 
 function updateState(updater) {
-  withStateLock(stateDir, () => {
-    const state = readState();
+  withStateLock(discordStateDir, () => {
+    const state = readStateFrom(discordStateFile);
     state.fixtures ||= {};
     state.fixtures.discord ||= {};
     state.fixtures.network ||= { blocked: [] };
     updater(state);
-    writeState(state);
+    writeStateTo(discordStateDir, discordStateFile, state);
   });
 }
 
 function recordBlocked(kind, target) {
-  updateState((state) => {
+  withStateLock(stateDir, () => {
+    const state = readStateFrom(stateFile);
+    state.fixtures ||= {};
+    state.fixtures.network ||= { blocked: [] };
     state.fixtures.network.blocked ||= [];
     state.fixtures.network.blocked.push({ kind, target });
+    writeStateTo(stateDir, stateFile, state);
   });
 }
 
@@ -219,15 +230,23 @@ function takeRateLimit(method, url) {
 }
 
 // Discord knows a created message's author from the token that created it.
-function authorForToken(authorization) {
+function authorForToken(authorization, state = null) {
   try {
     const root = process.env.CCDM_REMINDER_PROJECT_ROOT;
     const registry = JSON.parse(fs.readFileSync(path.join(root, "registry.json"), "utf8"));
     const bot = (registry.pool ?? []).find(entry => `Bot ${entry.token}` === authorization);
     if (bot?.app_id) return String(bot.app_id);
-  } catch { /* Fall back to the single-bot fixture identity. */ }
+  } catch { /* Fall back to the fixture bot identity. */ }
+  const token = tokenFromAuthorization(authorization);
+  const current = state ?? readState();
+  if (token && current?.fixtures?.discord?.botUsers?.[token]?.id) {
+    return current.fixtures.discord.botUsers[token].id;
+  }
   // The Router's token is the fake gateway's bot user.
-  if (process.env.CCDM_ROUTER_STATE_DIR) return "fixture-bot-user-id";
+  if (process.env.CCDM_ROUTER_STATE_DIR) {
+    if (token && state) return resolveBotUser(state, token).id;
+    return "fixture-bot-user-id";
+  }
   return "app";
 }
 
@@ -237,7 +256,7 @@ function createdReminders(state, channelId) {
   return (state.fixtures.discord.messages ?? [])
     .filter(message => !message.deleted && message.requestBody?.nonce && message.channelId === channelId)
     .map(message => ({ id: message.id, channel_id: message.channelId, content: message.content, type: 0,
-      attachments: [], author: { id: authorForToken(message.authorization), bot: true },
+      attachments: [], author: { id: message.authorId ?? authorForToken(message.authorization, state), bot: true },
       timestamp: message.timestamp }))
     .reverse();
 }
@@ -315,7 +334,8 @@ function channelMessage(state, messageId) {
     return { id: sent.id, channel_id: sent.channelId, content: sent.editedContent ?? sent.content,
       ...(sent.webhookId ? { webhook_id: sent.webhookId } : {}),
       author: sent.webhookId ? { id: sent.webhookId, username: sent.username, bot: true }
-        : { id: authorForToken(sent.authorization), bot: true } };
+        : { id: sent.authorId ?? authorForToken(sent.authorization, state),
+            ...(sent.authorUsername ? { username: sent.authorUsername } : {}), bot: true } };
   }
   for (const [channelId, history] of Object.entries(discord.history ?? {})) {
     const seeded = Array.isArray(history) && history.find(message => message.id === messageId);
@@ -716,9 +736,29 @@ function routeDiscordApi(url, init = {}) {
     });
   }
 
-  // The bot's own user, as the root token's holder sees it.
+  // The bot's own user, as the token's holder sees it.
   if (url.hostname === "discord.com" && url.pathname === "/api/v10/users/@me" && method === "GET") {
-    return response(JSON.stringify({ id: "fixture-bot-user-id", username: "fixture-bot", bot: true }), {
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let botUser;
+    updateState((state) => {
+      botUser = resolveBotUser(state, token);
+    });
+    return response(JSON.stringify({ id: botUser.id, username: botUser.username, bot: true }), {
       headers: { "content-type": "application/json" },
     });
   }
@@ -763,28 +803,101 @@ function routeDiscordApi(url, init = {}) {
 
   const createMessageMatch = /^\/api\/v10\/channels\/([^/]+)\/messages$/.exec(url.pathname);
   if (url.hostname === "discord.com" && createMessageMatch && method === "POST") {
-    const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let parsedBody;
+    try {
+      parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    } catch {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "invalid JSON body" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "body must be an object" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    if (parsedBody.content !== undefined && typeof parsedBody.content !== "string") {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "content must be a string" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    const hasEmbeds = Array.isArray(parsedBody.embeds) && parsedBody.embeds.length > 0;
+    const contentLength = [...(parsedBody.content ?? "")].length;
+    if ((!parsedBody.content && !hasEmbeds) || contentLength > 2000) {
+      const reason = contentLength > 2000 ? "Must be 2000 or fewer in length." : "Cannot send an empty message";
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body", errors: { content: reason } }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
     if (parsedBody.enforce_nonce && (!parsedBody.nonce || typeof parsedBody.nonce !== "string")) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "nonce required" });
+      });
       return response(JSON.stringify({ message: "nonce required" }), { status: 400 });
     }
     let created;
+    let botUser;
     let crashAfterAccept = false;
     let crashAfterResponseParsed = false;
     updateState((state) => {
       state.fixtures.discord.messages ||= [];
       state.fixtures.discord.reminderRequests ||= [];
       if (parsedBody.content === "👀") state.fixtures.discord.reminderRequests.push({ method: "POST" });
+      const resolvedId = authorForToken(authorization, state);
+      botUser = state.fixtures.discord.botUsers?.[token]
+        ?? (resolvedId === "app" && process.env.CCDM_REMINDER_PROJECT_ROOT && !process.env.CCDM_ROUTER_STATE_DIR
+          ? { id: "app", username: "app", bot: true }
+          : resolveBotUser(state, token));
       // Like Discord, enforce_nonce returns the same author's earlier message
       // only within a few minutes of its creation; afterwards it creates anew.
       const now = Date.parse(process.env.CCDM_REMINDER_CLOCK_FILE
         ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim() : new Date().toISOString());
       created = parsedBody.enforce_nonce && state.fixtures.discord.messages.find(entry =>
         entry.channelId === createMessageMatch[1] && entry.requestBody?.nonce === parsedBody.nonce &&
-        entry.authorization === headerValue(init.headers, "Authorization") &&
+        entry.authorization === authorization &&
         now - Date.parse(entry.timestamp) <= 3 * 60000);
       if (created) return;
       created = {
-        authorization: headerValue(init.headers, "Authorization"),
+        authorId: botUser.id,
+        authorUsername: botUser.username,
+        authorization,
         channelId: createMessageMatch[1],
         content: parsedBody.content ?? "",
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
@@ -798,6 +911,20 @@ function routeDiscordApi(url, init = {}) {
         } : {}),
       };
       state.fixtures.discord.messages.push(created);
+      // Bot posts cross to other connected gateway clients (never back to the poster).
+      (state.fixtures.discord.gatewayBotMessages ||= []).push({
+        seq: nextEventSeq(state),
+        id: created.id,
+        channelId: created.channelId,
+        content: created.content,
+        type: 0,
+        excludeUserId: botUser.id,
+        deliveredTo: [],
+        author: { id: botUser.id, username: botUser.username, bot: true },
+        attachments: [],
+        createdTimestamp: created.timestamp ? Date.parse(created.timestamp) : Date.now(),
+        ...(created.messageReference?.message_id ? { replyTo: created.messageReference.message_id } : {}),
+      });
       // Like Discord, a message posted into an archived, unlocked thread unarchives it.
       const thread = state.fixtures.discord.threads?.[createMessageMatch[1]];
       if (thread?.archived && !thread.locked) {
@@ -805,7 +932,7 @@ function routeDiscordApi(url, init = {}) {
         const updated = { ...current, archived: false };
         state.fixtures.discord.threads[thread.id] = updated;
         (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous: current,
-          delivered: false });
+          delivered: false, deliveredTo: [], seq: nextEventSeq(state) });
       }
       if (parsedBody.content === "👀" && state.fixtures.discord.crashAfterReminderAccept) {
         crashAfterAccept = true;
@@ -829,7 +956,13 @@ function routeDiscordApi(url, init = {}) {
         headers: { "content-type": "application/json" }, status: acceptedFailure.status,
       });
     }
-    const sentResponse = response(JSON.stringify({ id: created.id, content: created.content, timestamp: created.timestamp }), {
+    const sentResponse = response(JSON.stringify({
+      id: created.id,
+      channel_id: created.channelId,
+      content: created.content,
+      author: { id: botUser.id, username: botUser.username, bot: true },
+      timestamp: created.timestamp,
+    }), {
       headers: { "content-type": "application/json" },
     });
     if (crashAfterResponseParsed) {
@@ -930,15 +1063,78 @@ function routeDiscordApi(url, init = {}) {
 
   const reactionMatch = /^\/api\/v10\/channels\/([^/]+)\/messages\/([^/]+)\/reactions\/([^/]+)\/@me$/.exec(url.pathname);
   if (url.hostname === "discord.com" && reactionMatch && method === "PUT") {
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let decodedEmoji;
+    try {
+      decodedEmoji = decodeURIComponent(reactionMatch[3]);
+    } catch {
+      decodedEmoji = "";
+    }
+    if (!decodedEmoji || !decodedEmoji.trim()) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "invalid emoji",
+        });
+      });
+      return response(JSON.stringify({ code: 10014, message: "Unknown Emoji" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
     updateState((state) => {
       state.fixtures.discord.reactions ||= [];
       state.fixtures.discord.reactions.push({
-        authorization: headerValue(init.headers, "Authorization"),
+        authorization,
         channelId: reactionMatch[1],
         emoji: reactionMatch[3],
         messageId: reactionMatch[2],
         // In a known thread: whether it was archived when the reaction arrived.
         ...threadArchivedAt(state, reactionMatch[1]),
+      });
+      const resolvedId = authorForToken(authorization, state);
+      const botUser = state.fixtures.discord.botUsers?.[token]
+        ?? (resolvedId === "app" && process.env.CCDM_REMINDER_PROJECT_ROOT && !process.env.CCDM_ROUTER_STATE_DIR
+          ? { id: "app", username: "app", bot: true }
+          : resolveBotUser(state, token));
+      const targetMessage = channelMessage(state, reactionMatch[2]);
+      // Bot reactions cross to other connected gateway clients (never back to the reactor).
+      (state.fixtures.discord.gatewayBotReactions ||= []).push({
+        seq: nextEventSeq(state),
+        id: `bot-reaction-${state.fixtures.discord.reactions.length}`,
+        channelId: reactionMatch[1],
+        messageId: reactionMatch[2],
+        emoji: decodedEmoji,
+        excludeUserId: botUser.id,
+        deliveredTo: [],
+        user: { id: botUser.id, username: botUser.username, bot: true, partial: false },
+        message: targetMessage ? {
+          author: targetMessage.author,
+          content: targetMessage.content ?? "",
+          partial: false,
+          ...(targetMessage.webhook_id ? { webhookId: targetMessage.webhook_id } : {}),
+        } : {
+          author: { id: botUser.id, username: botUser.username, bot: true },
+          content: "",
+          partial: false,
+        },
       });
     });
     return response("", { status: 204 });
@@ -1028,11 +1224,12 @@ function routeDiscordApi(url, init = {}) {
       state.fixtures.discord.threadCreates ||= [];
       const threadId = messageId ?? String(1600000000000000000n + BigInt(state.fixtures.discord.threadCreates.length + 1));
       thread = { id: threadId, type: messageId ? 11 : (body.type ?? 11), parentId: channelId, parentType: 0,
-        name: body.name, ownerId: authorForToken(authorization), archived: false,
+        name: body.name, ownerId: authorForToken(authorization, state), archived: false,
         autoArchiveDuration: body.auto_archive_duration ?? 4320 };
       state.fixtures.discord.threadCreates.push({ authorization, body, channelId, messageId, threadId });
       (state.fixtures.discord.threads ||= {})[threadId] = thread;
-      (state.fixtures.discord.injectedThreads ||= []).push({ delivered: false, newlyCreated: true, ...thread });
+      (state.fixtures.discord.injectedThreads ||= []).push({ delivered: false, deliveredTo: [],
+        seq: nextEventSeq(state), newlyCreated: true, ...thread });
     });
     return response(JSON.stringify(threadChannel(thread)), {
       headers: { "content-type": "application/json" }, status: 201,
@@ -1073,13 +1270,14 @@ function routeDiscordApi(url, init = {}) {
         const now = Date.now();
         updated.archiveTimestamp = new Date(now).toISOString();
         (state.fixtures.discord.auditLogEntries ||= []).unshift({
-          id: String((BigInt(now) - 1420070400000n) << 22n), user_id: authorForToken(authorization),
+          id: String((BigInt(now) - 1420070400000n) << 22n), user_id: authorForToken(authorization, state),
           target_id: previous.id, action_type: 111,
           changes: [{ key: "archived", old_value: Boolean(previous.archived), new_value: body.archived }],
         });
       }
       state.fixtures.discord.threads[previous.id] = updated;
-      (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous, delivered: false });
+      (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous,
+        delivered: false, deliveredTo: [], seq: nextEventSeq(state) });
     });
     return response(JSON.stringify(status === 200 ? threadChannel(updated) :
       { code: denied ? 50013 : 10003, message: denied ? "Missing Permissions" : "Unknown Channel" }), {
