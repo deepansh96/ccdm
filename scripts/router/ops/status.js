@@ -84,6 +84,20 @@ async function projectStatus(ctx, route) {
   };
 }
 
+function peerStatus(ctx) {
+  const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
+  const peers = [...(ctx.table.peers?.values() ?? [])].map(peer => ({
+    label: peer.label,
+    bot_user_id: peer.bot_user_id,
+    ignored: Boolean(ownBotId && peer.bot_user_id === ownBotId),
+  }));
+  return {
+    label: ctx.table.machineLabel ?? null,
+    channel_id: ctx.table.peerChannelId ?? null,
+    peers,
+  };
+}
+
 async function status(ctx, args = {}) {
   const projects = await mapLimited([...ctx.table.projects.values()], STATUS_CONCURRENCY,
     route => projectStatus(ctx, route));
@@ -103,6 +117,7 @@ async function status(ctx, args = {}) {
     projects,
     scope_violations: ctx.violations(),
     agent_messages: ctx.agentMessages.status(),
+    peer: peerStatus(ctx),
     ...(args.project === undefined ? {} : { target: await target(ctx, String(args.project)) }),
   };
 }

@@ -7,9 +7,11 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
   connectSession,
+  rawRouterSocket,
   routerEnv,
   createRouterWorkspace,
   routerRegistry,
+  routerWithWebhooks,
   runRouterCli,
   startRouter,
   waitFor,
@@ -231,4 +233,260 @@ test("deregistering a project revokes its listener and op-only connections while
   await assert.rejects(rootOps.client.request("fetch_messages", { channel_id: "demo-channel", limit: 5 }),
     { code: "scope_violation" });
   assert.deepEqual(beta.events, []);
+});
+
+test("invalid peer settings fail reload, report the problem in router status, and keep routing owner messages", async () => {
+  const workspace = createRouterWorkspace();
+  writeProjectKey(workspace, "demo", "demo-key");
+  const router = await startRouter(workspace, { env: RELOAD_ENV });
+  const demo = await connectSession(workspace, "demo", "demo-key");
+  const beforeStatus = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const loadedBefore = beforeStatus.registry_loaded_at;
+  const good = routerRegistry();
+  const validPeerBase = {
+    ...good,
+    machine: { label: "mac" },
+    peer_channel_id: "2345678901",
+    peers: { win: { bot_user_id: "1234567890" } },
+  };
+  const label33 = "a".repeat(33);
+  const invalid = [
+    [{ ...good, machine: "mac" }, /machine must be an object/],
+    [{ ...good, machine: null }, /machine must be an object/],
+    [{ ...good, machine: { label: "Mac" } }, /machine\.label/],
+    [{ ...good, machine: { label: "-mac" } }, /machine\.label/],
+    [{ ...good, machine: { label: label33 } }, /machine\.label/],
+    [{ ...validPeerBase, peers: { Win: { bot_user_id: "1234567890" } } }, /peers\.Win/],
+    [{ ...validPeerBase, peers: { "-win": { bot_user_id: "1234567890" } } }, /peers\.-win/],
+    [{ ...validPeerBase, peers: { [label33]: { bot_user_id: "1234567890" } } }, new RegExp(`peers\\.${label33}`)],
+    [{ ...validPeerBase, peers: { mac: { bot_user_id: "1234567890" } } }, /peers\.mac.*machine\.label/],
+    [{ ...validPeerBase, peers: ["win"] }, /peers must be an object/],
+    [{ ...validPeerBase, peers: { win: "1234567890" } }, /peers\.win must be an object/],
+    [{ ...validPeerBase, peers: { win: {} } }, /peers\.win.*bot_user_id must be a Discord ID/],
+    [{ ...validPeerBase, peers: { win: { bot_user_id: "not an id" } } }, /peers\.win.*bot_user_id must be a Discord ID/],
+    [{
+      ...validPeerBase,
+      peers: {
+        win: { bot_user_id: "1234567890" },
+        linux: { bot_user_id: "1234567890" },
+      },
+    }, /peers\.linux.*bot_user_id.*win/],
+    [{ ...good, peer_channel_id: "" }, /peer_channel_id must be a Discord ID/],
+    [{ ...good, peer_channel_id: "not an id" }, /peer_channel_id must be a Discord ID/],
+    [{ ...good, peer_channel_id: null }, /peer_channel_id must be a Discord ID/],
+    [{ ...good, peer_channel_id: "demo-channel" }, /peer_channel_id is already project demo's channel/],
+    [{ ...good, root_channels: ["root-channel"], peer_channel_id: "root-channel" }, /peer_channel_id is already a root channel/],
+    [{ ...good, peer_channel_id: "2345678901", peers: { win: { bot_user_id: "1234567890" } } }, /peers.*machine\.label/],
+    [{ ...good, machine: { label: "mac" }, peers: { win: { bot_user_id: "1234567890" } } }, /peers.*peer_channel_id/],
+    [{ ...good, projects: { ...good.projects, demo: { ...good.projects.demo, agent_message_accepts: "win:beta-win" } } },
+      /project demo: agent_message_accepts must be a list of non-empty strings/],
+    [{ ...good, projects: { ...good.projects, demo: { ...good.projects.demo, agent_message_accepts: [""] } } },
+      /project demo: agent_message_accepts must be a list of non-empty strings/],
+    [{ ...good, projects: { ...good.projects, demo: { ...good.projects.demo, agent_message_accepts: [123] } } },
+      /project demo: agent_message_accepts must be a list of non-empty strings/],
+  ];
+
+  for (const [registry, pattern] of invalid) {
+    const failures = () => router.stdout.split("registry_reload_failed").length - 1;
+    const before = failures();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    replaceRegistry(workspace, registry);
+    await waitFor(() => failures() > before, () => `peer schema failure for ${pattern}:\n${router.stdout}`);
+    const statusJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+    assert.equal(statusJson.registry_loaded_at, loadedBefore);
+    assert.match(statusJson.registry_error.message, pattern);
+  }
+
+  injectMessage(workspace, "owner-while-peer-invalid", { id: OWNER_ID, username: "Owner" });
+  await waitFor(() => demo.events.length > 0, () => `owner message while peer config invalid:\n${router.stdout}`);
+  assert.deepEqual(demo.events.map(event => event.event === "revoked" ? "revoked" : event.message_id),
+    ["owner-while-peer-invalid"]);
+  assert.doesNotMatch(router.stdout, /registry reloaded/);
+});
+
+test("router status reports peer settings, extra keys, hot-reloaded edits, and an ignored own-bot peer", async () => {
+  const workspace = createRouterWorkspace(routerRegistry(), {
+    botUser: { id: "9000000001", username: "mac-root-bot" },
+  });
+  const router = await startRouter(workspace, { env: RELOAD_ENV });
+
+  // No peer settings: empty peer block, existing fields unchanged.
+  const unsetJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const unsetText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(unsetJson.gateway, "ready");
+  assert.deepEqual(unsetJson.peer, { label: null, channel_id: null, peers: [] });
+  assert.match(unsetText, /\npeer: label=none channel=none peers=0\n/);
+
+  // Valid PRD settings plus extra keys inside `machine` and a peer entry.
+  const base = routerRegistry();
+  await afterReload(router, () => replaceRegistry(workspace, {
+    ...base,
+    machine: { label: "mac", id: "machine-uuid-1", category_ids: ["cat-1"] },
+    peers: {
+      win: { bot_user_id: "1234567890", id: "peer-uuid-2", link: { host: "win.ts.net" } },
+    },
+    peer_channel_id: "2345678901",
+    projects: {
+      ...base.projects,
+      demo: {
+        ...base.projects.demo,
+        agent_message_targets: ["beta", "win:beta-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }));
+
+  const setJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const setText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(setJson.registry_error, null);
+  assert.deepEqual(setJson.peer, {
+    label: "mac",
+    channel_id: "2345678901",
+    peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
+  });
+  assert.match(setText, /\npeer: label=mac channel=2345678901 peers=1\n  win bot_user_id=1234567890\n/);
+
+  // Hot-reload each field with no restart, including a peer whose bot_user_id is this Router's own bot.
+  await afterReload(router, () => replaceRegistry(workspace, {
+    ...base,
+    machine: { label: "mac-studio" },
+    peers: {
+      win: { bot_user_id: "1234567890" },
+      selfpeer: { bot_user_id: "9000000001" },
+    },
+    peer_channel_id: "2345678902",
+    projects: {
+      ...base.projects,
+      demo: {
+        ...base.projects.demo,
+        agent_message_accepts: ["win:other-win"],
+      },
+    },
+  }));
+
+  const updatedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const updatedText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(updatedJson.registry_error, null);
+  assert.deepEqual(updatedJson.peer, {
+    label: "mac-studio",
+    channel_id: "2345678902",
+    peers: [
+      { label: "win", bot_user_id: "1234567890", ignored: false },
+      { label: "selfpeer", bot_user_id: "9000000001", ignored: true },
+    ],
+  });
+  assert.match(
+    updatedText,
+    /\npeer: label=mac-studio channel=2345678902 peers=2\n  win bot_user_id=1234567890\n  selfpeer bot_user_id=9000000001 ignored \(own bot\)\n/,
+  );
+
+  // Removing peer settings hot-reloads back to empty peer block, still one Router start.
+  await afterReload(router, () => replaceRegistry(workspace, base));
+  const clearedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  assert.deepEqual(clearedJson.peer, { label: null, channel_id: null, peers: [] });
+  assert.equal(router.stdout.split("router ready").length - 1, 1);
+});
+
+async function connectCapableProject(workspace, project, key) {
+  const socket = await rawRouterSocket(workspace);
+  socket.send({ type: "hello", v: 1, role: "project", project, key, capabilities: ["agent_messages"] });
+  const hello = await waitFor(
+    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
+    () => `${project} hello: ${JSON.stringify(socket.frames)}`,
+  );
+  assert.equal(hello.type, "hello_ok", JSON.stringify(hello));
+  let seq = 0;
+  return {
+    ...socket,
+    get events() { return socket.frames.filter((frame) => frame.type === "event"); },
+    async request(op, args = {}) {
+      const id = `req-${++seq}`;
+      socket.send({ type: "request", id, op, args });
+      return waitFor(
+        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
+        () => `${op} response: ${JSON.stringify(socket.frames)}`,
+      );
+    },
+  };
+}
+
+test("no-effect target and accept entries load without error while local grants work and invalid targets are refused not_granted", async () => {
+  const noEffectTargets = [
+    "ghost:beta-win",
+    "mac:beta",
+    "bad:",
+    ":bad",
+    "win:a:b",
+    "BadLabel:beta-win",
+    "far",
+  ];
+  const workspace = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: "2345678901",
+    projects: {
+      alpha: {
+        channel_id: "alpha-channel",
+        type: "claude",
+        transport: "router",
+        agent_message_targets: ["beta", ...noEffectTargets],
+        agent_message_accepts: ["win:beta-win", "ghost:beta-win", "mac:beta", "bad:", ":bad", "win:a:b", "no-colon", "far"],
+      },
+      beta: {
+        channel_id: "beta-channel",
+        type: "codex",
+        transport: "router",
+      },
+      far: {
+        channel_id: "far-channel",
+        type: "claude",
+        transport: "router",
+        path: "remote:vm:/srv/far",
+        agent_message_targets: ["beta", "win:beta-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  });
+  await routerWithWebhooks(workspace, ["alpha", "beta"], { env: RELOAD_ENV });
+
+  const statusJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  assert.equal(statusJson.registry_error, null);
+  assert.deepEqual(statusJson.peer, {
+    label: "mac",
+    channel_id: "2345678901",
+    peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
+  });
+
+  const alpha = await connectCapableProject(workspace, "alpha", "alpha-key");
+  const beta = await connectCapableProject(workspace, "beta", "beta-key");
+
+  // Local grant beside the no-effect entries still works.
+  const localSend = await alpha.request("agent_request", {
+    target: "beta",
+    text: "hello local beta",
+    idempotency_key: "local-ok-1",
+  });
+  assert.equal(localSend.ok, true, JSON.stringify(localSend));
+  await waitFor(
+    () => beta.events.some((event) => event.event === "agent_message" && event.request_id === localSend.result.request_id),
+    () => `beta agent_message delivery: ${JSON.stringify(beta.events)}`,
+  );
+
+  // Every no-effect target entry is still refused `not_granted`.
+  for (const [index, target] of noEffectTargets.entries()) {
+    const refused = await alpha.request("agent_request", {
+      target,
+      text: `to ${target}`,
+      idempotency_key: `no-effect-${index}`,
+    });
+    assert.equal(refused.ok, false, `expected not_granted for ${target}`);
+    assert.equal(refused.error.code, "not_granted", `wrong code for ${target}: ${JSON.stringify(refused)}`);
+  }
+
+  // Only the valid local grant is exposed by `agent_targets`.
+  const listed = await alpha.request("agent_targets");
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  assert.deepEqual(listed.result.targets, [{ project: "beta", channel_live: true, threads: [] }]);
 });

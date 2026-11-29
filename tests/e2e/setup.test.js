@@ -55,6 +55,17 @@ test("registry example documents default Agent Message limits and project target
     max_characters: 4000,
   });
   assert.deepEqual(registryExample.projects["example-project"].agent_message_targets, []);
+  assert.deepEqual(registryExample.projects["example-project"].agent_message_accepts, []);
+});
+
+test("registry example documents peer machine settings", () => {
+  const registryExample = JSON.parse(fs.readFileSync("registry.example.json", "utf8"));
+
+  assert.deepEqual(registryExample.machine, { label: "mac" });
+  assert.deepEqual(registryExample.peers, {
+    win: { bot_user_id: "YOUR_PEER_BOT_USER_ID" },
+  });
+  assert.equal(registryExample.peer_channel_id, "YOUR_PEER_CHANNEL_ID");
 });
 
 test("registry example has no thread status channel or owner ping setting", () => {

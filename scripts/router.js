@@ -299,6 +299,16 @@ async function status(json = false) {
       console.log(`  ${refusal.at} from=${formatAgentConversation(refusal.from)} target=${refusal.target} code=${refusal.code}`);
     }
   }
+  if (result.peer) {
+    const label = result.peer.label ?? "none";
+    const channel = result.peer.channel_id ?? "none";
+    const peers = result.peer.peers ?? [];
+    console.log(`peer: label=${label} channel=${channel} peers=${peers.length}`);
+    for (const peer of peers) {
+      const ignored = peer.ignored ? " ignored (own bot)" : "";
+      console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+    }
+  }
 }
 
 function formatAgentConversation(conversation) {
