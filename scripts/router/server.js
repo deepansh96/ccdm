@@ -550,6 +550,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     handlePeerReaction(reaction, user) {
       return peerChannel.handleReaction(reaction, user);
     },
+    syncPeerClock() {
+      return peerChannel.syncClock();
+    },
     // A reloaded registry can move a connected project's channel or webhook,
     // or deregister the project, which revokes its connections. A moved
     // channel (or changed type) is pushed to each of the project's
@@ -583,6 +586,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
         }
       }
       agentMessages.onRoutesRefreshed();
+      if (getTable().peerChannelId && !peerChannel.hasClockSample()) {
+        peerChannel.syncClock().catch(error => log(`peer_clock_sync_failed error=${error.message}`));
+      }
     },
     close() {
       keysWatcher?.close();

@@ -2,7 +2,7 @@
 
 // Peer Channel owner (ADR 0010): posts and receives Agent Requests (and later
 // replies, marks, and catch-up) in the shared Discord Peer Channel.
-const { DiscordError, discordRequest, withDeadline } = require("../discord-rest.js");
+const { DiscordError, discordRequest, onDiscordResponse, withDeadline } = require("../discord-rest.js");
 const { peerLabelForBot } = require("../registry.js");
 const {
   formatPeerReplyParts,
@@ -79,26 +79,99 @@ function createPeerChannel({ context, getTable = null, log }) {
   let inboundQueue = Promise.resolve();
   // Multi-part assembly buffer keyed by `${fromMachine}:${kind}:${id}`.
   const assemblies = new Map();
+  // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
+  let clockOffsetMs = null;
+  let clockSyncPromise = null;
   let handlers = {
     onRequest: null,
     onRequestPart1: null,
     onReply: null,
     onReaction: null,
+    onClockUpdated: null,
     isKnownRequest: null,
     isKnownReply: null,
   };
   let closed = false;
 
+  function applyClockOffset(nextOffsetMs) {
+    const prev = clockOffsetMs;
+    clockOffsetMs = nextOffsetMs;
+    if (prev === null || Math.abs(nextOffsetMs - prev) > 50) {
+      handlers.onClockUpdated?.(nextOffsetMs);
+    }
+  }
+
+  function observeDiscordResponse({ localMidMs, dateHeader, createdTimestamp }) {
+    if (closed || !Number.isFinite(localMidMs)) return;
+    if (typeof createdTimestamp === "string") {
+      const tsMs = Date.parse(createdTimestamp);
+      if (Number.isFinite(tsMs)) {
+        applyClockOffset(tsMs - localMidMs);
+        return;
+      }
+    }
+    if (typeof dateHeader === "string" && dateHeader) {
+      const dateMs = Date.parse(dateHeader);
+      if (Number.isFinite(dateMs)) {
+        // HTTP Date has 1-second resolution (floored): true Discord time is in
+        // [dateMs, dateMs + 999]. Preserve a more precise offset when consistent.
+        const low = dateMs - localMidMs;
+        const high = dateMs + 999 - localMidMs;
+        if (clockOffsetMs === null || clockOffsetMs < low || clockOffsetMs > high) {
+          applyClockOffset(low);
+        }
+      }
+    }
+  }
+
+  const unsubscribeClock = onDiscordResponse(observeDiscordResponse);
+
+  function hasClockSample() {
+    return clockOffsetMs !== null;
+  }
+
+  function discordOffsetMs() {
+    return clockOffsetMs ?? 0;
+  }
+
+  function discordNowMs() {
+    return Date.now() + (clockOffsetMs ?? 0);
+  }
+
+  function toLocalMs(discordMs) {
+    return discordMs - (clockOffsetMs ?? 0);
+  }
+
+  function toLocalIso(discordMs) {
+    return new Date(toLocalMs(discordMs)).toISOString();
+  }
+
+  async function syncClock({ force = false } = {}) {
+    if (closed) return false;
+    if (!force && clockOffsetMs !== null) return true;
+    if (clockSyncPromise) return clockSyncPromise;
+    clockSyncPromise = withDeadline(null, () => discordRequest("GET", "/users/@me", { token: context.token }))
+      .then(() => clockOffsetMs !== null)
+      .catch(error => {
+        log?.(`peer_clock_sync_failed error=${error.message}`);
+        return false;
+      })
+      .finally(() => {
+        clockSyncPromise = null;
+      });
+    return clockSyncPromise;
+  }
+
   function setHandlers(nextHandlers = {}) {
     handlers = { ...handlers, ...nextHandlers };
   }
 
-  function pruneAssemblies(now) {
+  function pruneAssemblies(localNow, discordNow) {
     const maxAgeMs = MAX_TIMEOUT_MINUTES * readMinuteMs();
     for (const [key, entry] of assemblies) {
-      if (entry.expiresAtMs !== null && now >= entry.expiresAtMs) {
+      if (entry.expiresAtMs !== null && discordNow >= entry.expiresAtMs) {
         assemblies.delete(key);
-      } else if (now - entry.createdAtMs > maxAgeMs) {
+      } else if (localNow - entry.createdAtMs > maxAgeMs) {
         assemblies.delete(key);
       }
     }
@@ -195,7 +268,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     };
   }
 
-  async function processInboundMessage(message) {
+  async function processInboundMessage(message, { onlyReplyForRequestId = null } = {}) {
     if (closed || !message) return;
     const table = getTable?.() ?? null;
     if (!table?.peerChannelId || !table?.machineLabel) return;
@@ -218,8 +291,16 @@ function createPeerChannel({ context, getTable = null, log }) {
     const parsed = parsePeerMessage(message.content);
     if (!parsed) return;
 
+    if (onlyReplyForRequestId !== null) {
+      if (!parsed.continuation) {
+        if (parsed.envelope.kind !== "reply" || parsed.envelope.id !== onlyReplyForRequestId) return;
+      } else if (parsed.kind !== "reply" || parsed.id !== onlyReplyForRequestId) {
+        return;
+      }
+    }
+
     const now = Date.now();
-    pruneAssemblies(now);
+    pruneAssemblies(now, discordNowMs());
 
     if (!parsed.continuation) {
       const { envelope, body } = parsed;
@@ -445,6 +526,98 @@ function createPeerChannel({ context, getTable = null, log }) {
     return enqueueInbound(() => processInboundReaction(reaction, user));
   }
 
+  async function readExchangeBeforeExpiry({
+    channelId,
+    part1MessageId,
+    requestId,
+    peerLabel,
+    peerBotId,
+    shouldCheckMarks = () => true,
+  }) {
+    if (closed || !channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) return;
+    const MAX_HISTORY_PAGES = 10;
+    const PAGE_LIMIT = 100;
+    const seenIds = new Set([String(part1MessageId)]);
+    const chronological = [];
+    let after = String(part1MessageId);
+
+    try {
+      for (let pageIndex = 0; pageIndex < MAX_HISTORY_PAGES; pageIndex += 1) {
+        if (closed) return;
+        const page = await discordRequest("GET", `/channels/${channelId}/messages`, {
+          token: context.token,
+          query: { after, limit: PAGE_LIMIT },
+        });
+        if (!Array.isArray(page) || page.length === 0) break;
+        // Discord returns messages newest-first even with `after`; reversing one
+        // page restores oldest-first order across sequential `after` pages.
+        for (let i = page.length - 1; i >= 0; i -= 1) {
+          const item = page[i];
+          const itemId = item?.id ? String(item.id) : "";
+          if (!itemId || seenIds.has(itemId)) continue;
+          seenIds.add(itemId);
+          chronological.push(item);
+        }
+        const newestId = page[0]?.id ? String(page[0].id) : "";
+        if (!newestId || newestId === after || page.length < PAGE_LIMIT) break;
+        after = newestId;
+      }
+    } catch (error) {
+      log?.(`peer_pre_expiry_history_failed id=${requestId} channel=${channelId} error=${error.message}`);
+    }
+
+    if (chronological.length > 0 && !closed) {
+      await enqueueInbound(async () => {
+        for (const msg of chronological) {
+          if (closed) return;
+          await processInboundMessage(msg, { onlyReplyForRequestId: requestId });
+        }
+      });
+    }
+
+    if (closed || !shouldCheckMarks()) return;
+
+    let part1Message = null;
+    try {
+      part1Message = await discordRequest("GET", `/channels/${channelId}/messages/${part1MessageId}`, {
+        token: context.token,
+      });
+    } catch (error) {
+      if (!(error instanceof DiscordError && error.status === 404)) {
+        log?.(`peer_pre_expiry_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
+      }
+      return;
+    }
+
+    const reactions = Array.isArray(part1Message?.reactions) ? part1Message.reactions : [];
+    for (const reaction of reactions) {
+      if (closed || !shouldCheckMarks()) return;
+      if (reaction?.emoji?.id) continue;
+      const emoji = reaction?.emoji?.name;
+      if (!refusalCodeForPeerMark(emoji)) continue;
+      let users = [];
+      try {
+        users = await discordRequest(
+          "GET",
+          `/channels/${channelId}/messages/${part1MessageId}/reactions/${encodeURIComponent(emoji)}`,
+          { token: context.token, query: { limit: 100 } },
+        );
+      } catch (error) {
+        log?.(`peer_pre_expiry_reaction_failed id=${requestId} emoji=${emoji} error=${error.message}`);
+        continue;
+      }
+      const fromPeerBot = Array.isArray(users)
+        && users.some(user => user && String(user.id) === String(peerBotId) && user.bot === true);
+      if (!fromPeerBot) continue;
+      await enqueueInbound(() => handlers.onReaction?.({
+        peerChannelId: channelId,
+        fromMachine: peerLabel,
+        messageId: String(part1MessageId),
+        emoji,
+      }));
+    }
+  }
+
   function sleepTracked(ms) {
     if (closed || ms <= 0) return Promise.resolve();
     return new Promise(resolve => {
@@ -461,6 +634,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     channelId,
     messages,
     existingParts = [],
+    checkExpiryBeforeFirstAttempt = true,
     onPartPosted,
     onPart1Timestamp,
   }) {
@@ -469,17 +643,20 @@ function createPeerChannel({ context, getTable = null, log }) {
     const minute = readMinuteMs();
     const baseRetryMs = Math.max(MIN_RETRY_MS, Math.min(INITIAL_RETRY_CAP_MS, Math.round(minute / 4)));
     const maxRetryMs = Math.max(baseRetryMs, Math.min(MAX_RETRY_CAP_MS, minute));
+    const currentNowMs = () => (exchange.from?.machine || exchange.peer_expiry_fixed ? discordNowMs() : Date.now());
 
     for (let index = 0; index < messages.length; index += 1) {
       if (messageIds[index]) continue;
       let backoffMs = baseRetryMs;
+      let attempted = false;
       for (;;) {
         if (closed || exchange.state !== "open") {
           return { ok: false, permanent: false, reason: "exchange closed" };
         }
-        if (Date.now() >= exchange.expires_at_ms) {
+        if ((checkExpiryBeforeFirstAttempt || attempted) && currentNowMs() >= exchange.expires_at_ms) {
           return { ok: false, permanent: false, expired: true, reason: "request expired before Peer Channel post completed" };
         }
+        attempted = true;
         try {
           const posted = await discordRequest("POST", `/channels/${channelId}/messages`, {
             token: context.token,
@@ -511,7 +688,7 @@ function createPeerChannel({ context, getTable = null, log }) {
               reason: `Peer Channel post refused: ${error.message}`,
             };
           }
-          const remainingMs = exchange.expires_at_ms - Date.now();
+          const remainingMs = exchange.expires_at_ms - currentNowMs();
           if (closed || exchange.state !== "open" || remainingMs <= 0) {
             return { ok: false, permanent: false, expired: true, reason: error.message };
           }
@@ -577,12 +754,14 @@ function createPeerChannel({ context, getTable = null, log }) {
       channelId,
       messages,
       existingParts: exchange.peer_reply_post_parts ?? [],
+      checkExpiryBeforeFirstAttempt: false,
       onPartPosted,
     });
   }
 
   function close() {
     closed = true;
+    unsubscribeClock();
     assemblies.clear();
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
@@ -594,7 +773,14 @@ function createPeerChannel({ context, getTable = null, log }) {
     markMessage,
     handleMessage,
     handleReaction,
+    readExchangeBeforeExpiry,
     setHandlers,
+    hasClockSample,
+    discordOffsetMs,
+    discordNowMs,
+    toLocalMs,
+    toLocalIso,
+    syncClock,
     close,
   };
 }

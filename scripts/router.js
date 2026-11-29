@@ -213,6 +213,9 @@ async function serve() {
   bot.id = client.user.id;
   gateway.state = "ready";
   markGatewayReady();
+  if (table.peerChannelId) {
+    server.syncPeerClock().catch(error => log(`peer_clock_sync_failed error=${error.message}`));
+  }
   log(`router ready: ${table.projects.size} router project(s), socket ${socketPath()}`);
 }
 

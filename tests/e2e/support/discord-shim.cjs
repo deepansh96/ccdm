@@ -112,6 +112,13 @@ function repliedUser(client, raw) {
   return null;
 }
 
+function discordClockNowMs(state = null) {
+  const discord = (state ?? readState()).fixtures?.discord;
+  if (Number.isFinite(discord?.clockNowMs)) return discord.clockNowMs;
+  if (Number.isFinite(discord?.clockOffsetMs)) return Date.now() + discord.clockOffsetMs;
+  return Date.now();
+}
+
 function fixtureMessage(client, raw) {
   return {
     attachments: attachmentMap(raw.attachments),
@@ -127,7 +134,7 @@ function fixtureMessage(client, raw) {
     channelId: raw.channelId,
     client,
     content: raw.content ?? "",
-    createdTimestamp: raw.createdTimestamp ?? Date.now(),
+    createdTimestamp: raw.createdTimestamp ?? discordClockNowMs(),
     editedTimestamp: raw.editedTimestamp ?? null,
     id: raw.id,
     type: raw.type ?? 0,
