@@ -894,6 +894,9 @@ function routeDiscordApi(url, init = {}) {
         entry.authorization === authorization &&
         now - Date.parse(entry.timestamp) <= 3 * 60000);
       if (created) return;
+      const messageTimestamp = process.env.CCDM_REMINDER_CLOCK_FILE
+        ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim()
+        : new Date().toISOString();
       created = {
         authorId: botUser.id,
         authorUsername: botUser.username,
@@ -902,13 +905,9 @@ function routeDiscordApi(url, init = {}) {
         content: parsedBody.content ?? "",
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
         messageReference: parsedBody.message_reference,
+        timestamp: messageTimestamp,
         ...(parsedBody.allowed_mentions ? { allowedMentions: parsedBody.allowed_mentions } : {}),
-        ...(parsedBody.enforce_nonce ? {
-          requestBody: parsedBody,
-          timestamp: process.env.CCDM_REMINDER_CLOCK_FILE
-            ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim()
-            : new Date().toISOString(),
-        } : {}),
+        ...(parsedBody.enforce_nonce ? { requestBody: parsedBody } : {}),
       };
       state.fixtures.discord.messages.push(created);
       // Bot posts cross to other connected gateway clients (never back to the poster).

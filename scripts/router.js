@@ -292,7 +292,8 @@ async function status(json = false) {
       : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
     console.log(`open agent requests: ${openRequests.length}`);
     for (const req of openRequests) {
-      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}`);
+      const peerState = req.peer_state ? ` peer_state=${req.peer_state}` : "";
+      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}${peerState}`);
     }
     console.log(`recent agent refusals: ${recentRefusals.length}`);
     for (const refusal of recentRefusals) {
@@ -312,7 +313,8 @@ async function status(json = false) {
 }
 
 function formatAgentConversation(conversation) {
-  return conversation.thread_id ? `${conversation.project}/${conversation.thread_id}` : conversation.project;
+  const base = conversation.thread_id ? `${conversation.project}/${conversation.thread_id}` : conversation.project;
+  return conversation.machine ? `${conversation.machine}:${base}` : base;
 }
 
 // Thread Conversations are enabled once the supervisor is installed, configured, or connected.

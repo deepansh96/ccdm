@@ -30,6 +30,8 @@ _KNOWN_RECORD_TYPES = frozenset((
     "expired",
     "failed",
     "mark",
+    "peer_post_part",
+    "peer_expiry",
 ))
 _VALID_OPS = frozenset(("agent_request", "agent_reply"))
 _VALID_POST_KINDS = frozenset(("request", "reply"))
@@ -385,6 +387,18 @@ def _is_valid_conversation(value: Any) -> bool:
     )
 
 
+def _is_valid_peer_conversation(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and _is_non_empty_str(value.get("project"))
+        and _is_non_empty_str(value.get("machine"))
+    )
+
+
+def _is_valid_any_conversation(value: Any) -> bool:
+    return _is_valid_conversation(value) or _is_valid_peer_conversation(value)
+
+
 def _validate_ledger_record(record: Any) -> Optional[str]:
     if not isinstance(record, dict):
         return "record must be a JSON object"
@@ -402,9 +416,11 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
     if rec_type == "request":
         if not _is_non_empty_str(record.get("request_id")):
             return "request missing request_id"
-        if not _is_valid_conversation(record.get("from")) or not _is_valid_conversation(record.get("to")):
+        if not _is_valid_any_conversation(record.get("from")) or not _is_valid_any_conversation(record.get("to")):
             return "request missing conversation"
-        if not _is_non_empty_str(record.get("from_launch")) or not _is_non_empty_str(record.get("to_launch")):
+        if not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch")):
+            return "request missing launch"
+        if not record["to"].get("machine") and not _is_non_empty_str(record.get("to_launch")):
             return "request missing launch"
         if not isinstance(record.get("text"), str):
             return "request missing text"
@@ -495,6 +511,40 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
         if not _is_non_empty_str(record.get("emoji")):
             return "mark missing emoji"
         return None
+    if rec_type == "peer_post_part":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_post_part missing request_id"
+        if record.get("kind") not in _VALID_POST_KINDS:
+            return "peer_post_part invalid kind"
+        if not _is_non_empty_str(record.get("channel_id")):
+            return "peer_post_part missing channel_id"
+        part_index = record.get("part_index")
+        if isinstance(part_index, bool) or not isinstance(part_index, int) or part_index < 0:
+            return "peer_post_part invalid part_index"
+        part_count = record.get("part_count")
+        if (
+            isinstance(part_count, bool)
+            or not isinstance(part_count, int)
+            or part_count < 1
+            or part_index >= part_count
+        ):
+            return "peer_post_part invalid part_count"
+        if not _is_non_empty_str(record.get("message_id")):
+            return "peer_post_part missing message_id"
+        discord_ts = record.get("discord_timestamp")
+        if discord_ts is not None and not _is_valid_iso(discord_ts):
+            return "peer_post_part invalid discord_timestamp"
+        return None
+    if rec_type == "peer_expiry":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_expiry missing request_id"
+        if not _is_valid_iso(record.get("expires_at")):
+            return "peer_expiry invalid expires_at"
+        if not _is_non_empty_str(record.get("part1_message_id")):
+            return "peer_expiry missing part1_message_id"
+        if not _is_valid_iso(record.get("part1_timestamp")):
+            return "peer_expiry invalid part1_timestamp"
+        return None
     return f"unknown record type: {rec_type}"
 
 
@@ -541,9 +591,11 @@ def _read_ledger_records(path: Path) -> Tuple[List[Dict[str, Any]], List[int]]:
 def _public_conversation(conv: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "project": conv["project"],
-        "provider": conv["provider"],
-        "conversation_id": conv["conversation_id"],
+        "provider": conv.get("provider"),
+        "conversation_id": conv.get("conversation_id"),
     }
+    if conv.get("machine"):
+        out["machine"] = conv["machine"]
     if conv.get("thread_id"):
         out["thread_id"] = conv["thread_id"]
         out["thread_name"] = conv.get("thread_name")
@@ -556,9 +608,14 @@ def _format_conversation(conv: Optional[Dict[str, Any]], fallback_target: Option
     if conv.get("thread_id"):
         name = conv.get("thread_name")
         if name:
-            return f"{conv['project']}/{conv['thread_id']} ({name})"
-        return f"{conv['project']}/{conv['thread_id']}"
-    return str(conv["project"])
+            base = f"{conv['project']}/{conv['thread_id']} ({name})"
+        else:
+            base = f"{conv['project']}/{conv['thread_id']}"
+    else:
+        base = str(conv["project"])
+    if conv.get("machine"):
+        return f"{conv['machine']}:{base}"
+    return base
 
 
 def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -568,6 +625,7 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for record in records:
         rec_type = record["type"]
         if rec_type == "request":
+            is_outbound_peer = bool(record["to"].get("machine"))
             entry: Dict[str, Any] = {
                 "kind": "exchange",
                 "request_id": record["request_id"],
@@ -578,12 +636,17 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "ended_at": None,
                 "depth": record["depth"],
                 "outcome": "open",
+                "peer_state": "not seen" if is_outbound_peer else None,
                 "_text": record["text"],
                 "_reply": None,
                 "_reason": None,
             }
             exchanges[record["request_id"]] = entry
             entries.append(entry)
+        elif rec_type == "peer_expiry":
+            exchange = exchanges.get(record["request_id"])
+            if exchange is not None:
+                exchange["expires_at"] = record["expires_at"]
         elif rec_type == "reply":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
@@ -616,7 +679,7 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "request_id": record.get("request_id"),
                 "op": record["op"],
                 "from": _public_conversation(record["from"]),
-                "to": _public_conversation(to_raw) if _is_valid_conversation(to_raw) else None,
+                "to": _public_conversation(to_raw) if _is_valid_any_conversation(to_raw) else None,
                 "target": record.get("target"),
                 "at": record["at"],
                 "outcome": "refused",
@@ -657,6 +720,8 @@ def _serialize_log_entry(entry: Dict[str, Any], include_text: bool) -> Dict[str,
         "depth": entry["depth"],
         "outcome": entry["outcome"],
     }
+    if entry.get("peer_state") is not None:
+        out["peer_state"] = entry["peer_state"]
     if include_text:
         out["text"] = entry["_text"]
     if entry["_reply"] is not None:
@@ -694,6 +759,8 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
 
     route = f"{_format_conversation(entry['from'])} -> {_format_conversation(entry['to'])}"
     parts = [entry["opened_at"], entry["request_id"], route, entry["outcome"]]
+    if entry.get("peer_state") is not None:
+        parts.append(f"peer_state={entry['peer_state']}")
     if entry["outcome"] == "replied" and entry["ended_at"]:
         parts.append(f"replied_at={entry['ended_at']}")
     elif entry["outcome"] in ("expired", "failed") and entry["ended_at"]:
@@ -713,6 +780,8 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
 def _target_project(entry: Dict[str, Any]) -> Optional[str]:
     to_conv = entry.get("to")
     if isinstance(to_conv, dict):
+        if to_conv.get("machine"):
+            return f"{to_conv['machine']}:{to_conv['project']}"
         return str(to_conv["project"])
     raw_target = entry.get("target")
     if isinstance(raw_target, str) and raw_target and not raw_target.startswith(("http://", "https://")):

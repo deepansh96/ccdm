@@ -27,6 +27,16 @@ function isValidConversation(value) {
     && isNonEmptyString(value.conversation_id);
 }
 
+function isValidPeerConversation(value) {
+  return isPlainObject(value)
+    && isNonEmptyString(value.project)
+    && isNonEmptyString(value.machine);
+}
+
+function isValidAnyConversation(value) {
+  return isValidConversation(value) || isValidPeerConversation(value);
+}
+
 function validateRecord(record) {
   if (!isPlainObject(record)) return "record must be a JSON object";
   if (record.v !== LEDGER_VERSION) return `unsupported ledger version: ${record.v}`;
@@ -36,8 +46,9 @@ function validateRecord(record) {
   switch (record.type) {
     case "request":
       if (!isNonEmptyString(record.request_id)) return "request missing request_id";
-      if (!isValidConversation(record.from) || !isValidConversation(record.to)) return "request missing conversation";
-      if (!isNonEmptyString(record.from_launch) || !isNonEmptyString(record.to_launch)) return "request missing launch";
+      if (!isValidAnyConversation(record.from) || !isValidAnyConversation(record.to)) return "request missing conversation";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "request missing launch";
+      if (!record.to.machine && !isNonEmptyString(record.to_launch)) return "request missing launch";
       if (typeof record.text !== "string") return "request missing text";
       if (!Number.isInteger(record.depth) || record.depth < 1) return "request invalid depth";
       if (!isValidIso(record.expires_at)) return "request invalid expires_at";
@@ -93,6 +104,21 @@ function validateRecord(record) {
       if (!isNonEmptyString(record.request_id)) return "mark missing request_id";
       if (!VALID_POST_SIDES.has(record.side)) return "mark invalid side";
       if (!isNonEmptyString(record.emoji)) return "mark missing emoji";
+      return null;
+    case "peer_post_part":
+      if (!isNonEmptyString(record.request_id)) return "peer_post_part missing request_id";
+      if (!VALID_POST_KINDS.has(record.kind)) return "peer_post_part invalid kind";
+      if (!isNonEmptyString(record.channel_id)) return "peer_post_part missing channel_id";
+      if (!Number.isInteger(record.part_index) || record.part_index < 0) return "peer_post_part invalid part_index";
+      if (!Number.isInteger(record.part_count) || record.part_count < 1 || record.part_index >= record.part_count) return "peer_post_part invalid part_count";
+      if (!isNonEmptyString(record.message_id)) return "peer_post_part missing message_id";
+      if (record.discord_timestamp !== undefined && record.discord_timestamp !== null && !isValidIso(record.discord_timestamp)) return "peer_post_part invalid discord_timestamp";
+      return null;
+    case "peer_expiry":
+      if (!isNonEmptyString(record.request_id)) return "peer_expiry missing request_id";
+      if (!isValidIso(record.expires_at)) return "peer_expiry invalid expires_at";
+      if (!isNonEmptyString(record.part1_message_id)) return "peer_expiry missing part1_message_id";
+      if (!isValidIso(record.part1_timestamp)) return "peer_expiry invalid part1_timestamp";
       return null;
     default:
       return `unknown record type: ${record.type}`;

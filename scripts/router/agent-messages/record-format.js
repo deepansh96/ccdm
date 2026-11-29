@@ -26,9 +26,13 @@ function looksLikeAgentMessageRecord(text) {
 }
 
 function formatConversationLabel(conversation) {
-  const base = `${conversation.project}-${conversation.provider}`;
-  if (!conversation.thread_id) return base;
-  return `${base} › ${conversation.thread_name || conversation.thread_id}`;
+  const base = conversation.provider
+    ? `${conversation.project}-${conversation.provider}`
+    : conversation.project;
+  const withThread = conversation.thread_id
+    ? `${base} › ${conversation.thread_name || conversation.thread_id}`
+    : base;
+  return conversation.machine ? `${withThread} @ ${conversation.machine}` : withThread;
 }
 
 function messageLink(guildId, channelId, messageId) {
@@ -107,6 +111,7 @@ function withCounterpartLink(firstChunk, updatedHeader) {
 
 module.exports = {
   RECORD_PREFIX,
+  formatContinuationHeader,
   formatConversationLabel,
   formatRecordChunks,
   formatRecordHeader,

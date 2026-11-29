@@ -13,6 +13,7 @@ const { createIpcListener, publishPipe, serverProof, unpublishPipe } = require("
 const { ensurePrivateDir } = require("../platform/privacy.js");
 const { withDeadline } = require("./discord-rest.js");
 const { createAgentMessages } = require("./agent-messages/index.js");
+const { createPeerChannel } = require("./peer-channel/index.js");
 const { threadRoute } = require("./inbound.js");
 const { OpError, ScopeViolation } = require("./ops/errors.js");
 const { OPERATIONS } = require("./ops/index.js");
@@ -130,10 +131,12 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   // This start's secret on Windows; POSIX has no server proof.
   let proofSecret = null;
 
+  const peerChannel = createPeerChannel({ context, log });
   const agentMessages = createAgentMessages({
     stateDir,
     context,
     getTable,
+    peerChannel,
     log,
     findListener(conversation) {
       if (conversation.thread_id) {
@@ -576,6 +579,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     },
     close() {
       keysWatcher?.close();
+      peerChannel.close();
       agentMessages.close();
       for (const connection of [...sessions.values(), ...opConnections, ...threadSessions.values(), ...threadOps]) {
         connection.socket.destroy();
