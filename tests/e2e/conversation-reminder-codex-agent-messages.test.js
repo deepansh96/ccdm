@@ -164,6 +164,8 @@ function spawnCodexBridge(context, { project, channelId, port, keyFile, extraEnv
     WS_PORT: String(port),
     CODEX_HOME: codexHome,
     CCDM_REMINDER_STATE_DIR: context.stateDir,
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspace.fixtureDir, "codex.exe") } : {}),
     ...extraEnv,
   });
   const child = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/codex-bridge.js")], {
@@ -618,7 +620,10 @@ test("owner steer into an agent-started Codex channel turn creates reminder cont
 });
 
 test("Codex Thread Conversations isolate Agent Messages from reminders, keep armed reminders recurring, and arm on owner steer", async () => {
-  const context = codexReminderWorkspace();
+  // The registry setting turns on the threads' text-reply fallback: on Windows a
+  // thread starts under ccdm-host, which does not pass on the supervisor's
+  // CODEX_BRIDGE_TEXT_REPLY_FALLBACK.
+  const context = codexReminderWorkspace({ demo: { text_reply_fallback: true } });
   const { workspace } = context;
   const portA = 29610;
   const portB = 29611;

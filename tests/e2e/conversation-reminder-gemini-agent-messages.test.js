@@ -583,7 +583,9 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
   });
   if (WIN) await startThreadHost(workspace);
 
-  const threadAgyDir = path.join(workspace.tmpRoot, "agy-thread-a");
+  // On Windows a thread starts under ccdm-host, which passes on CCDM_AGY_BIN but
+  // not CCDM_FAKE_AGY_DIR, so the threads' fake agy falls back to the state dir.
+  const threadAgyDir = WIN ? workspace.stateDir : path.join(workspace.tmpRoot, "agy-thread-a");
   const betaAgyDir = path.join(workspace.tmpRoot, "agy-beta-thread");
   const releaseThreadHeldReq = path.join(workspace.tmpRoot, "release-thread-held-req");
 

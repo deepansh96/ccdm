@@ -168,8 +168,10 @@ test("an unanswered request expires at its timeout with ⚠️ on both request p
     "beta-thread-1": { type: 11, parentId: "beta-channel", name: "deploy-check" },
   });
   writeThreadKey(workspace, "beta-thread-1", "thread-key-1");
+  // A request that expires before delivery is dropped by design, so a loaded
+  // Windows runner needs a longer minute to deliver it first.
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "200" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1000" : "200" },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -184,7 +186,7 @@ test("an unanswered request expires at its timeout with ⚠️ on both request p
   });
   assert.equal(betaThread.hello.type, "hello_ok");
 
-  // Channel-to-channel request with 2 short minutes (400ms).
+  // Channel-to-channel request with 2 short minutes (400 ms; 2 s on Windows).
   const sent = await demo.request("agent_request", {
     target: "beta",
     text: "Please check build logs",

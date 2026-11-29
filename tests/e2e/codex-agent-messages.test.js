@@ -541,6 +541,8 @@ test("Codex channel and thread instructions name the three Agent Message tools a
     PROJECT_DIR: workspace.repoDir,
     WS_PORT: String(rootCodex.port),
     ALLOWED_USER_IDS: OWNER_ID,
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspace.fixtureDir, "codex.exe") } : {}),
   });
   const rootChild = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/codex-bridge.js")], {
     cwd: workspace.repoDir,
@@ -1047,6 +1049,8 @@ function spawnCodexBridge(workspace, port, extraEnv = {}) {
     CHANNEL_ID: "demo-channel",
     PROJECT_DIR: workspace.tmpDir,
     WS_PORT: String(port),
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspace.fixtureDir, "codex.exe") } : {}),
     ...extraEnv,
   });
   const child = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/codex-bridge.js")], {

@@ -218,7 +218,9 @@ test("requests_per_hour enforces default 20 per sending project over a sliding w
     "beta-archived": { type: 11, parentId: "beta-channel", name: "closed-thread", archived: true },
   });
   writeThreadKey(workspace, "demo-thread-1", "demo-thread-key");
-  const windowMs = 4500;
+  // Attempts 1..21 must all land inside one window. Windows runners need well
+  // over 4.5 s for them, so the window is longer there.
+  const windowMs = process.platform === "win32" ? 15000 : 4500;
   await routerWithWebhooks(workspace, ["demo", "beta", "gamma", "offline"], {
     env: { CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS: String(windowMs) },
   });

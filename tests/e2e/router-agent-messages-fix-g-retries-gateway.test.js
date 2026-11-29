@@ -478,7 +478,8 @@ test("G6: with a gateway that never becomes ready after restart, a recovered ope
   const beta1 = await connectAgentProject(workspace, "beta", "beta-key");
 
   // Hold demo's webhook so TWO requests are accepted but unpublished before crash:
-  // reqExpire has a short timeout (2 * 300ms = 600ms); reqReply has a long timeout (30 min).
+  // reqExpire has a short timeout (2 * 300ms = 600ms); reqReply has the longest
+  // timeout (120 * 300ms = 36s), so a slow restart (Windows CI) cannot expire it first.
   const demoWebhookPath = webhookExecutePath(workspace, "demo-channel");
   holdDiscordPath(workspace, { method: "POST", apiPath: demoWebhookPath, retryAfter: 10, count: 2 });
 
@@ -494,7 +495,7 @@ test("G6: with a gateway that never becomes ready after restart, a recovered ope
   const sentReply = await demo1.request("agent_request", {
     target: "beta",
     text: "Should allow agent_reply without gateway ready",
-    timeout_minutes: 30,
+    timeout_minutes: 120,
     idempotency_key: "fixg-g6-rep-1",
   });
   assert.equal(sentReply.ok, true, JSON.stringify(sentReply));
