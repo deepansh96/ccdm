@@ -894,9 +894,12 @@ function routeDiscordApi(url, init = {}) {
         entry.authorization === authorization &&
         now - Date.parse(entry.timestamp) <= 3 * 60000);
       if (created) return;
+      const discordClockOffsetMs = Number.isFinite(state.fixtures.discord.clockOffsetMs)
+        ? state.fixtures.discord.clockOffsetMs
+        : 0;
       const messageTimestamp = process.env.CCDM_REMINDER_CLOCK_FILE
         ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim()
-        : new Date().toISOString();
+        : new Date(Date.now() + discordClockOffsetMs).toISOString();
       created = {
         authorId: botUser.id,
         authorUsername: botUser.username,

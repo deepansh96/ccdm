@@ -58,6 +58,48 @@ function buildRequestHeader({ fromMachine, toMachine, from, target, requestId })
   return `${RECORD_PREFIX}Request from **${fromLabel}** to **${toLabel}** · ${requestId}`;
 }
 
+function buildReplyHeader({ fromMachine, toMachine, from, to, requestId }) {
+  const fromLabel = formatConversationLabel({ ...from, machine: fromMachine });
+  const toLabel = formatConversationLabel({ ...to, machine: toMachine });
+  return `${RECORD_PREFIX}Reply from **${fromLabel}** to **${toLabel}** · ${requestId}`;
+}
+
+function formatPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText }) {
+  let assumedParts = 1;
+  let bodyParts = [];
+  let envelope = baseEnvelope;
+  let envelopeLine = "";
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    envelope = { ...baseEnvelope, parts: assumedParts };
+    envelopeLine = JSON.stringify(envelope);
+    const firstLimit = Math.max(1, MESSAGE_LIMIT - header.length - 1 - envelopeLine.length - 1);
+    bodyParts = [];
+    let remaining = trimmedText;
+    while (remaining.length > 0) {
+      const index = bodyParts.length;
+      const limit = index === 0
+        ? firstLimit
+        : Math.max(1, MESSAGE_LIMIT - formatContinuationHeader(kindWord, requestId, index + 1, assumedParts).length - 1);
+      const splitAt = splitPart(remaining, limit);
+      bodyParts.push(remaining.slice(0, splitAt));
+      remaining = remaining.slice(splitAt);
+    }
+    if (bodyParts.length === assumedParts) break;
+    assumedParts = bodyParts.length;
+  }
+
+  const total = bodyParts.length;
+  envelope = { ...baseEnvelope, parts: total };
+  envelopeLine = JSON.stringify(envelope);
+
+  const messages = bodyParts.map((body, index) => (index === 0
+    ? `${header}\n${envelopeLine}\n${body}`
+    : `${formatContinuationHeader(kindWord, requestId, index + 1, total)}\n${body}`));
+
+  return { trimmedText, envelope, messages };
+}
+
 function formatPeerRequestParts({
   requestId,
   fromMachine,
@@ -100,39 +142,48 @@ function formatPeerRequestParts({
       : null,
   };
 
-  let assumedParts = 1;
-  let bodyParts = [];
-  let envelope = baseEnvelope;
-  let envelopeLine = "";
+  return formatPeerParts({ kindWord: "Request", requestId, header, baseEnvelope, trimmedText });
+}
 
-  for (let pass = 0; pass < 6; pass += 1) {
-    envelope = { ...baseEnvelope, parts: assumedParts };
-    envelopeLine = JSON.stringify(envelope);
-    const firstLimit = Math.max(1, MESSAGE_LIMIT - header.length - 1 - envelopeLine.length - 1);
-    bodyParts = [];
-    let remaining = trimmedText;
-    while (remaining.length > 0) {
-      const index = bodyParts.length;
-      const limit = index === 0
-        ? firstLimit
-        : Math.max(1, MESSAGE_LIMIT - formatContinuationHeader("Request", requestId, index + 1, assumedParts).length - 1);
-      const splitAt = splitPart(remaining, limit);
-      bodyParts.push(remaining.slice(0, splitAt));
-      remaining = remaining.slice(splitAt);
-    }
-    if (bodyParts.length === assumedParts) break;
-    assumedParts = bodyParts.length;
-  }
+function formatPeerReplyParts({
+  requestId,
+  fromMachine,
+  toMachine,
+  from,
+  to,
+  text,
+  requestPost,
+  replyPost,
+}) {
+  const trimmedText = text.trim();
+  const chars = trimmedText.length;
+  const sha256 = sha256Hex(trimmedText);
+  const header = buildReplyHeader({ fromMachine, toMachine, from, to, requestId });
 
-  const total = bodyParts.length;
-  envelope = { ...baseEnvelope, parts: total };
-  envelopeLine = JSON.stringify(envelope);
+  const baseEnvelope = {
+    v: ENVELOPE_VERSION,
+    kind: "reply",
+    id: requestId,
+    from_machine: fromMachine,
+    to_machine: toMachine,
+    from: {
+      project: from.project,
+      provider: from.provider,
+      conversation_id: from.conversation_id,
+      ...(from.thread_id ? { thread_id: from.thread_id, thread_name: from.thread_name ?? null } : {}),
+    },
+    parts: 1,
+    chars,
+    sha256,
+    request_post: requestPost
+      ? { channel_id: requestPost.channel_id, message_id: requestPost.message_id }
+      : null,
+    reply_post: replyPost
+      ? { channel_id: replyPost.channel_id, message_id: replyPost.message_id }
+      : null,
+  };
 
-  const messages = bodyParts.map((body, index) => (index === 0
-    ? `${header}\n${envelopeLine}\n${body}`
-    : `${formatContinuationHeader("Request", requestId, index + 1, total)}\n${body}`));
-
-  return { trimmedText, envelope, messages };
+  return formatPeerParts({ kindWord: "Reply", requestId, header, baseEnvelope, trimmedText });
 }
 
 // Reads strictly by line position and never scans body text.
@@ -210,9 +261,32 @@ function isValidRequestEnvelope(envelope) {
   return true;
 }
 
+function isValidReplyEnvelope(envelope) {
+  if (!isPlainObject(envelope)) return false;
+  if (envelope.v !== ENVELOPE_VERSION || envelope.kind !== "reply") return false;
+  if (!isNonEmptyString(envelope.id)) return false;
+  if (!isNonEmptyString(envelope.from_machine) || !isNonEmptyString(envelope.to_machine)) return false;
+  if (!isPlainObject(envelope.from)
+    || !isNonEmptyString(envelope.from.project)
+    || !isNonEmptyString(envelope.from.provider)
+    || !isNonEmptyString(envelope.from.conversation_id)) {
+    return false;
+  }
+  if (envelope.from.thread_id !== undefined && !isNonEmptyString(envelope.from.thread_id)) return false;
+  if (envelope.from.thread_name !== undefined && envelope.from.thread_name !== null && typeof envelope.from.thread_name !== "string") {
+    return false;
+  }
+  if (!Number.isInteger(envelope.parts) || envelope.parts < 1) return false;
+  if (!isValidPostRef(envelope.request_post)) return false;
+  if (!isValidPostRef(envelope.reply_post)) return false;
+  return true;
+}
+
 module.exports = {
   ENVELOPE_VERSION,
+  formatPeerReplyParts,
   formatPeerRequestParts,
+  isValidReplyEnvelope,
   isValidRequestEnvelope,
   parsePeerMessage,
   sha256Hex,

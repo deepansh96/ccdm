@@ -494,13 +494,17 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
     if rec_type == "reply":
         if not _is_non_empty_str(record.get("request_id")):
             return "reply missing request_id"
-        if not _is_valid_conversation(record.get("from")) or not _is_valid_conversation(record.get("to")):
+        if not _is_valid_any_conversation(record.get("from")) or not _is_valid_any_conversation(record.get("to")):
             return "reply missing conversation"
-        if not _is_non_empty_str(record.get("from_launch")) or not isinstance(record.get("text"), str):
+        if (not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch"))) or not isinstance(record.get("text"), str):
             return "reply missing body"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "reply missing idempotency_key"
-        if not isinstance(record.get("delivered_to_live_session"), bool):
+        delivered = record.get("delivered_to_live_session")
+        if record["to"].get("machine"):
+            if delivered is not None and not isinstance(delivered, bool):
+                return "reply missing delivered_to_live_session"
+        elif not isinstance(delivered, bool):
             return "reply missing delivered_to_live_session"
         return None
     if rec_type in ("expired", "failed"):
@@ -668,6 +672,8 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if exchange is not None:
                 exchange["outcome"] = "replied"
                 exchange["ended_at"] = record["at"]
+                if exchange.get("peer_state") == "not seen":
+                    exchange["peer_state"] = "received"
                 exchange["_reply"] = {
                     "at": record["at"],
                     "from": _public_conversation(record["from"]),

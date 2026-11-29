@@ -88,10 +88,12 @@ function validateRecord(record) {
       return null;
     case "reply":
       if (!isNonEmptyString(record.request_id)) return "reply missing request_id";
-      if (!isValidConversation(record.from) || !isValidConversation(record.to)) return "reply missing conversation";
-      if (!isNonEmptyString(record.from_launch) || typeof record.text !== "string") return "reply missing body";
+      if (!isValidAnyConversation(record.from) || !isValidAnyConversation(record.to)) return "reply missing conversation";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "reply missing body";
+      if (typeof record.text !== "string") return "reply missing body";
       if (!isNonEmptyString(record.idempotency_key)) return "reply missing idempotency_key";
-      if (typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
+      if (record.to.machine && record.delivered_to_live_session !== null && typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
+      if (!record.to.machine && typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "reply invalid delivery_id";
       return null;
     case "expired":
