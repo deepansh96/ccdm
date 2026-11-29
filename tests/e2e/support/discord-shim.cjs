@@ -370,6 +370,7 @@ class Client extends EventEmitter {
     const isEligible = (entry, sinceSeq) => {
       if (!entry) return false;
       if (entry.excludeUserId === userId) return false;
+      if (entry.targetUserId && entry.targetUserId !== userId) return false;
       if (Array.isArray(entry.deliveredTo)) {
         if (entry.deliveredTo.includes(userId)) return false;
       } else if (entry.delivered) {
@@ -385,6 +386,7 @@ class Client extends EventEmitter {
       let deliveredThread = null;
       updateState((state) => {
         const discord = state.fixtures.discord;
+        if (discord.gatewayDown?.[userId]) return false;
         const cursor = discord.clientCursors?.[userId] ?? { injectedSinceSeq: 0, botSinceSeq: 0 };
         const queues = [
           { kind: "thread", items: discord.injectedThreads ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
@@ -443,6 +445,10 @@ class Client extends EventEmitter {
           });
           deliveredReaction = { ...entry };
         } else if (queue.kind === "gateway") {
+          (discord.deliveredGatewayEvents ||= []).push({
+            event: entry.event,
+            clientUserId: userId,
+          });
           deliveredGateway = entry.event;
         }
       });

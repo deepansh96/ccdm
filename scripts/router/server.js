@@ -435,7 +435,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       // Discord calls stop once the client's own timeout has passed.
       const result = await withDeadline(frame.deadline_at, () => operation.run({ ...context, session, sessions: listSessions,
         supervisor: () => supervisorSession && { connectedAt: supervisorSession.connectedAt },
-        threadRequests: threadRequestsContext, revokeThread, agentMessages,
+        threadRequests: threadRequestsContext, revokeThread, agentMessages, peerChannel,
         violations: () => [...violations], table: getTable(), gateway, registry }, args));
       respond({ ok: true, result });
     } catch (error) {
@@ -552,6 +552,12 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     },
     syncPeerClock() {
       return peerChannel.syncClock();
+    },
+    catchUpPeerChannel(trigger) {
+      return peerChannel.catchUp(trigger);
+    },
+    onPeerStartupReady() {
+      agentMessages.onPeerStartupReady();
     },
     // A reloaded registry can move a connected project's channel or webhook,
     // or deregister the project, which revokes its connections. A moved

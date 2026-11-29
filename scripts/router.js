@@ -194,9 +194,15 @@ async function serve() {
   client.on("threadDelete", thread => threadEvent("thread_delete", thread));
   // A resumed or re-established Gateway may have missed events; the first
   // shardReady is the initial connection, before the client is ready.
-  client.on("shardResume", () => server.deliverSupervisor({ event: "gateway_resumed" }));
+  client.on("shardResume", () => {
+    server.deliverSupervisor({ event: "gateway_resumed" });
+    server.catchUpPeerChannel("shard_resume").catch(error => log(`peer_catch_up_failed trigger=shard_resume error=${error.message}`));
+  });
   client.on("shardReady", () => {
-    if (gateway.state === "ready") server.deliverSupervisor({ event: "gateway_resumed" });
+    if (gateway.state === "ready") {
+      server.deliverSupervisor({ event: "gateway_resumed" });
+      server.catchUpPeerChannel("shard_ready").catch(error => log(`peer_catch_up_failed trigger=shard_ready error=${error.message}`));
+    }
   });
 
   const stop = () => {
@@ -214,7 +220,9 @@ async function serve() {
   gateway.state = "ready";
   markGatewayReady();
   if (table.peerChannelId) {
-    server.syncPeerClock().catch(error => log(`peer_clock_sync_failed error=${error.message}`));
+    server.catchUpPeerChannel("startup").catch(error => log(`peer_catch_up_failed trigger=startup error=${error.message}`));
+  } else {
+    server.onPeerStartupReady();
   }
   log(`router ready: ${table.projects.size} router project(s), socket ${socketPath()}`);
 }
@@ -316,7 +324,8 @@ async function status(json = false) {
     const label = result.peer.label ?? "none";
     const channel = result.peer.channel_id ?? "none";
     const peers = result.peer.peers ?? [];
-    console.log(`peer: label=${label} channel=${channel} peers=${peers.length}`);
+    const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
+    console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
     for (const peer of peers) {
       const ignored = peer.ignored ? " ignored (own bot)" : "";
       console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);

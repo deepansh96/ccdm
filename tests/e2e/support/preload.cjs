@@ -358,6 +358,36 @@ function botMessagesForHistory(state, channelId, viewerBotId = null) {
     .reverse();
 }
 
+const DISCORD_EPOCH_MS = 1420070400000n;
+
+function decodeSnowflakeTimestampMs(cursor) {
+  if (typeof cursor !== "string" || !/^\d{15,22}$/.test(cursor)) return null;
+  const ms = Number((BigInt(cursor) >> 22n) + DISCORD_EPOCH_MS);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function resolveAfterIndex(list, after) {
+  if (after === "0") return list.length;
+  const exact = list.findIndex(message => message.id === after);
+  if (exact >= 0) return exact;
+  const snowflakeMs = decodeSnowflakeTimestampMs(after);
+  if (snowflakeMs === null) return -1;
+  const firstNotNewer = list.findIndex(message => {
+    const ts = Date.parse(message.timestamp);
+    return Number.isFinite(ts) && ts <= snowflakeMs;
+  });
+  return firstNotNewer < 0 ? list.length : firstNotNewer;
+}
+
+function sortNewestFirst(messages) {
+  return [...messages].sort((a, b) => {
+    const ta = Date.parse(a.timestamp);
+    const tb = Date.parse(b.timestamp);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+    return 0;
+  });
+}
+
 // Stateful per-channel history (newest first) with Discord's before/after
 // pagination and reaction membership. Kept apart from `restMessages`, which
 // other scenarios use as one shared recent-history page.
@@ -424,7 +454,7 @@ function routeChannelHistory(url, method, init) {
     if (index < 0) return json({ message: "Unknown cursor" }, 400);
     page = history.slice(index + 1, index + 1 + limit);
   } else if (after) {
-    const index = after === "0" ? history.length : history.findIndex(message => message.id === after);
+    const index = resolveAfterIndex(history, after);
     if (index < 0) return json({ message: "Unknown cursor" }, 400);
     page = history.slice(Math.max(0, index - limit), index);
   }
@@ -940,10 +970,10 @@ function routeDiscordApi(url, init = {}) {
       : createdReminders(state, listMessagesMatch[1]);
     const seenIds = new Set(sent.map(message => message.id));
     const rest = restAll.filter(message => !seenIds.has(message.id));
-    const messages = [...sent, ...rest];
+    const messages = after ? sortNewestFirst([...sent, ...rest]) : [...sent, ...rest];
     let page;
     if (after) {
-      const index = after === "0" ? messages.length : messages.findIndex(message => message.id === after);
+      const index = resolveAfterIndex(messages, after);
       if (index < 0) {
         return response(JSON.stringify({ message: "Unknown cursor" }), {
           headers: { "content-type": "application/json" },

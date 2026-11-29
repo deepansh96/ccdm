@@ -13,8 +13,12 @@ const {
 } = require("./envelope.js");
 
 const ALLOWED_MENTIONS = Object.freeze({ parse: [] });
+const DISCORD_EPOCH_MS = 1420070400000n;
 const DEFAULT_MINUTE_MS = 60000;
 const MAX_TIMEOUT_MINUTES = 120;
+const MAX_PRE_EXPIRY_PAGES = 10;
+const MAX_CATCH_UP_PAGES = 100;
+const HISTORY_PAGE_LIMIT = 100;
 const MIN_RETRY_MS = 25;
 const INITIAL_RETRY_CAP_MS = 250;
 const MAX_RETRY_CAP_MS = 15000;
@@ -73,21 +77,34 @@ function extractTimestampMs(message) {
   return NaN;
 }
 
+function timestampToSnowflakeBefore(ms) {
+  const floorMs = Math.floor(ms);
+  if (!Number.isFinite(floorMs) || floorMs <= Number(DISCORD_EPOCH_MS)) return "0";
+  const raw = ((BigInt(floorMs) - DISCORD_EPOCH_MS) << 22n) - 1n;
+  return raw > 0n ? raw.toString() : "0";
+}
+
 function createPeerChannel({ context, getTable = null, log }) {
   const pendingTimers = new Set();
   // Serialized inbound queue for every Peer Channel message and reaction.
   let inboundQueue = Promise.resolve();
+  // Serialized catch-up queue so overlapping triggers never interleave history reads.
+  let catchUpQueue = Promise.resolve();
   // Multi-part assembly buffer keyed by `${fromMachine}:${kind}:${id}`.
   const assemblies = new Map();
   // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
   let clockOffsetMs = null;
   let clockSyncPromise = null;
+  let suppressClockCallback = false;
+  let lastCatchUpAtIso = null;
   let handlers = {
     onRequest: null,
     onRequestPart1: null,
     onReply: null,
     onReaction: null,
     onClockUpdated: null,
+    onCatchUpFinished: null,
+    getOpenOutboundPeerRequests: null,
     isKnownRequest: null,
     isKnownReply: null,
   };
@@ -96,7 +113,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   function applyClockOffset(nextOffsetMs) {
     const prev = clockOffsetMs;
     clockOffsetMs = nextOffsetMs;
-    if (prev === null || Math.abs(nextOffsetMs - prev) > 50) {
+    if (!suppressClockCallback && (prev === null || Math.abs(nextOffsetMs - prev) > 50)) {
       handlers.onClockUpdated?.(nextOffsetMs);
     }
   }
@@ -526,56 +543,51 @@ function createPeerChannel({ context, getTable = null, log }) {
     return enqueueInbound(() => processInboundReaction(reaction, user));
   }
 
-  async function readExchangeBeforeExpiry({
+  async function fetchPeerHistoryAfter({ channelId, after, maxPages, initialSeenIds = new Set() }) {
+    const seenIds = new Set(initialSeenIds);
+    const chronological = [];
+    let cursor = String(after);
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      if (closed) return chronological;
+      const page = await discordRequest("GET", `/channels/${channelId}/messages`, {
+        token: context.token,
+        query: { after: cursor, limit: HISTORY_PAGE_LIMIT },
+      });
+      if (!Array.isArray(page) || page.length === 0) break;
+      // Discord returns messages newest-first even with `after`; reversing one
+      // page restores oldest-first order across sequential `after` pages.
+      for (let i = page.length - 1; i >= 0; i -= 1) {
+        const item = page[i];
+        const itemId = item?.id ? String(item.id) : "";
+        if (!itemId || seenIds.has(itemId)) continue;
+        seenIds.add(itemId);
+        chronological.push(item);
+      }
+      const newestId = page[0]?.id ? String(page[0].id) : "";
+      if (!newestId || newestId === cursor || page.length < HISTORY_PAGE_LIMIT) break;
+      cursor = newestId;
+    }
+    chronological.sort((a, b) => {
+      const ta = extractTimestampMs(a);
+      const tb = extractTimestampMs(b);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return 0;
+    });
+    return chronological;
+  }
+
+  async function readPeerMarksOnMessage({
     channelId,
     part1MessageId,
     requestId,
     peerLabel,
     peerBotId,
     shouldCheckMarks = () => true,
+    logPrefix = "peer_pre_expiry",
   }) {
-    if (closed || !channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) return;
-    const MAX_HISTORY_PAGES = 10;
-    const PAGE_LIMIT = 100;
-    const seenIds = new Set([String(part1MessageId)]);
-    const chronological = [];
-    let after = String(part1MessageId);
-
-    try {
-      for (let pageIndex = 0; pageIndex < MAX_HISTORY_PAGES; pageIndex += 1) {
-        if (closed) return;
-        const page = await discordRequest("GET", `/channels/${channelId}/messages`, {
-          token: context.token,
-          query: { after, limit: PAGE_LIMIT },
-        });
-        if (!Array.isArray(page) || page.length === 0) break;
-        // Discord returns messages newest-first even with `after`; reversing one
-        // page restores oldest-first order across sequential `after` pages.
-        for (let i = page.length - 1; i >= 0; i -= 1) {
-          const item = page[i];
-          const itemId = item?.id ? String(item.id) : "";
-          if (!itemId || seenIds.has(itemId)) continue;
-          seenIds.add(itemId);
-          chronological.push(item);
-        }
-        const newestId = page[0]?.id ? String(page[0].id) : "";
-        if (!newestId || newestId === after || page.length < PAGE_LIMIT) break;
-        after = newestId;
-      }
-    } catch (error) {
-      log?.(`peer_pre_expiry_history_failed id=${requestId} channel=${channelId} error=${error.message}`);
-    }
-
-    if (chronological.length > 0 && !closed) {
-      await enqueueInbound(async () => {
-        for (const msg of chronological) {
-          if (closed) return;
-          await processInboundMessage(msg, { onlyReplyForRequestId: requestId });
-        }
-      });
-    }
-
-    if (closed || !shouldCheckMarks()) return;
+    if (closed || !shouldCheckMarks() || !channelId || !part1MessageId || !peerLabel || !peerBotId) return;
+    const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    if (ownBotId && String(peerBotId) === String(ownBotId)) return;
 
     let part1Message = null;
     try {
@@ -584,7 +596,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       });
     } catch (error) {
       if (!(error instanceof DiscordError && error.status === 404)) {
-        log?.(`peer_pre_expiry_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
+        log?.(`${logPrefix}_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
       }
       return;
     }
@@ -600,10 +612,10 @@ function createPeerChannel({ context, getTable = null, log }) {
         users = await discordRequest(
           "GET",
           `/channels/${channelId}/messages/${part1MessageId}/reactions/${encodeURIComponent(emoji)}`,
-          { token: context.token, query: { limit: 100 } },
+          { token: context.token, query: { limit: HISTORY_PAGE_LIMIT } },
         );
       } catch (error) {
-        log?.(`peer_pre_expiry_reaction_failed id=${requestId} emoji=${emoji} error=${error.message}`);
+        log?.(`${logPrefix}_reaction_failed id=${requestId} emoji=${emoji} error=${error.message}`);
         continue;
       }
       const fromPeerBot = Array.isArray(users)
@@ -616,6 +628,157 @@ function createPeerChannel({ context, getTable = null, log }) {
         emoji,
       }));
     }
+  }
+
+  async function readExchangeBeforeExpiry({
+    channelId,
+    part1MessageId,
+    requestId,
+    peerLabel,
+    peerBotId,
+    shouldCheckMarks = () => true,
+  }) {
+    if (closed || !channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) return;
+    let chronological = [];
+    try {
+      chronological = await fetchPeerHistoryAfter({
+        channelId,
+        after: String(part1MessageId),
+        maxPages: MAX_PRE_EXPIRY_PAGES,
+        initialSeenIds: new Set([String(part1MessageId)]),
+      });
+    } catch (error) {
+      log?.(`peer_pre_expiry_history_failed id=${requestId} channel=${channelId} error=${error.message}`);
+    }
+
+    if (chronological.length > 0 && !closed) {
+      await enqueueInbound(async () => {
+        for (const msg of chronological) {
+          if (closed) return;
+          await processInboundMessage(msg, { onlyReplyForRequestId: requestId });
+        }
+      });
+    }
+
+    await readPeerMarksOnMessage({
+      channelId,
+      part1MessageId,
+      requestId,
+      peerLabel,
+      peerBotId,
+      shouldCheckMarks,
+      logPrefix: "peer_pre_expiry",
+    });
+  }
+
+  async function runCatchUp(trigger) {
+    if (closed) return false;
+    let ran = false;
+    suppressClockCallback = true;
+    try {
+      let table = getTable?.() ?? null;
+      if (!table?.peerChannelId || !table?.machineLabel) return false;
+
+      await syncClock({ force: true });
+      if (closed) return false;
+
+      table = getTable?.() ?? null;
+      if (!table?.peerChannelId || !table?.machineLabel) return false;
+
+      const peerChannelId = table.peerChannelId;
+      const openRequests = handlers.getOpenOutboundPeerRequests?.(peerChannelId) ?? [];
+      let oldestOpen = null;
+      for (const req of openRequests) {
+        if (!req.part1MessageId || !Number.isFinite(req.part1TimestampMs)) continue;
+        if (!oldestOpen || req.part1TimestampMs < oldestOpen.part1TimestampMs) {
+          oldestOpen = req;
+        }
+      }
+
+      const cutoffMs = discordNowMs() - MAX_TIMEOUT_MINUTES * readMinuteMs();
+      let afterCursor;
+      let windowStartMs;
+      let initialSeenIds;
+      if (oldestOpen && oldestOpen.part1TimestampMs < cutoffMs) {
+        afterCursor = String(oldestOpen.part1MessageId);
+        windowStartMs = oldestOpen.part1TimestampMs;
+        initialSeenIds = new Set([afterCursor]);
+      } else {
+        afterCursor = timestampToSnowflakeBefore(cutoffMs);
+        windowStartMs = cutoffMs;
+        initialSeenIds = new Set();
+      }
+
+      let chronological;
+      try {
+        chronological = await withDeadline(null, () => fetchPeerHistoryAfter({
+          channelId: peerChannelId,
+          after: afterCursor,
+          maxPages: MAX_CATCH_UP_PAGES,
+          initialSeenIds,
+        }));
+      } catch (error) {
+        log?.(`peer_catch_up_history_failed trigger=${trigger} channel=${peerChannelId} error=${error.message}`);
+        return false;
+      }
+      if (closed) return false;
+
+      const inWindow = chronological.filter(msg => {
+        const tsMs = extractTimestampMs(msg);
+        return !Number.isFinite(tsMs) || tsMs >= windowStartMs;
+      });
+
+      if (inWindow.length > 0) {
+        await enqueueInbound(async () => {
+          for (const msg of inWindow) {
+            if (closed) return;
+            await processInboundMessage(msg);
+          }
+        });
+      }
+      if (closed) return false;
+
+      for (const req of openRequests) {
+        if (closed) return false;
+        if (!req.isStillOpen() || !req.part1MessageId || !req.peerBotId) continue;
+        await withDeadline(null, () => readPeerMarksOnMessage({
+          channelId: peerChannelId,
+          part1MessageId: req.part1MessageId,
+          requestId: req.requestId,
+          peerLabel: req.peerLabel,
+          peerBotId: req.peerBotId,
+          shouldCheckMarks: req.isStillOpen,
+          logPrefix: "peer_catch_up",
+        }));
+      }
+      if (closed) return false;
+
+      lastCatchUpAtIso = new Date().toISOString();
+      ran = true;
+      log?.(`peer_catch_up_done trigger=${trigger} messages=${inWindow.length} open=${openRequests.length}`);
+      return true;
+    } finally {
+      suppressClockCallback = false;
+      if (!closed) {
+        handlers.onCatchUpFinished?.({ trigger, ran });
+      }
+    }
+  }
+
+  function catchUp(trigger = "unknown") {
+    const run = catchUpQueue.then(() => {
+      if (closed) return false;
+      return runCatchUp(trigger);
+    });
+    catchUpQueue = run.catch(error => {
+      log?.(`peer_catch_up_failed trigger=${trigger} error=${error.message}`);
+      return false;
+    });
+    return run;
+  }
+
+  function lastCatchUpAt() {
+    return lastCatchUpAtIso;
   }
 
   function sleepTracked(ms) {
@@ -774,6 +937,8 @@ function createPeerChannel({ context, getTable = null, log }) {
     handleMessage,
     handleReaction,
     readExchangeBeforeExpiry,
+    catchUp,
+    lastCatchUpAt,
     setHandlers,
     hasClockSample,
     discordOffsetMs,

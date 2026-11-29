@@ -955,6 +955,48 @@ function createAgentMessages({
     }
   }
 
+  function rescheduleAllDiscordClockExchanges() {
+    if (closed) return;
+    for (const exchange of exchanges.values()) {
+      if (exchange.state !== "open" || !usesDiscordClock(exchange)) continue;
+      if (expiryTargetMs(exchange) <= exchangeNowMs(exchange)) {
+        clearExpiry(exchange);
+        expireRequest(exchange).catch(error => log?.(`agent_message_expire_failed id=${exchange.request_id} error=${error.message}`));
+      } else {
+        scheduleExpiry(exchange);
+      }
+    }
+  }
+
+  function getOpenOutboundPeerRequests(peerChannelId) {
+    const table = getTable?.() ?? null;
+    const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    const list = [];
+    for (const exchange of exchanges.values()) {
+      if (exchange.state !== "open" || exchange.pending_fail_reason) continue;
+      if (!exchange.to?.machine || exchange.peer_channel_id !== peerChannelId) continue;
+      const part1 = exchange.peer_post_parts[0];
+      if (!part1?.message_id) continue;
+      const peer = table?.peers?.get(exchange.to.machine) ?? null;
+      const peerBotId = peer?.bot_user_id && peer.bot_user_id !== ownBotId ? peer.bot_user_id : null;
+      let part1TimestampMs = part1.timestamp ? Date.parse(part1.timestamp) : NaN;
+      if (!Number.isFinite(part1TimestampMs) && exchange.peer_expiry_fixed && Number.isFinite(exchange.expires_at_ms)) {
+        const capped = Math.min(exchange.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
+        part1TimestampMs = exchange.expires_at_ms - capped * minuteMs();
+      }
+      list.push({
+        requestId: exchange.request_id,
+        peerChannelId: exchange.peer_channel_id,
+        peerLabel: exchange.to.machine,
+        peerBotId,
+        part1MessageId: part1.message_id,
+        part1TimestampMs,
+        isStillOpen: () => !closed && exchange.state === "open" && !exchange.pending_fail_reason,
+      });
+    }
+    return list;
+  }
+
   function postSlot(exchange, kind, side) {
     if (kind === "request") {
       if (side === "sender") {
@@ -2083,6 +2125,8 @@ function createAgentMessages({
     onReply: handleInboundPeerReply,
     onReaction: handleInboundPeerReaction,
     onClockUpdated: rescheduleDiscordClockExchanges,
+    onCatchUpFinished: rescheduleAllDiscordClockExchanges,
+    getOpenOutboundPeerRequests,
     isKnownRequest: isKnownPeerRequest,
     isKnownReply: isKnownPeerReply,
   });
@@ -3319,6 +3363,10 @@ function createAgentMessages({
 
     for (const exchange of exchanges.values()) {
       if (exchange.state !== "open") continue;
+      if (usesDiscordClock(exchange) && context.gatewayReady && !gatewayIsReady) {
+        // Wait for gateway ready + startup catch-up before judging Discord-clock expiry.
+        continue;
+      }
       if (exchange.expires_at_ms <= startNow) {
         expireRequest(exchange).catch(error => log?.(`agent_message_expire_failed id=${exchange.request_id} error=${error.message}`));
       } else {
@@ -3386,7 +3434,18 @@ function createAgentMessages({
     }
   }
 
-  return { load, request, reply, targets, ack, status, onListenerHello, onRoutesRefreshed, close };
+  return {
+    load,
+    request,
+    reply,
+    targets,
+    ack,
+    status,
+    onListenerHello,
+    onRoutesRefreshed,
+    onPeerStartupReady: rescheduleAllDiscordClockExchanges,
+    close,
+  };
 }
 
 module.exports = { CAPABILITY, DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES, createAgentMessages };

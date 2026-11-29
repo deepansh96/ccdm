@@ -314,7 +314,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
   const unsetJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
   const unsetText = (await runRouterCli(workspace, ["status"])).stdout;
   assert.equal(unsetJson.gateway, "ready");
-  assert.deepEqual(unsetJson.peer, { label: null, channel_id: null, peers: [] });
+  assert.deepEqual(unsetJson.peer, { label: null, channel_id: null, peers: [], last_catch_up_at: null });
   assert.match(unsetText, /\npeer: label=none channel=none peers=0\n/);
 
   // Valid PRD settings plus extra keys inside `machine` and a peer entry.
@@ -343,6 +343,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     label: "mac",
     channel_id: "2345678901",
     peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
+    last_catch_up_at: null,
   });
   assert.match(setText, /\npeer: label=mac channel=2345678901 peers=1\n  win bot_user_id=1234567890\n/);
 
@@ -374,6 +375,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
       { label: "win", bot_user_id: "1234567890", ignored: false },
       { label: "selfpeer", bot_user_id: "9000000001", ignored: true },
     ],
+    last_catch_up_at: null,
   });
   assert.match(
     updatedText,
@@ -383,7 +385,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
   // Removing peer settings hot-reloads back to empty peer block, still one Router start.
   await afterReload(router, () => replaceRegistry(workspace, base));
   const clearedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
-  assert.deepEqual(clearedJson.peer, { label: null, channel_id: null, peers: [] });
+  assert.deepEqual(clearedJson.peer, { label: null, channel_id: null, peers: [], last_catch_up_at: null });
   assert.equal(router.stdout.split("router ready").length - 1, 1);
 });
 
@@ -453,11 +455,13 @@ test("no-effect target and accept entries load without error while local grants 
 
   const statusJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
   assert.equal(statusJson.registry_error, null);
-  assert.deepEqual(statusJson.peer, {
+  const { last_catch_up_at: lastCatchUpAt, ...peerConfig } = statusJson.peer;
+  assert.deepEqual(peerConfig, {
     label: "mac",
     channel_id: "2345678901",
     peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
   });
+  assert.ok(lastCatchUpAt === null || Number.isFinite(Date.parse(lastCatchUpAt)), `unexpected last_catch_up_at: ${lastCatchUpAt}`);
 
   const alpha = await connectCapableProject(workspace, "alpha", "alpha-key");
   const beta = await connectCapableProject(workspace, "beta", "beta-key");

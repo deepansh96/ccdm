@@ -123,6 +123,7 @@ test("scripts/ccdm --help lists peer and its five verbs; label, channel, and add
     label: "mac",
     channel_id: "2345678901",
     peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
+    last_catch_up_at: null,
   });
   const statusText = unix((await runRouterCli(workspace, ["status"])).stdout);
   assert.match(statusText, /\npeer: label=mac channel=2345678901 peers=1\n  win bot_user_id=1234567890\n/);

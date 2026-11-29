@@ -95,6 +95,7 @@ function peerStatus(ctx) {
     label: ctx.table.machineLabel ?? null,
     channel_id: ctx.table.peerChannelId ?? null,
     peers,
+    last_catch_up_at: ctx.peerChannel?.lastCatchUpAt?.() ?? null,
   };
 }
 

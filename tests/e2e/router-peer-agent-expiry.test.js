@@ -991,6 +991,14 @@ test("a local request on one machine with peer settings and skewed Discord clock
   const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
   const gamma = await connectAgentProject(workspaceA, "gamma", "gamma-key");
 
+  // Wait for startup catch-up to finish so we measure only fetches caused by the local exchange.
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.fetches ?? []).some((f) => f.channelId === PEER_CHANNEL_ID),
+    () => `startup catch-up fetch on ${PEER_CHANNEL_ID}`,
+  );
+  const peerFetchesBeforeLocalSend = (readState(workspaceA.stateDir).fixtures.discord.fetches ?? [])
+    .filter((f) => f.channelId === PEER_CHANNEL_ID).length;
+
   const sendRes = await alpha.request("agent_request", {
     target: "gamma",
     text: "Local request with peer settings present",
@@ -1037,8 +1045,8 @@ test("a local request on one machine with peer settings and skewed Discord clock
     "local request must never post in Peer Channel",
   );
   assert.equal(
-    (discord.fetches ?? []).some((f) => f.channelId === PEER_CHANNEL_ID),
-    false,
+    (discord.fetches ?? []).filter((f) => f.channelId === PEER_CHANNEL_ID).length,
+    peerFetchesBeforeLocalSend,
     "local request expiry must never read Peer Channel",
   );
 });
