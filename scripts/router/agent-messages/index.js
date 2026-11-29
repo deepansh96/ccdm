@@ -15,7 +15,7 @@ const {
   linkSuffixReserve,
   messageLink,
 } = require("./record-format.js");
-const { editWebhookRecord, postBotRecord, postWebhookRecord, reactMark } = require("./records.js");
+const { editWebhookRecord, postRecord, reactMark } = require("./records.js");
 
 const CAPABILITY = "agent_messages";
 const DEFAULT_TIMEOUT_MINUTES = 30;
@@ -647,24 +647,24 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
     );
   }
 
+  async function markRequestSide(exchange, side, emoji) {
+    if (closed) return;
+    const postRef = side === "sender" ? exchange.sender_post : exchange.receiver_post;
+    if (postRef) {
+      await markExchangePost(exchange, side, postRef, emoji);
+    }
+  }
+
   async function markExpiredPosts(exchange) {
     if (closed) return;
-    if (exchange.sender_post) {
-      await markExchangePost(exchange, "sender", exchange.sender_post, MARK_FAILED);
-    }
-    if (exchange.receiver_post) {
-      await markExchangePost(exchange, "receiver", exchange.receiver_post, MARK_FAILED);
-    }
+    await markRequestSide(exchange, "sender", MARK_FAILED);
+    await markRequestSide(exchange, "receiver", MARK_FAILED);
   }
 
   async function markRepliedPosts(exchange) {
     if (closed) return;
-    if (exchange.sender_post) {
-      await markExchangePost(exchange, "sender", exchange.sender_post, MARK_REPLIED);
-    }
-    if (exchange.receiver_post) {
-      await markExchangePost(exchange, "receiver", exchange.receiver_post, MARK_REPLIED);
-    }
+    await markRequestSide(exchange, "sender", MARK_REPLIED);
+    await markRequestSide(exchange, "receiver", MARK_REPLIED);
   }
 
   async function notifyFailed(exchange, reason) {
@@ -797,31 +797,51 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
     }, delay);
   }
 
-  function chunkSlot(exchange, kind, side) {
+  function postSlot(exchange, kind, side) {
     if (kind === "request") {
       if (side === "sender") {
         return {
-          chunks: exchange.sender_post_chunks,
+          getPost: () => exchange.sender_post,
+          setPost: ref => { exchange.sender_post = ref; },
           setFirst: ref => { if (!exchange.sender_post) exchange.sender_post = ref; },
+          getChunks: () => exchange.sender_post_chunks,
+          setChunks: chunks => { exchange.sender_post_chunks = chunks; },
+          isDone: () => exchange.sender_post_done,
+          setDone: value => { exchange.sender_post_done = value; },
         };
       }
       if (side === "receiver") {
         return {
-          chunks: exchange.receiver_post_chunks,
+          getPost: () => exchange.receiver_post,
+          setPost: ref => { exchange.receiver_post = ref; },
           setFirst: ref => { if (!exchange.receiver_post) exchange.receiver_post = ref; },
+          getChunks: () => exchange.receiver_post_chunks,
+          setChunks: chunks => { exchange.receiver_post_chunks = chunks; },
+          isDone: () => exchange.receiver_post_done,
+          setDone: value => { exchange.receiver_post_done = value; },
         };
       }
     } else if (kind === "reply") {
       if (side === "sender") {
         return {
-          chunks: exchange.reply_sender_post_chunks,
+          getPost: () => exchange.reply_sender_post,
+          setPost: ref => { exchange.reply_sender_post = ref; },
           setFirst: ref => { if (!exchange.reply_sender_post) exchange.reply_sender_post = ref; },
+          getChunks: () => exchange.reply_sender_post_chunks,
+          setChunks: chunks => { exchange.reply_sender_post_chunks = chunks; },
+          isDone: () => exchange.reply_sender_post_done,
+          setDone: value => { exchange.reply_sender_post_done = value; },
         };
       }
       if (side === "receiver") {
         return {
-          chunks: exchange.reply_receiver_post_chunks,
+          getPost: () => exchange.reply_receiver_post,
+          setPost: ref => { exchange.reply_receiver_post = ref; },
           setFirst: ref => { if (!exchange.reply_receiver_post) exchange.reply_receiver_post = ref; },
+          getChunks: () => exchange.reply_receiver_post_chunks,
+          setChunks: chunks => { exchange.reply_receiver_post_chunks = chunks; },
+          isDone: () => exchange.reply_receiver_post_done,
+          setDone: value => { exchange.reply_receiver_post_done = value; },
         };
       }
     }
@@ -829,9 +849,9 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
   }
 
   async function recordPostChunk(exchange, { kind, side, channelId, chunkIndex, chunkCount, messageId }) {
-    const slot = chunkSlot(exchange, kind, side);
+    const slot = postSlot(exchange, kind, side);
     if (slot) {
-      slot.chunks[chunkIndex] = messageId;
+      slot.getChunks()[chunkIndex] = messageId;
       if (chunkIndex === 0) slot.setFirst({ channel_id: channelId, message_id: messageId });
     }
     if (chunkCount > 1) {
@@ -848,184 +868,209 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
     }
   }
 
-  async function publishRequest(exchange, { guildId, senderRoute, contextPct }) {
-    const senderLabel = formatConversationLabel(exchange.from);
-    const targetLabel = formatConversationLabel(exchange.to);
-    const senderHeader = formatRecordHeader({
-      kind: "request",
+  async function postExchangeRecord(exchange, {
+    kind,
+    side,
+    conversation,
+    route = null,
+    header,
+    text,
+    contextPct,
+    reserveHeaderChars = 0,
+    recordMissingRoute = false,
+    markDoneOnFailure = false,
+    keepPartialPostOnFailure = false,
+  }) {
+    const slot = postSlot(exchange, kind, side);
+    const isWebhook = side === "sender";
+    if (slot.isDone()) {
+      const existing = slot.getPost();
+      if (!existing) return { ok: true, post: null };
+      if (isWebhook) {
+        return {
+          ok: true,
+          post: {
+            ...existing,
+            secret: null,
+            firstChunk: formatRecordChunks(header, text, { reserveHeaderChars })[0],
+          },
+        };
+      }
+      return { ok: true, post: { ...existing } };
+    }
+
+    if (isWebhook && !route) {
+      const reason = `sender project ${conversation.project} is no longer available`;
+      if (markDoneOnFailure) slot.setDone(true);
+      if (recordMissingRoute) {
+        await appendBestEffort({
+          type: "post",
+          request_id: exchange.request_id,
+          kind,
+          side,
+          channel_id: conversation.conversation_id,
+          error: { message: reason },
+        });
+      }
+      return { ok: false, post: null, reason };
+    }
+
+    if (await isThreadArchived(conversation)) {
+      if (markDoneOnFailure) slot.setDone(true);
+      await appendBestEffort({
+        type: "post",
+        request_id: exchange.request_id,
+        kind,
+        side,
+        channel_id: conversation.conversation_id,
+        skipped: "thread_archived",
+      });
+      return { ok: false, post: null, reason: `${side} thread is archived` };
+    }
+
+    try {
+      const posted = await postRecord(context, {
+        mode: isWebhook ? "webhook" : "bot",
+        route,
+        channelId: conversation.conversation_id,
+        header,
+        text,
+        contextPct,
+        reserveHeaderChars,
+        existingMessageIds: slot.getChunks(),
+        onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
+          kind,
+          side,
+          channelId: conversation.conversation_id,
+          chunkIndex,
+          chunkCount,
+          messageId,
+        }),
+      });
+      slot.setPost({ channel_id: posted.channel_id, message_id: posted.message_id });
+      slot.setChunks([...posted.message_ids]);
+      slot.setDone(true);
+      await appendBestEffort({
+        type: "post",
+        request_id: exchange.request_id,
+        kind,
+        side,
+        channel_id: posted.channel_id,
+        message_id: posted.message_id,
+        message_ids: posted.message_ids,
+      });
+      return { ok: true, post: posted };
+    } catch (error) {
+      if (keepPartialPostOnFailure && error.firstMessageId) {
+        slot.setPost({ channel_id: conversation.conversation_id, message_id: error.firstMessageId });
+      }
+      if (markDoneOnFailure) slot.setDone(true);
+      await appendBestEffort({
+        type: "post",
+        request_id: exchange.request_id,
+        kind,
+        side,
+        channel_id: conversation.conversation_id,
+        ...(error.firstMessageId ? { message_id: error.firstMessageId } : {}),
+        ...(isArchivedThreadError(error) ? { skipped: "thread_archived" } : { error: errorSummary(error) }),
+      });
+      log?.(`agent_message_post_failed id=${exchange.request_id} kind=${kind} side=${side} error=${error.message}`);
+      return { ok: false, post: null, reason: `${side} record post failed: ${error.message}` };
+    }
+  }
+
+  async function linkWebhookRecord(exchange, { kind, conversation, route, post, targetLabel, counterpartUrl }) {
+    if (!post || !counterpartUrl || !route || (await isThreadArchived(conversation))) return;
+    const updatedHeader = formatRecordHeader({
+      kind,
       direction: "to",
       label: targetLabel,
       requestId: exchange.request_id,
+      counterpartUrl,
     });
-    const senderReserve = linkSuffixReserve(guildId, exchange.to.conversation_id);
-
-    let senderPost = exchange.sender_post_done && exchange.sender_post
-      ? {
-        ...exchange.sender_post,
-        secret: null,
-        firstChunk: formatRecordChunks(senderHeader, exchange.text, { reserveHeaderChars: senderReserve })[0],
-      }
-      : null;
-
-    if (!senderPost) {
-      if (!senderRoute) {
-        await failRequest(exchange, `sender project ${exchange.from.project} is no longer available`);
-        return;
-      }
-      if (await isThreadArchived(exchange.from)) {
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "sender",
-          channel_id: exchange.from.conversation_id,
-          skipped: "thread_archived",
-        });
-        await failRequest(exchange, "sender thread is archived");
-        return;
-      }
-      try {
-        senderPost = await postWebhookRecord(context, {
-          route: senderRoute,
-          header: senderHeader,
-          text: exchange.text,
-          contextPct,
-          reserveHeaderChars: senderReserve,
-          existingMessageIds: exchange.sender_post_chunks,
-          onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
-            kind: "request",
-            side: "sender",
-            channelId: exchange.from.conversation_id,
-            chunkIndex,
-            chunkCount,
-            messageId,
-          }),
-        });
-        exchange.sender_post = { channel_id: senderPost.channel_id, message_id: senderPost.message_id };
-        exchange.sender_post_chunks = [...senderPost.message_ids];
-        exchange.sender_post_done = true;
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "sender",
-          channel_id: senderPost.channel_id,
-          message_id: senderPost.message_id,
-          message_ids: senderPost.message_ids,
-        });
-      } catch (error) {
-        if (error.firstMessageId) {
-          exchange.sender_post = { channel_id: exchange.from.conversation_id, message_id: error.firstMessageId };
-        }
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "sender",
-          channel_id: exchange.from.conversation_id,
-          ...(error.firstMessageId ? { message_id: error.firstMessageId } : {}),
-          ...(isArchivedThreadError(error) ? { skipped: "thread_archived" } : { error: errorSummary(error) }),
-        });
-        log?.(`agent_message_post_failed id=${exchange.request_id} kind=request side=sender error=${error.message}`);
-        await failRequest(exchange, `sender record post failed: ${error.message}`);
-        return;
-      }
+    try {
+      await editWebhookRecord({
+        context,
+        route,
+        secret: post.secret,
+        messageId: post.message_id,
+        firstChunk: post.firstChunk,
+        updatedHeader,
+      });
+    } catch (error) {
+      log?.(`agent_message_link_edit_failed id=${exchange.request_id} kind=${kind} error=${error.message}`);
     }
+  }
 
-    const senderUrl = messageLink(guildId, senderPost.channel_id, senderPost.message_id);
-    const receiverHeader = formatRecordHeader({
+  async function postRequestSenderSide(exchange, { guildId, senderRoute, contextPct, linkChannelId }) {
+    const header = formatRecordHeader({
+      kind: "request",
+      direction: "to",
+      label: formatConversationLabel(exchange.to),
+      requestId: exchange.request_id,
+    });
+    const result = await postExchangeRecord(exchange, {
+      kind: "request",
+      side: "sender",
+      conversation: exchange.from,
+      route: senderRoute,
+      header,
+      text: exchange.text,
+      contextPct,
+      reserveHeaderChars: linkSuffixReserve(guildId, linkChannelId),
+      keepPartialPostOnFailure: true,
+    });
+    if (!result.ok) {
+      await failRequest(exchange, result.reason);
+      return { ok: false, post: null, url: null };
+    }
+    return {
+      ok: true,
+      post: result.post,
+      url: messageLink(guildId, result.post.channel_id, result.post.message_id),
+    };
+  }
+
+  async function linkRequestSenderSide(exchange, { senderRoute, senderPost, counterpartUrl }) {
+    await linkWebhookRecord(exchange, {
+      kind: "request",
+      conversation: exchange.from,
+      route: senderRoute,
+      post: senderPost,
+      targetLabel: formatConversationLabel(exchange.to),
+      counterpartUrl,
+    });
+  }
+
+  async function postRequestReceiverSide(exchange, { guildId, senderUrl }) {
+    const header = formatRecordHeader({
       kind: "request",
       direction: "from",
-      label: senderLabel,
+      label: formatConversationLabel(exchange.from),
       requestId: exchange.request_id,
       counterpartUrl: senderUrl,
     });
-
-    let receiverPost = exchange.receiver_post_done && exchange.receiver_post ? { ...exchange.receiver_post } : null;
-    if (!receiverPost) {
-      if (await isThreadArchived(exchange.to)) {
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "receiver",
-          channel_id: exchange.to.conversation_id,
-          skipped: "thread_archived",
-        });
-        await failRequest(exchange, "receiver thread is archived");
-        return;
-      }
-      try {
-        receiverPost = await postBotRecord(context, {
-          channelId: exchange.to.conversation_id,
-          header: receiverHeader,
-          text: exchange.text,
-          existingMessageIds: exchange.receiver_post_chunks,
-          onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
-            kind: "request",
-            side: "receiver",
-            channelId: exchange.to.conversation_id,
-            chunkIndex,
-            chunkCount,
-            messageId,
-          }),
-        });
-        exchange.receiver_post = { channel_id: receiverPost.channel_id, message_id: receiverPost.message_id };
-        exchange.receiver_post_chunks = [...receiverPost.message_ids];
-        exchange.receiver_post_done = true;
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "receiver",
-          channel_id: receiverPost.channel_id,
-          message_id: receiverPost.message_id,
-          message_ids: receiverPost.message_ids,
-        });
-      } catch (error) {
-        if (error.firstMessageId) {
-          exchange.receiver_post = { channel_id: exchange.to.conversation_id, message_id: error.firstMessageId };
-        }
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "request",
-          side: "receiver",
-          channel_id: exchange.to.conversation_id,
-          ...(error.firstMessageId ? { message_id: error.firstMessageId } : {}),
-          ...(isArchivedThreadError(error) ? { skipped: "thread_archived" } : { error: errorSummary(error) }),
-        });
-        log?.(`agent_message_post_failed id=${exchange.request_id} kind=request side=receiver error=${error.message}`);
-        await failRequest(exchange, `receiver record post failed: ${error.message}`);
-        return;
-      }
-    }
-
-    const receiverUrl = messageLink(guildId, receiverPost.channel_id, receiverPost.message_id);
-    const linkedSenderHeader = formatRecordHeader({
+    const result = await postExchangeRecord(exchange, {
       kind: "request",
-      direction: "to",
-      label: targetLabel,
-      requestId: exchange.request_id,
-      counterpartUrl: receiverUrl,
+      side: "receiver",
+      conversation: exchange.to,
+      header,
+      text: exchange.text,
+      keepPartialPostOnFailure: true,
     });
-    if (senderRoute && !(await isThreadArchived(exchange.from))) {
-      try {
-        await editWebhookRecord({
-          context,
-          route: senderRoute,
-          secret: senderPost.secret,
-          messageId: senderPost.message_id,
-          firstChunk: senderPost.firstChunk,
-          updatedHeader: linkedSenderHeader,
-        });
-      } catch (error) {
-        log?.(`agent_message_link_edit_failed id=${exchange.request_id} kind=request error=${error.message}`);
-      }
+    if (!result.ok) {
+      await failRequest(exchange, result.reason);
+      return { ok: false, post: null, counterpartUrl: null };
     }
+    return {
+      ok: true,
+      post: result.post,
+      counterpartUrl: messageLink(guildId, result.post.channel_id, result.post.message_id),
+    };
+  }
 
+  async function deliverRequestReceiverSide(exchange, { post }) {
     if (closed || exchange.state !== "open" || Date.now() >= exchange.expires_at_ms) return;
-    const post = { channel_id: receiverPost.channel_id, message_id: receiverPost.message_id };
     await enqueueDelivery({
       ...(exchange.request_delivery_id ? { deliveryId: exchange.request_delivery_id } : {}),
       kind: "request",
@@ -1038,204 +1083,181 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
         ts: exchange.ts,
         expires_at: exchange.expires_at,
         depth: exchange.depth,
-        post,
+        post: { channel_id: post.channel_id, message_id: post.message_id },
       },
     });
   }
 
-  async function publishReply(exchange, { guildId, replierRoute, from, text, contextPct, ts }) {
-    const senderLabel = formatConversationLabel(exchange.from);
-    const replierLabel = formatConversationLabel(from);
-    const replierHeader = formatRecordHeader({
+  const localRequestSenderSide = {
+    postRecord: postRequestSenderSide,
+    linkRecord: linkRequestSenderSide,
+  };
+
+  const localRequestTargetSide = {
+    linkChannelId: exchange => exchange.to.conversation_id,
+    postRecord: postRequestReceiverSide,
+    deliver: deliverRequestReceiverSide,
+  };
+
+  async function publishRequest(exchange, {
+    guildId,
+    senderRoute,
+    contextPct,
+    senderSide = localRequestSenderSide,
+    targetSide = localRequestTargetSide,
+  }) {
+    const sender = await senderSide.postRecord(exchange, {
+      guildId,
+      senderRoute,
+      contextPct,
+      linkChannelId: targetSide.linkChannelId(exchange),
+    });
+    if (!sender.ok) return;
+
+    const target = await targetSide.postRecord(exchange, {
+      guildId,
+      senderPost: sender.post,
+      senderUrl: sender.url,
+    });
+    if (!target.ok) return;
+
+    await senderSide.linkRecord(exchange, {
+      senderRoute,
+      senderPost: sender.post,
+      counterpartUrl: target.counterpartUrl,
+    });
+
+    await targetSide.deliver(exchange, { post: target.post });
+  }
+
+  async function postReplyReplierSide(exchange, { guildId, replierRoute, from, text, contextPct, linkChannelId }) {
+    const header = formatRecordHeader({
       kind: "reply",
       direction: "to",
-      label: senderLabel,
+      label: formatConversationLabel(exchange.from),
       requestId: exchange.request_id,
     });
-    const replierReserve = linkSuffixReserve(guildId, exchange.from.conversation_id);
+    const result = await postExchangeRecord(exchange, {
+      kind: "reply",
+      side: "sender",
+      conversation: from,
+      route: replierRoute,
+      header,
+      text,
+      contextPct,
+      reserveHeaderChars: linkSuffixReserve(guildId, linkChannelId),
+      recordMissingRoute: true,
+      markDoneOnFailure: true,
+    });
+    const post = result.post;
+    return {
+      post,
+      url: post ? messageLink(guildId, post.channel_id, post.message_id) : undefined,
+    };
+  }
 
-    let replierPost = exchange.reply_sender_post_done && exchange.reply_sender_post
-      ? {
-        ...exchange.reply_sender_post,
-        secret: null,
-        firstChunk: formatRecordChunks(replierHeader, text, { reserveHeaderChars: replierReserve })[0],
-      }
-      : null;
+  async function linkReplyReplierSide(exchange, { from, replierRoute, replierPost, counterpartUrl }) {
+    await linkWebhookRecord(exchange, {
+      kind: "reply",
+      conversation: from,
+      route: replierRoute,
+      post: replierPost,
+      targetLabel: formatConversationLabel(exchange.from),
+      counterpartUrl,
+    });
+  }
 
-    if (!exchange.reply_sender_post_done) {
-      if (!replierRoute) {
-        exchange.reply_sender_post_done = true;
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "reply",
-          side: "sender",
-          channel_id: from.conversation_id,
-          error: { message: `sender project ${from.project} is no longer available` },
-        });
-      } else if (await isThreadArchived(from)) {
-        exchange.reply_sender_post_done = true;
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "reply",
-          side: "sender",
-          channel_id: from.conversation_id,
-          skipped: "thread_archived",
-        });
-      } else {
-        try {
-          replierPost = await postWebhookRecord(context, {
-            route: replierRoute,
-            header: replierHeader,
-            text,
-            contextPct,
-            reserveHeaderChars: replierReserve,
-            existingMessageIds: exchange.reply_sender_post_chunks,
-            onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
-              kind: "reply",
-              side: "sender",
-              channelId: from.conversation_id,
-              chunkIndex,
-              chunkCount,
-              messageId,
-            }),
-          });
-          exchange.reply_sender_post = { channel_id: replierPost.channel_id, message_id: replierPost.message_id };
-          exchange.reply_sender_post_chunks = [...replierPost.message_ids];
-          exchange.reply_sender_post_done = true;
-          await appendBestEffort({
-            type: "post",
-            request_id: exchange.request_id,
-            kind: "reply",
-            side: "sender",
-            channel_id: replierPost.channel_id,
-            message_id: replierPost.message_id,
-            message_ids: replierPost.message_ids,
-          });
-        } catch (error) {
-          exchange.reply_sender_post_done = true;
-          await appendBestEffort({
-            type: "post",
-            request_id: exchange.request_id,
-            kind: "reply",
-            side: "sender",
-            channel_id: from.conversation_id,
-            ...(error.firstMessageId ? { message_id: error.firstMessageId } : {}),
-            ...(isArchivedThreadError(error) ? { skipped: "thread_archived" } : { error: errorSummary(error) }),
-          });
-          log?.(`agent_message_post_failed id=${exchange.request_id} kind=reply side=sender error=${error.message}`);
-        }
-      }
-    }
-
-    const replierUrl = replierPost ? messageLink(guildId, replierPost.channel_id, replierPost.message_id) : undefined;
-    const receiverHeader = formatRecordHeader({
+  async function postReplyAskerSide(exchange, { guildId, from, text, replierUrl }) {
+    const header = formatRecordHeader({
       kind: "reply",
       direction: "from",
-      label: replierLabel,
+      label: formatConversationLabel(from),
       requestId: exchange.request_id,
       counterpartUrl: replierUrl,
     });
+    const result = await postExchangeRecord(exchange, {
+      kind: "reply",
+      side: "receiver",
+      conversation: exchange.from,
+      header,
+      text,
+      markDoneOnFailure: true,
+    });
+    const post = result.post;
+    return {
+      post,
+      counterpartUrl: post ? messageLink(guildId, post.channel_id, post.message_id) : null,
+    };
+  }
 
-    let receiverPost = exchange.reply_receiver_post_done && exchange.reply_receiver_post
-      ? { ...exchange.reply_receiver_post }
-      : null;
-    if (!exchange.reply_receiver_post_done) {
-      if (await isThreadArchived(exchange.from)) {
-        exchange.reply_receiver_post_done = true;
-        await appendBestEffort({
-          type: "post",
-          request_id: exchange.request_id,
-          kind: "reply",
-          side: "receiver",
-          channel_id: exchange.from.conversation_id,
-          skipped: "thread_archived",
-        });
-      } else {
-        try {
-          receiverPost = await postBotRecord(context, {
-            channelId: exchange.from.conversation_id,
-            header: receiverHeader,
-            text,
-            existingMessageIds: exchange.reply_receiver_post_chunks,
-            onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
-              kind: "reply",
-              side: "receiver",
-              channelId: exchange.from.conversation_id,
-              chunkIndex,
-              chunkCount,
-              messageId,
-            }),
-          });
-          exchange.reply_receiver_post = { channel_id: receiverPost.channel_id, message_id: receiverPost.message_id };
-          exchange.reply_receiver_post_chunks = [...receiverPost.message_ids];
-          exchange.reply_receiver_post_done = true;
-          await appendBestEffort({
-            type: "post",
-            request_id: exchange.request_id,
-            kind: "reply",
-            side: "receiver",
-            channel_id: receiverPost.channel_id,
-            message_id: receiverPost.message_id,
-            message_ids: receiverPost.message_ids,
-          });
-        } catch (error) {
-          exchange.reply_receiver_post_done = true;
-          await appendBestEffort({
-            type: "post",
-            request_id: exchange.request_id,
-            kind: "reply",
-            side: "receiver",
-            channel_id: exchange.from.conversation_id,
-            ...(error.firstMessageId ? { message_id: error.firstMessageId } : {}),
-            ...(isArchivedThreadError(error) ? { skipped: "thread_archived" } : { error: errorSummary(error) }),
-          });
-          log?.(`agent_message_post_failed id=${exchange.request_id} kind=reply side=receiver error=${error.message}`);
-        }
-      }
-    }
-
-    if (replierPost && receiverPost && replierRoute && !(await isThreadArchived(from))) {
-      const receiverUrl = messageLink(guildId, receiverPost.channel_id, receiverPost.message_id);
-      const linkedReplierHeader = formatRecordHeader({
-        kind: "reply",
-        direction: "to",
-        label: senderLabel,
-        requestId: exchange.request_id,
-        counterpartUrl: receiverUrl,
-      });
-      try {
-        await editWebhookRecord({
-          context,
-          route: replierRoute,
-          secret: replierPost.secret,
-          messageId: replierPost.message_id,
-          firstChunk: replierPost.firstChunk,
-          updatedHeader: linkedReplierHeader,
-        });
-      } catch (error) {
-        log?.(`agent_message_link_edit_failed id=${exchange.request_id} kind=reply error=${error.message}`);
-      }
-    }
-
-    if (exchange.sender_post) {
-      await markExchangePost(exchange, "sender", exchange.sender_post, MARK_REPLIED);
-    }
-    if (exchange.receiver_post) {
-      await markExchangePost(exchange, "receiver", exchange.receiver_post, MARK_REPLIED);
-    }
-
+  async function deliverReplyAskerSide(exchange, { from, text, ts, post }) {
     if (closed) return;
-    const post = receiverPost ? { channel_id: receiverPost.channel_id, message_id: receiverPost.message_id } : null;
     await enqueueDelivery({
       ...(exchange.reply_delivery_id ? { deliveryId: exchange.reply_delivery_id } : {}),
       kind: "reply",
       requestId: exchange.request_id,
       to: exchange.from,
       toLaunch: exchange.from_launch,
-      payload: { from, text, ts, post },
+      payload: {
+        from,
+        text,
+        ts,
+        post: post ? { channel_id: post.channel_id, message_id: post.message_id } : null,
+      },
     });
+  }
+
+  const localReplyReplierSide = {
+    postRecord: postReplyReplierSide,
+    linkRecord: linkReplyReplierSide,
+    markRequest: exchange => markRequestSide(exchange, "receiver", MARK_REPLIED),
+  };
+
+  const localReplyAskerSide = {
+    linkChannelId: exchange => exchange.from.conversation_id,
+    postRecord: postReplyAskerSide,
+    markRequest: exchange => markRequestSide(exchange, "sender", MARK_REPLIED),
+    deliver: deliverReplyAskerSide,
+  };
+
+  async function publishReply(exchange, {
+    guildId,
+    replierRoute,
+    from,
+    text,
+    contextPct,
+    ts,
+    replierSide = localReplyReplierSide,
+    askerSide = localReplyAskerSide,
+  }) {
+    const replier = await replierSide.postRecord(exchange, {
+      guildId,
+      replierRoute,
+      from,
+      text,
+      contextPct,
+      linkChannelId: askerSide.linkChannelId(exchange),
+    });
+
+    const asker = await askerSide.postRecord(exchange, {
+      guildId,
+      from,
+      text,
+      replierPost: replier.post,
+      replierUrl: replier.url,
+    });
+
+    await replierSide.linkRecord(exchange, {
+      from,
+      replierRoute,
+      replierPost: replier.post,
+      counterpartUrl: asker.counterpartUrl,
+    });
+
+    await askerSide.markRequest(exchange);
+    await replierSide.markRequest(exchange);
+
+    await askerSide.deliver(exchange, { from, text, ts, post: asker.post });
   }
 
   async function runRecoveredRequestPublish(exchange) {
@@ -1347,7 +1369,8 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
       notDeliveredCode: code,
     });
     try {
-      const posted = await postWebhookRecord(context, {
+      const posted = await postRecord(context, {
+        mode: "webhook",
         route: senderRoute,
         header,
         text,
@@ -1842,43 +1865,24 @@ function createAgentMessages({ stateDir, context, getTable, findListener, listTh
         }
         case "post_chunk": {
           const exchange = exchanges.get(record.request_id);
-          if (exchange) {
-            const slot = chunkSlot(exchange, record.kind, record.side);
-            if (slot) {
-              slot.chunks[record.chunk_index] = record.message_id;
-              if (record.chunk_index === 0) {
-                slot.setFirst({ channel_id: record.channel_id, message_id: record.message_id });
-              }
+          const slot = exchange ? postSlot(exchange, record.kind, record.side) : null;
+          if (slot) {
+            slot.getChunks()[record.chunk_index] = record.message_id;
+            if (record.chunk_index === 0) {
+              slot.setFirst({ channel_id: record.channel_id, message_id: record.message_id });
             }
           }
           break;
         }
         case "post": {
           const exchange = exchanges.get(record.request_id);
-          if (exchange) {
+          const slot = exchange ? postSlot(exchange, record.kind, record.side) : null;
+          if (slot) {
             const postRef = record.message_id ? { channel_id: record.channel_id, message_id: record.message_id } : null;
             const isComplete = Boolean(postRef && !record.error && !record.skipped);
-            if (record.kind === "request") {
-              if (record.side === "sender") {
-                if (postRef) exchange.sender_post = postRef;
-                if (Array.isArray(record.message_ids)) exchange.sender_post_chunks = [...record.message_ids];
-                if (isComplete) exchange.sender_post_done = true;
-              } else if (record.side === "receiver") {
-                if (postRef) exchange.receiver_post = postRef;
-                if (Array.isArray(record.message_ids)) exchange.receiver_post_chunks = [...record.message_ids];
-                if (isComplete) exchange.receiver_post_done = true;
-              }
-            } else if (record.kind === "reply") {
-              if (record.side === "sender") {
-                if (postRef) exchange.reply_sender_post = postRef;
-                if (Array.isArray(record.message_ids)) exchange.reply_sender_post_chunks = [...record.message_ids];
-                exchange.reply_sender_post_done = true;
-              } else if (record.side === "receiver") {
-                if (postRef) exchange.reply_receiver_post = postRef;
-                if (Array.isArray(record.message_ids)) exchange.reply_receiver_post_chunks = [...record.message_ids];
-                exchange.reply_receiver_post_done = true;
-              }
-            }
+            if (postRef) slot.setPost(postRef);
+            if (Array.isArray(record.message_ids)) slot.setChunks([...record.message_ids]);
+            if (record.kind === "reply" || isComplete) slot.setDone(true);
           }
           break;
         }
