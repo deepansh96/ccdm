@@ -128,6 +128,7 @@ function fixtureMessage(client, raw) {
     client,
     content: raw.content ?? "",
     createdTimestamp: raw.createdTimestamp ?? Date.now(),
+    editedTimestamp: raw.editedTimestamp ?? null,
     id: raw.id,
     type: raw.type ?? 0,
     reference: raw.replyTo ? { channelId: raw.channelId, messageId: raw.replyTo } : null,
@@ -371,6 +372,7 @@ class Client extends EventEmitter {
     };
     this._poller = setInterval(() => {
       let delivered = null;
+      let deliveredUpdate = null;
       let deliveredReaction = null;
       let deliveredGateway = null;
       let deliveredThread = null;
@@ -381,6 +383,7 @@ class Client extends EventEmitter {
           { kind: "thread", items: discord.injectedThreads ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
           { kind: "message", items: discord.injectedMessages ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
           { kind: "message", items: discord.gatewayBotMessages ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
+          { kind: "messageUpdate", items: discord.gatewayBotMessageUpdates ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
           { kind: "reaction", items: discord.injectedReactions ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
           { kind: "reaction", items: discord.gatewayBotReactions ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
           { kind: "gateway", items: discord.injectedGatewayEvents ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
@@ -420,6 +423,8 @@ class Client extends EventEmitter {
             webhookId: entry.webhookId ?? null,
           });
           delivered = { ...entry };
+        } else if (queue.kind === "messageUpdate") {
+          deliveredUpdate = { ...entry };
         } else if (queue.kind === "reaction") {
           (discord.deliveredReactions ||= []).push({
             id: entry.id,
@@ -442,6 +447,10 @@ class Client extends EventEmitter {
         this.emit("threadCreate", fixtureThread(deliveredThread), deliveredThread.newlyCreated ?? true);
       } else if (delivered) {
         this.emit("messageCreate", fixtureMessage(this, delivered));
+      } else if (deliveredUpdate) {
+        const oldMsg = fixtureMessage(this, { ...deliveredUpdate, content: deliveredUpdate.oldContent ?? "", editedTimestamp: null });
+        const newMsg = fixtureMessage(this, deliveredUpdate);
+        this.emit("messageUpdate", oldMsg, newMsg);
       } else if (deliveredReaction) {
         const { reaction, user } = fixtureReaction(this, deliveredReaction);
         this.emit("messageReactionAdd", reaction, user);

@@ -604,6 +604,7 @@ export function injectDiscordMessage(workspace, message = {}) {
       attachments: message.attachments ?? [],
       ...(message.webhookId ? { webhookId: message.webhookId } : {}),
       ...(message.createdTimestamp ? { createdTimestamp: message.createdTimestamp } : {}),
+      ...(message.editedTimestamp ? { editedTimestamp: message.editedTimestamp } : {}),
       ...(message.replyTo ? { replyTo: message.replyTo } : {}),
     });
   });

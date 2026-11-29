@@ -14,6 +14,10 @@ const {
 } = require("../agent-messages/record-format.js");
 
 const ENVELOPE_VERSION = 1;
+const CONTINUATION_HEADER_RE = /^-# ⇄ Agent (Request|Reply) · ([^\s·]+) · part (\d+)\/(\d+)$/;
+
+const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
+const isPlainObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
 
 function sha256Hex(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -131,8 +135,85 @@ function formatPeerRequestParts({
   return { trimmedText, envelope, messages };
 }
 
+// Reads strictly by line position and never scans body text.
+function parsePeerMessage(content) {
+  if (typeof content !== "string") return null;
+  const firstNl = content.indexOf("\n");
+  if (firstNl <= 0) return null;
+  const line1 = content.slice(0, firstNl);
+  if (!line1.startsWith(RECORD_PREFIX)) return null;
+
+  const contMatch = CONTINUATION_HEADER_RE.exec(line1);
+  if (contMatch) {
+    const part = Number(contMatch[3]);
+    const total = Number(contMatch[4]);
+    if (!Number.isInteger(part) || !Number.isInteger(total) || part < 2 || total < 2 || part > total) {
+      return null;
+    }
+    return {
+      continuation: true,
+      kind: contMatch[1].toLowerCase(),
+      id: contMatch[2],
+      part,
+      total,
+      body: content.slice(firstNl + 1),
+    };
+  }
+
+  const secondNl = content.indexOf("\n", firstNl + 1);
+  if (secondNl < 0) return null;
+  const envelopeLine = content.slice(firstNl + 1, secondNl);
+  let envelope;
+  try {
+    envelope = JSON.parse(envelopeLine);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(envelope)) return null;
+  return {
+    continuation: false,
+    header: line1,
+    envelope,
+    body: content.slice(secondNl + 1),
+  };
+}
+
+function isValidPostRef(value) {
+  return value === null || value === undefined || (
+    isPlainObject(value)
+    && isNonEmptyString(value.channel_id)
+    && isNonEmptyString(value.message_id)
+  );
+}
+
+function isValidRequestEnvelope(envelope) {
+  if (!isPlainObject(envelope)) return false;
+  if (envelope.v !== ENVELOPE_VERSION || envelope.kind !== "request") return false;
+  if (!isNonEmptyString(envelope.id)) return false;
+  if (!isNonEmptyString(envelope.from_machine) || !isNonEmptyString(envelope.to_machine)) return false;
+  if (!isPlainObject(envelope.from)
+    || !isNonEmptyString(envelope.from.project)
+    || !isNonEmptyString(envelope.from.provider)
+    || !isNonEmptyString(envelope.from.conversation_id)) {
+    return false;
+  }
+  if (envelope.from.thread_id !== undefined && !isNonEmptyString(envelope.from.thread_id)) return false;
+  if (envelope.from.thread_name !== undefined && envelope.from.thread_name !== null && typeof envelope.from.thread_name !== "string") {
+    return false;
+  }
+  if (!isPlainObject(envelope.target) || !isNonEmptyString(envelope.target.project)) return false;
+  if (envelope.target.thread !== undefined && !isNonEmptyString(envelope.target.thread)) return false;
+  if (!Number.isInteger(envelope.depth) || envelope.depth < 1) return false;
+  if (!Number.isInteger(envelope.timeout_minutes) || envelope.timeout_minutes < 1) return false;
+  if (!Number.isInteger(envelope.parts) || envelope.parts < 1) return false;
+  if (!isValidPostRef(envelope.sender_post)) return false;
+  return true;
+}
+
 module.exports = {
   ENVELOPE_VERSION,
   formatPeerRequestParts,
+  isValidRequestEnvelope,
+  parsePeerMessage,
   sha256Hex,
 };

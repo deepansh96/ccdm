@@ -131,7 +131,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   // This start's secret on Windows; POSIX has no server proof.
   let proofSecret = null;
 
-  const peerChannel = createPeerChannel({ context, log });
+  const peerChannel = createPeerChannel({ context, getTable, log });
   const agentMessages = createAgentMessages({
     stateDir,
     context,
@@ -543,6 +543,12 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       if (!observerSession) return false;
       send(observerSession.socket, { type: "event", ...event });
       return true;
+    },
+    handlePeerMessage(message) {
+      return peerChannel.handleMessage(message);
+    },
+    handlePeerReaction(reaction, user) {
+      return peerChannel.handleReaction(reaction, user);
     },
     // A reloaded registry can move a connected project's channel or webhook,
     // or deregister the project, which revokes its connections. A moved

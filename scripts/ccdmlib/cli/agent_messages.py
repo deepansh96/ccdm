@@ -32,11 +32,13 @@ _KNOWN_RECORD_TYPES = frozenset((
     "mark",
     "peer_post_part",
     "peer_expiry",
+    "peer_mark",
 ))
 _VALID_OPS = frozenset(("agent_request", "agent_reply"))
 _VALID_POST_KINDS = frozenset(("request", "reply"))
 _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
+_VALID_PEER_MARK_DIRECTIONS = frozenset(("placed", "received"))
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
 
@@ -437,11 +439,13 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "refusal missing refusal_id"
         if record.get("op") not in _VALID_OPS:
             return "refusal invalid op"
-        if not _is_valid_conversation(record.get("from")):
+        if not _is_valid_any_conversation(record.get("from")):
             return "refusal missing from"
         if not _is_non_empty_str(record.get("code")) or not isinstance(record.get("message"), str):
             return "refusal missing code or message"
-        if not _is_non_empty_str(record.get("from_launch")) or not _is_non_empty_str(record.get("idempotency_key")):
+        if not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch")):
+            return "refusal missing key"
+        if not _is_non_empty_str(record.get("idempotency_key")):
             return "refusal missing key"
         return None
     if rec_type == "post":
@@ -544,6 +548,18 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "peer_expiry missing part1_message_id"
         if not _is_valid_iso(record.get("part1_timestamp")):
             return "peer_expiry invalid part1_timestamp"
+        return None
+    if rec_type == "peer_mark":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_mark missing request_id"
+        if not _is_non_empty_str(record.get("channel_id")):
+            return "peer_mark missing channel_id"
+        if not _is_non_empty_str(record.get("message_id")):
+            return "peer_mark missing message_id"
+        if not _is_non_empty_str(record.get("emoji")):
+            return "peer_mark missing emoji"
+        if record.get("direction") not in _VALID_PEER_MARK_DIRECTIONS:
+            return "peer_mark invalid direction"
         return None
     return f"unknown record type: {rec_type}"
 

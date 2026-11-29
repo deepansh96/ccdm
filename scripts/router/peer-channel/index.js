@@ -1,15 +1,25 @@
 "use strict";
 
-// Peer Channel owner (ADR 0010): posts Agent Requests (and later replies,
-// marks, and catch-up) in the shared Discord Peer Channel.
-const { DiscordError, discordRequest } = require("../discord-rest.js");
-const { formatPeerRequestParts } = require("./envelope.js");
+// Peer Channel owner (ADR 0010): posts and receives Agent Requests (and later
+// replies, marks, and catch-up) in the shared Discord Peer Channel.
+const { DiscordError, discordRequest, withDeadline } = require("../discord-rest.js");
+const { peerLabelForBot } = require("../registry.js");
+const {
+  formatPeerRequestParts,
+  isValidRequestEnvelope,
+  parsePeerMessage,
+} = require("./envelope.js");
 
 const ALLOWED_MENTIONS = Object.freeze({ parse: [] });
 const DEFAULT_MINUTE_MS = 60000;
+const MAX_TIMEOUT_MINUTES = 120;
 const MIN_RETRY_MS = 25;
 const INITIAL_RETRY_CAP_MS = 250;
 const MAX_RETRY_CAP_MS = 15000;
+const PEER_MARK_TAKEN = "📥";
+const PEER_MARK_NOT_ACCEPTED = "🚫";
+const PEER_MARK_TARGET_OFFLINE = "💤";
+const PEER_MARK_FAILED = "⚠️";
 
 function readMinuteMs(env = process.env) {
   const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
@@ -27,9 +37,219 @@ function isPermanentDiscordFailure(error) {
     && error.status !== 429;
 }
 
-function createPeerChannel({ context, log }) {
+function extractTimestampMs(message) {
+  if (typeof message?.createdTimestamp === "number" && Number.isFinite(message.createdTimestamp)) {
+    return message.createdTimestamp;
+  }
+  if (typeof message?.timestamp === "string") {
+    const parsed = Date.parse(message.timestamp);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+function createPeerChannel({ context, getTable = null, log }) {
   const pendingTimers = new Set();
+  // Serialized inbound queue for every Peer Channel message and reaction.
+  let inboundQueue = Promise.resolve();
+  // Multi-part assembly buffer keyed by `${fromMachine}:${kind}:${id}`.
+  const assemblies = new Map();
+  let handlers = {
+    onRequest: null,
+    isKnownRequest: null,
+  };
   let closed = false;
+
+  function setHandlers(nextHandlers = {}) {
+    handlers = { ...handlers, ...nextHandlers };
+  }
+
+  function pruneAssemblies(now) {
+    const maxAgeMs = MAX_TIMEOUT_MINUTES * readMinuteMs();
+    for (const [key, entry] of assemblies) {
+      if (entry.expiresAtMs !== null && now >= entry.expiresAtMs) {
+        assemblies.delete(key);
+      } else if (now - entry.createdAtMs > maxAgeMs) {
+        assemblies.delete(key);
+      }
+    }
+  }
+
+  function enqueueInbound(task) {
+    const run = inboundQueue.then(() => {
+      if (closed) return;
+      return task();
+    });
+    inboundQueue = run.catch(error => {
+      log?.(`peer_channel_inbound_failed error=${error.message}`);
+    });
+    return run;
+  }
+
+  async function markMessage(channelId, messageId, emoji, requestId) {
+    try {
+      await withDeadline(null, () => discordRequest(
+        "PUT",
+        `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`,
+        { token: context.token },
+      ));
+      return true;
+    } catch (error) {
+      if (error instanceof DiscordError && error.status === 404) return true;
+      log?.(`peer_channel_mark_failed id=${requestId ?? "-"} channel=${channelId} message=${messageId} emoji=${emoji} error=${error.message}`);
+      return false;
+    }
+  }
+
+  function buildAssembledRequest(entry, senderPeerLabel, peerChannelId) {
+    const envelope = entry.envelope;
+    const total = envelope.parts;
+    const bodies = [];
+    const partMessageIds = [];
+    for (let part = 1; part <= total; part += 1) {
+      const piece = entry.parts.get(part);
+      if (!piece) return null;
+      bodies.push(piece.body);
+      partMessageIds.push(piece.messageId);
+    }
+    return {
+      peerChannelId,
+      fromMachine: senderPeerLabel,
+      toMachine: envelope.to_machine,
+      requestId: envelope.id,
+      part1MessageId: entry.part1MessageId,
+      part1TimestampMs: entry.part1TimestampMs,
+      part1Timestamp: new Date(entry.part1TimestampMs).toISOString(),
+      partMessageIds,
+      from: envelope.from,
+      target: envelope.target,
+      depth: envelope.depth,
+      timeoutMinutes: envelope.timeout_minutes,
+      chars: envelope.chars,
+      sha256: envelope.sha256,
+      senderPost: envelope.sender_post ?? null,
+      text: bodies.join(""),
+    };
+  }
+
+  async function processInboundMessage(message) {
+    if (closed || !message) return;
+    const table = getTable?.() ?? null;
+    if (!table?.peerChannelId || !table?.machineLabel) return;
+    const channelId = String(message.channelId ?? message.channel_id ?? message.channel?.id ?? "");
+    if (channelId !== table.peerChannelId) return;
+
+    // Trust checks: unedited, Discord default type 0, non-webhook, bot authored by a recorded peer.
+    if (message.editedTimestamp != null || message.edited_timestamp != null) return;
+    if (message.type !== 0) return;
+    if (message.webhookId || message.webhook_id) return;
+    if (message.author?.bot !== true) return;
+
+    const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    const senderPeerLabel = peerLabelForBot(table, message.author?.id, ownBotId);
+    if (!senderPeerLabel) return;
+
+    const messageId = message.id ? String(message.id) : "";
+    if (!messageId) return;
+
+    const parsed = parsePeerMessage(message.content);
+    if (!parsed) return;
+
+    const now = Date.now();
+    pruneAssemblies(now);
+
+    if (!parsed.continuation) {
+      const { envelope, body } = parsed;
+      if (!isValidRequestEnvelope(envelope)) return;
+      if (envelope.from_machine !== senderPeerLabel) return;
+      if (envelope.to_machine !== table.machineLabel) return;
+
+      const part1TimestampMs = extractTimestampMs(message);
+      if (!Number.isFinite(part1TimestampMs)) return;
+
+      if (handlers.isKnownRequest?.({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
+        return;
+      }
+
+      if (envelope.parts === 1) {
+        await handlers.onRequest?.({
+          peerChannelId: channelId,
+          fromMachine: senderPeerLabel,
+          toMachine: envelope.to_machine,
+          requestId: envelope.id,
+          part1MessageId: messageId,
+          part1TimestampMs,
+          part1Timestamp: new Date(part1TimestampMs).toISOString(),
+          partMessageIds: [messageId],
+          from: envelope.from,
+          target: envelope.target,
+          depth: envelope.depth,
+          timeoutMinutes: envelope.timeout_minutes,
+          chars: envelope.chars,
+          sha256: envelope.sha256,
+          senderPost: envelope.sender_post ?? null,
+          text: body,
+        });
+        return;
+      }
+
+      const key = `${senderPeerLabel}:request:${envelope.id}`;
+      let entry = assemblies.get(key);
+      if (!entry) {
+        entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
+        assemblies.set(key, entry);
+      }
+      if (!entry.envelope) {
+        const cappedTimeout = Math.min(envelope.timeout_minutes, MAX_TIMEOUT_MINUTES);
+        entry.envelope = envelope;
+        entry.part1MessageId = messageId;
+        entry.part1TimestampMs = part1TimestampMs;
+        entry.expiresAtMs = part1TimestampMs + cappedTimeout * readMinuteMs();
+        entry.parts.set(1, { messageId, body });
+        // Drop any waiting continuation parts whose total disagrees with part 1.
+        for (const [partNum, piece] of [...entry.parts.entries()]) {
+          if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
+        }
+      }
+      const assembled = buildAssembledRequest(entry, senderPeerLabel, channelId);
+      if (assembled) {
+        assemblies.delete(key);
+        await handlers.onRequest?.(assembled);
+      }
+      return;
+    }
+
+    if (parsed.kind !== "request") return;
+    if (handlers.isKnownRequest?.({ fromMachine: senderPeerLabel, requestId: parsed.id, messageId })) {
+      return;
+    }
+    const key = `${senderPeerLabel}:request:${parsed.id}`;
+    let entry = assemblies.get(key);
+    if (!entry) {
+      entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
+      assemblies.set(key, entry);
+    }
+    if (entry.envelope && parsed.total !== entry.envelope.parts) return;
+    if (!entry.parts.has(parsed.part)) {
+      entry.parts.set(parsed.part, { messageId, body: parsed.body, total: parsed.total });
+    }
+    if (entry.envelope) {
+      const assembled = buildAssembledRequest(entry, senderPeerLabel, channelId);
+      if (assembled) {
+        assemblies.delete(key);
+        await handlers.onRequest?.(assembled);
+      }
+    }
+  }
+
+  function handleMessage(message) {
+    return enqueueInbound(() => processInboundMessage(message));
+  }
+
+  function handleReaction(_reaction, _user) {
+    // Swallowed in #420; peer marks are acted on from #422.
+    return enqueueInbound(() => {});
+  }
 
   function sleepTracked(ms) {
     if (closed || ms <= 0) return Promise.resolve();
@@ -126,11 +346,26 @@ function createPeerChannel({ context, log }) {
 
   function close() {
     closed = true;
+    assemblies.clear();
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
   }
 
-  return { postRequest, close };
+  return {
+    postRequest,
+    markMessage,
+    handleMessage,
+    handleReaction,
+    setHandlers,
+    close,
+  };
 }
 
-module.exports = { createPeerChannel, isPermanentDiscordFailure };
+module.exports = {
+  PEER_MARK_FAILED,
+  PEER_MARK_NOT_ACCEPTED,
+  PEER_MARK_TAKEN,
+  PEER_MARK_TARGET_OFFLINE,
+  createPeerChannel,
+  isPermanentDiscordFailure,
+};

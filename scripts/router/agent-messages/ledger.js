@@ -15,6 +15,7 @@ const VALID_OPS = new Set(["agent_request", "agent_reply"]);
 const VALID_POST_KINDS = new Set(["request", "reply"]);
 const VALID_POST_SIDES = new Set(["sender", "receiver"]);
 const VALID_DELIVERY_KINDS = new Set(["request", "reply", "notice"]);
+const VALID_PEER_MARK_DIRECTIONS = new Set(["placed", "received"]);
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
 const isPlainObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -58,9 +59,10 @@ function validateRecord(record) {
     case "refusal":
       if (!isNonEmptyString(record.refusal_id)) return "refusal missing refusal_id";
       if (!VALID_OPS.has(record.op)) return "refusal invalid op";
-      if (!isValidConversation(record.from)) return "refusal missing from";
+      if (!isValidAnyConversation(record.from)) return "refusal missing from";
       if (!isNonEmptyString(record.code) || typeof record.message !== "string") return "refusal missing code or message";
-      if (!isNonEmptyString(record.from_launch) || !isNonEmptyString(record.idempotency_key)) return "refusal missing key";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "refusal missing key";
+      if (!isNonEmptyString(record.idempotency_key)) return "refusal missing key";
       return null;
     case "post":
       if (!isNonEmptyString(record.request_id)) return "post missing request_id";
@@ -119,6 +121,13 @@ function validateRecord(record) {
       if (!isValidIso(record.expires_at)) return "peer_expiry invalid expires_at";
       if (!isNonEmptyString(record.part1_message_id)) return "peer_expiry missing part1_message_id";
       if (!isValidIso(record.part1_timestamp)) return "peer_expiry invalid part1_timestamp";
+      return null;
+    case "peer_mark":
+      if (!isNonEmptyString(record.request_id)) return "peer_mark missing request_id";
+      if (!isNonEmptyString(record.channel_id)) return "peer_mark missing channel_id";
+      if (!isNonEmptyString(record.message_id)) return "peer_mark missing message_id";
+      if (!isNonEmptyString(record.emoji)) return "peer_mark missing emoji";
+      if (!VALID_PEER_MARK_DIRECTIONS.has(record.direction)) return "peer_mark invalid direction";
       return null;
     default:
       return `unknown record type: ${record.type}`;

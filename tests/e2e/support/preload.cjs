@@ -1052,7 +1052,27 @@ function routeDiscordApi(url, init = {}) {
       // recorded POST keeps the content it was sent with.
       const sent = state.fixtures.discord.messages?.find(message => message.id === editMessageMatch[2] && !message.deleted);
       if (sent && sent.channelId === editMessageMatch[1] && parsedBody.content !== undefined) {
+        const previousContent = sent.editedContent ?? sent.content;
         sent.editedContent = parsedBody.content;
+        sent.editedTimestamp = Date.now();
+        const editToken = tokenFromAuthorization(headerValue(init.headers, "Authorization"));
+        const editor = editToken ? resolveBotUser(state, editToken) : null;
+        if (editor) {
+          (state.fixtures.discord.gatewayBotMessageUpdates ||= []).push({
+            seq: nextEventSeq(state),
+            id: sent.id,
+            channelId: sent.channelId,
+            oldContent: previousContent,
+            content: parsedBody.content,
+            type: 0,
+            excludeUserId: editor.id,
+            deliveredTo: [],
+            author: { id: sent.authorId ?? editor.id, username: sent.authorUsername ?? editor.username, bot: true },
+            attachments: [],
+            createdTimestamp: sent.timestamp ? Date.parse(sent.timestamp) : Date.now(),
+            editedTimestamp: sent.editedTimestamp,
+          });
+        }
       }
     });
     return response(JSON.stringify({ id: editMessageMatch[2], content: parsedBody.content ?? "" }), {

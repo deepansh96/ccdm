@@ -115,10 +115,15 @@ async function serve() {
   }
 
   client.on("messageCreate", async message => {
+    const channelId = String(message.channelId ?? message.channel?.id);
+    if (table.peerChannelId && channelId === table.peerChannelId) {
+      server.handlePeerMessage(message);
+      return;
+    }
     // System notices are not conversation activity, including for observers.
     if (message.type !== 0 && message.type !== 19) return;
     try {
-      const thread = await threadRoute(table, String(message.channelId ?? message.channel?.id), message.channel, client);
+      const thread = await threadRoute(table, channelId, message.channel, client);
       const observed = observedMessage(table, message, thread);
       if (observed) server.deliverObserver(observed);
       if (thread) return await routeThreadMessage(message, thread);
@@ -142,6 +147,10 @@ async function serve() {
   client.on("messageReactionAdd", async (reaction, user) => {
     try {
       const channelId = String(reaction.message.channelId ?? reaction.message.channel?.id);
+      if (table.peerChannelId && channelId === table.peerChannelId) {
+        server.handlePeerReaction(reaction, user);
+        return;
+      }
       const thread = await threadRoute(table, channelId, reaction.message.channel, client);
       const routed = await classifyReaction(table, reaction, user, client.user?.id, thread);
       if (!routed) return;
