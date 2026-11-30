@@ -1149,7 +1149,7 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `gemini_accounts` | Alias → the home agy runs under |
 | `thread_session_caps` | Live thread sessions per provider; default `{"claude": 6, "codex": 8, "gemini": 4}`. An invalid value falls back to its default |
 | `agent_message_limits` | Optional [Agent Messages](#agent-messages) caps: positive integers `depth` (3), `requests_per_hour` (20), `open_requests` (5), `max_characters` (4000). Invalid values or unknown keys keep the last good table |
-| `machine` | Optional object holding this machine's Peer Machine `label` (`^[a-z0-9][a-z0-9-]{0,31}$`; extra keys such as `id` are preserved). Manage with `scripts/ccdm peer label`, never by hand |
+| `machine` | Optional object holding this machine's Peer Machine `label` (`^[a-z0-9][a-z0-9-]{0,31}$` whenever any peer setting is present; without peer settings a legacy Windows label such as `"Windows"` loads as no peer label until you run `scripts/ccdm peer label <label>`; extra keys such as `id` are preserved). Manage with `scripts/ccdm peer label`, never by hand |
 | `peers` | Optional object keyed by Peer Machine label, each entry holding `bot_user_id` (unique Discord ID, label distinct from `machine.label`; non-empty `peers` requires `machine.label` and `peer_channel_id`; extra keys are preserved). Manage with `scripts/ccdm peer add\|remove\|list`, never by hand |
 | `peer_channel_id` | Optional Discord channel ID of the shared private [Peer Channel](#across-peer-machines) (neither a project channel nor a root channel). Manage with `scripts/ccdm peer channel`, never by hand |
 | `projects` | Object keyed by project name |
@@ -1467,7 +1467,7 @@ The two Windows fields at the end of `registry.json` look like this:
 "guest_mode": "member-overwrites"
 ```
 
-`registry.example.json` shows `machine.label`; Windows setup also writes `machine.id` and `guest_mode`. If an older Windows `registry.json` still has `"label": "Windows"`, run `scripts\ccdm peer label win` to update it to the lowercase label syntax.
+`registry.example.json` shows `machine.label`; Windows setup also writes `machine.id` and `guest_mode`. An existing Windows install whose `registry.json` still has a legacy label such as `"Windows"` keeps working unchanged with no peer settings; run `scripts\ccdm peer label win` (or another lowercase label) only before setting up a Peer Machine.
 
 ### Step 5: Install the services
 

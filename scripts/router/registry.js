@@ -71,6 +71,22 @@ const GUEST_MODES = ["roles", "member-overwrites", "none"];
 const guestModeProblem = value => (value == null || GUEST_MODES.includes(value) ? null
   : 'guest_mode must be "roles", "member-overwrites" or "none"');
 
+function hasPeerSettings(registry) {
+  if (isObject(registry.peers) && Object.keys(registry.peers).length > 0) return true;
+  if (isNonEmptyString(registry.peer_channel_id)
+    || (Number.isInteger(registry.peer_channel_id) && registry.peer_channel_id > 0)) {
+    return true;
+  }
+  if (isObject(registry.projects)) {
+    for (const project of Object.values(registry.projects)) {
+      if (isObject(project) && Array.isArray(project.agent_message_accepts) && project.agent_message_accepts.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Rejects a registry the Router cannot route safely, so a reload keeps the
 // last good table instead of publishing (and revoking sessions over) a
 // half-understood one: the owner, collection types, each project's channel,
@@ -99,14 +115,15 @@ function validateRegistry(registry) {
       }
     }
   }
+  const peerSettings = hasPeerSettings(registry);
   let ownLabel = null;
   if (registry.machine !== undefined) {
     if (!isObject(registry.machine)) {
       problems.push("machine must be an object");
-    } else if (!isPeerLabel(registry.machine.label)) {
-      problems.push("machine.label must match ^[a-z0-9][a-z0-9-]{0,31}$");
-    } else {
+    } else if (isPeerLabel(registry.machine.label)) {
       ownLabel = registry.machine.label;
+    } else if (peerSettings) {
+      problems.push("machine.label must match ^[a-z0-9][a-z0-9-]{0,31}$");
     }
   }
   let peerChannelId = null;
@@ -192,7 +209,11 @@ function validateRegistry(registry) {
 
 function buildRoutingTable(registry) {
   validateRegistry(registry);
-  const machineLabel = isObject(registry.machine) ? registry.machine.label : null;
+  const rawMachineLabel = isObject(registry.machine) ? registry.machine.label : undefined;
+  const machineLabel = isPeerLabel(rawMachineLabel) ? rawMachineLabel : null;
+  const hasLegacyLabel = rawMachineLabel !== undefined && rawMachineLabel !== null
+    && (typeof rawMachineLabel !== "string" || rawMachineLabel.trim() !== "");
+  const legacyMachineLabel = !machineLabel && hasLegacyLabel ? String(rawMachineLabel) : null;
   const peerChannelId = registry.peer_channel_id !== undefined ? String(registry.peer_channel_id) : null;
   const peers = new Map();
   const peerByBotUserId = new Map();
@@ -238,6 +259,7 @@ function buildRoutingTable(registry) {
     ownerId: registry.discord_user_id ? String(registry.discord_user_id) : null,
     guildId: registry.guild_id ? String(registry.guild_id) : null,
     machineLabel,
+    legacyMachineLabel,
     peerChannelId,
     peers,
     peerByBotUserId,

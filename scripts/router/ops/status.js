@@ -129,6 +129,7 @@ async function peerStatus(ctx) {
   }
   return {
     label: ctx.table.machineLabel ?? null,
+    ...(ctx.table.legacyMachineLabel ? { legacy_label: ctx.table.legacyMachineLabel } : {}),
     channel_id: channelId,
     channel_exists: channelExists,
     missing_permissions: missingPeerPermissions,

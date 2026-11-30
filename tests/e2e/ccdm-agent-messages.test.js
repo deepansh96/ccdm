@@ -975,3 +975,49 @@ test("with two live Routers, allow, accept, and both revoke shapes apply to the 
   assert.equal(routerA.stdout.split("router ready").length - 1, 1);
   assert.equal(routerB.stdout.split("router ready").length - 1, 1);
 });
+
+test("on a legacy Windows label, peer accept and peer allow refuse naming scripts/ccdm peer label <label> while local grants still work", async () => {
+  const legacyCli = (top) => {
+    const { workspace, ccdm } = cliWorkspace();
+    const reg = readRegistry(workspace);
+    seedRegistry(workspace, { ...reg, ...top });
+    return { workspace, ccdm };
+  };
+
+  // Without peers configured (standard existing Windows install).
+  const legacyOnly = legacyCli({
+    machine: { id: "win", label: "Windows" },
+  });
+  const rawOnly = fs.readFileSync(registryPath(legacyOnly.workspace), "utf8");
+  assertFailed(
+    await legacyOnly.ccdm(["agent-messages", "accept", "mac:alpha", "beta"]),
+    /scripts\/ccdm peer label <label>/,
+  );
+  assertFailed(
+    await legacyOnly.ccdm(["agent-messages", "allow", "alpha", "mac:beta"]),
+    /scripts\/ccdm peer label <label>/,
+  );
+  assert.equal(fs.readFileSync(registryPath(legacyOnly.workspace), "utf8"), rawOnly);
+
+  // Even if a hand-edited peers map is present alongside a legacy label, accept and peer allow still refuse.
+  const legacyWithPeer = legacyCli({
+    machine: { id: "win", label: "Studio PC" },
+    peers: { mac: { bot_user_id: "1234567890" } },
+  });
+  const rawWithPeer = fs.readFileSync(registryPath(legacyWithPeer.workspace), "utf8");
+  assertFailed(
+    await legacyWithPeer.ccdm(["agent-messages", "accept", "mac:alpha", "beta"]),
+    /scripts\/ccdm peer label <label>/,
+  );
+  assertFailed(
+    await legacyWithPeer.ccdm(["agent-messages", "allow", "alpha", "mac:beta"]),
+    /scripts\/ccdm peer label <label>/,
+  );
+  assert.equal(fs.readFileSync(registryPath(legacyWithPeer.workspace), "utf8"), rawWithPeer);
+
+  // Local Agent Message commands still work unchanged on a legacy Windows registry.
+  assertOk(await legacyOnly.ccdm(["agent-messages", "allow", "alpha", "beta"]));
+  const listed = await legacyOnly.ccdm(["agent-messages", "list"]);
+  assertOk(listed);
+  assert.match(listed.stdout, /^alpha -> beta$/m);
+});

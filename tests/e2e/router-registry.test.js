@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
@@ -253,9 +254,16 @@ test("invalid peer settings fail reload, report the problem in router status, an
   const invalid = [
     [{ ...good, machine: "mac" }, /machine must be an object/],
     [{ ...good, machine: null }, /machine must be an object/],
-    [{ ...good, machine: { label: "Mac" } }, /machine\.label/],
-    [{ ...good, machine: { label: "-mac" } }, /machine\.label/],
-    [{ ...good, machine: { label: label33 } }, /machine\.label/],
+    [{ ...validPeerBase, machine: { label: "Mac" } }, /machine\.label/],
+    [{ ...validPeerBase, machine: { label: "-mac" } }, /machine\.label/],
+    [{ ...validPeerBase, machine: { label: label33 } }, /machine\.label/],
+    [{ ...good, machine: { id: "win", label: "Windows" }, peer_channel_id: "2345678901" }, /machine\.label/],
+    [{ ...good, machine: { id: "win", label: "Studio PC" }, peer_channel_id: "2345678901" }, /machine\.label/],
+    [{
+      ...good,
+      machine: { id: "win", label: "Windows" },
+      projects: { ...good.projects, demo: { ...good.projects.demo, agent_message_accepts: ["mac:alpha"] } },
+    }, /machine\.label/],
     [{ ...validPeerBase, peers: { Win: { bot_user_id: "1234567890" } } }, /peers\.Win/],
     [{ ...validPeerBase, peers: { "-win": { bot_user_id: "1234567890" } } }, /peers\.-win/],
     [{ ...validPeerBase, peers: { [label33]: { bot_user_id: "1234567890" } } }, new RegExp(`peers\\.${label33}`)],
@@ -518,4 +526,115 @@ test("no-effect target and accept entries load without error while local grants 
   const listed = await alpha.request("agent_targets");
   assert.equal(listed.ok, true, JSON.stringify(listed));
   assert.deepEqual(listed.result.targets, [{ project: "beta", channel_live: true, threads: [] }]);
+});
+
+test("loadRoutingTable loads legacy Windows machine labels without peer settings and rejects them when any peer setting is present", async () => {
+  const { loadRoutingTable } = createRequire(import.meta.url)("../../scripts/router/registry.js");
+  const workspace = createRouterWorkspace();
+  const file = path.join(workspace.repoDir, "registry.json");
+  const base = routerRegistry();
+
+  for (const machine of [
+    { id: "win", label: "Windows" },
+    { id: "win", label: "Studio PC" },
+  ]) {
+    // No peer settings (and empty peer collections count as not set): loads with no peer label.
+    for (const emptyPeerShape of [
+      {},
+      { peers: {} },
+      { projects: { ...base.projects, demo: { ...base.projects.demo, agent_message_accepts: [] } } },
+    ]) {
+      const reg = { ...base, ...emptyPeerShape, machine };
+      const raw = `${JSON.stringify(reg, null, 2)}\n`;
+      replaceFile(file, raw);
+      const table = await loadRoutingTable(file);
+      assert.equal(table.machineLabel, null);
+      assert.equal(table.legacyMachineLabel, machine.label);
+      assert.equal(fs.readFileSync(file, "utf8"), raw, "loading must never rewrite registry.json");
+    }
+
+    // Any peer setting present (peer_channel_id, non-empty peers, or non-empty agent_message_accepts): strict rule rejects.
+    const withPeerSettings = [
+      { ...base, machine, peer_channel_id: "2345678901" },
+      { ...base, machine, peers: { mac: { bot_user_id: "1234567890" } } },
+      {
+        ...base,
+        machine,
+        projects: { ...base.projects, demo: { ...base.projects.demo, agent_message_accepts: ["mac:alpha"] } },
+      },
+    ];
+    for (const reg of withPeerSettings) {
+      replaceFile(file, `${JSON.stringify(reg, null, 2)}\n`);
+      await assert.rejects(loadRoutingTable(file), /machine\.label must match/);
+    }
+  }
+});
+
+test("Router starts on a legacy Windows registry, serves messages, reports the hint in status, and rejects hot-reloaded peer settings until the label is fixed", async () => {
+  const legacyBase = {
+    ...routerRegistry(),
+    machine: { id: "win", label: "Windows" },
+  };
+  const workspace = createRouterWorkspace(legacyBase);
+  const file = path.join(workspace.repoDir, "registry.json");
+  const rawBefore = fs.readFileSync(file, "utf8");
+  writeProjectKey(workspace, "demo", "demo-key");
+
+  const router = await startRouter(workspace, { env: RELOAD_ENV });
+  const demo = await connectSession(workspace, "demo", "demo-key");
+
+  // Normal message routing works unchanged, and registry.json is untouched.
+  injectMessage(workspace, "legacy-normal-1", { id: OWNER_ID, username: "Owner" });
+  await waitFor(() => demo.events.length > 0, () => `owner message on legacy registry:\n${router.stdout}`);
+  assert.deepEqual(demo.events.map(event => event.message_id), ["legacy-normal-1"]);
+  assert.equal(fs.readFileSync(file, "utf8"), rawBefore);
+
+  // router status shows no peer label plus the plain hint naming `scripts/ccdm peer label <label>`.
+  const statusJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const statusText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(statusJson.registry_error, null);
+  assert.deepEqual(statusJson.peer, {
+    label: null,
+    legacy_label: "Windows",
+    channel_id: null,
+    channel_exists: null,
+    missing_permissions: null,
+    everyone_can_view: null,
+    peers: [],
+    last_catch_up_at: null,
+  });
+  assert.match(statusText, /\npeer: label=none channel=none peers=0\n/);
+  assert.match(statusText, /scripts\/ccdm peer label <label>/);
+  assert.match(statusText, /before setting up a peer/i);
+  assert.doesNotMatch(statusText, /warning:/i);
+
+  // Hot reload: adding a peer setting while the legacy label is still set keeps the last good table and reports the error.
+  const loadedBefore = statusJson.registry_loaded_at;
+  const failures = () => router.stdout.split("registry_reload_failed").length - 1;
+  const beforeFailures = failures();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  replaceRegistry(workspace, { ...legacyBase, peer_channel_id: "2345678901" });
+  await waitFor(() => failures() > beforeFailures, () => `legacy hot-reload rejection:\n${router.stdout}`);
+
+  const failedStatus = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  assert.equal(failedStatus.registry_loaded_at, loadedBefore);
+  assert.match(failedStatus.registry_error.message, /machine\.label/);
+
+  // The last good table still routes normal messages.
+  injectMessage(workspace, "legacy-while-rejected", { id: OWNER_ID, username: "Owner" });
+  await waitFor(() => demo.events.length > 1, () => `owner message after failed reload:\n${router.stdout}`);
+  assert.deepEqual(demo.events.map(event => event.message_id), ["legacy-normal-1", "legacy-while-rejected"]);
+
+  // Updating machine.label to a valid peer label hot-reloads cleanly and clears the hint and error.
+  await afterReload(router, () => replaceRegistry(workspace, {
+    ...legacyBase,
+    machine: { id: "win", label: "win" },
+    peer_channel_id: "2345678901",
+  }));
+  const fixedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const fixedText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(fixedJson.registry_error, null);
+  assert.equal(fixedJson.peer.label, "win");
+  assert.equal("legacy_label" in fixedJson.peer, false);
+  assert.doesNotMatch(fixedText, /scripts\/ccdm peer label <label>/);
 });

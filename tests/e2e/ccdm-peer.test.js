@@ -412,3 +412,41 @@ test("scripts/ccdm peer works through both scripts/ccdm (Git Bash) and scripts\\
     peers: [{ label: "mac", bot_user_id: "1234567890" }],
   });
 });
+
+test("on a legacy Windows label, peer add and peer channel refuse naming scripts/ccdm peer label <label>, peer list works, and peer label upgrades in place", async () => {
+  for (const legacyLabel of ["Windows", "Studio PC"]) {
+    const { workspace, ccdm } = cliWorkspace({
+      machine: { id: "win", label: legacyLabel },
+    });
+    const rawBefore = fs.readFileSync(registryPath(workspace), "utf8");
+
+    const addRefused = await ccdm(["peer", "add", "mac", "1234567890"]);
+    assertFailed(addRefused, /scripts\/ccdm peer label <label>/);
+    const channelRefused = await ccdm(["peer", "channel", "2345678901"]);
+    assertFailed(channelRefused, /scripts\/ccdm peer label <label>/);
+    assert.equal(fs.readFileSync(registryPath(workspace), "utf8"), rawBefore);
+
+    const listText = await ccdm(["peer", "list"]);
+    assertOk(listText);
+    assert.match(listText.stdout, /^label: none$/m);
+    assert.match(listText.stdout, /scripts\/ccdm peer label <label>/);
+    const listJson = await ccdm(["peer", "list", "--json"]);
+    assertOk(listJson);
+    assert.deepEqual(JSON.parse(listJson.stdout), {
+      label: null,
+      legacy_label: legacyLabel,
+      channel_id: null,
+      peers: [],
+    });
+
+    // peer label upgrades the legacy label in place while preserving machine.id.
+    assertOk(await ccdm(["peer", "label", "win"]));
+    assert.deepEqual(readRegistry(workspace).machine, { id: "win", label: "win" });
+
+    // Once upgraded, peer channel and peer add succeed.
+    assertOk(await ccdm(["peer", "channel", "2345678901"]));
+    assertOk(await ccdm(["peer", "add", "mac", "1234567890"]));
+    assert.equal(readRegistry(workspace).peer_channel_id, "2345678901");
+    assert.deepEqual(readRegistry(workspace).peers, { mac: { bot_user_id: "1234567890" } });
+  }
+});

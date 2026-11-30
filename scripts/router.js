@@ -326,6 +326,9 @@ async function status(json = false) {
     const peers = result.peer.peers ?? [];
     const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
     console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
+    if (result.peer.legacy_label) {
+      console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
+    }
     for (const peer of peers) {
       const ignored = peer.ignored ? " ignored (own bot)" : "";
       console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);

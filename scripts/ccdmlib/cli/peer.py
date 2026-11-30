@@ -21,6 +21,14 @@ def _is_valid_label(value: Any) -> bool:
     return isinstance(value, str) and bool(_LABEL_RE.fullmatch(value))
 
 
+def _legacy_label(value: Any) -> Optional[str]:
+    if value is None or _is_valid_label(value):
+        return None
+    if isinstance(value, str):
+        return value if value.strip() != "" else None
+    return str(value)
+
+
 def _is_discord_id(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value.isascii() and value.isdigit()
 
@@ -116,6 +124,19 @@ def _channel(args: argparse.Namespace) -> int:
     def apply(registry: Dict[str, Any]) -> None:
         if not isinstance(registry, dict):
             raise _CommandError("registry.json top level must be a JSON object")
+        machine = registry.get("machine")
+        if machine is not None:
+            if not isinstance(machine, dict):
+                raise _CommandError("machine must be an object")
+            own_label = machine.get("label")
+            if not _is_valid_label(own_label):
+                legacy = _legacy_label(own_label)
+                if legacy is not None:
+                    raise _CommandError(
+                        f"machine.label {legacy!r} is not a valid peer label; "
+                        "run `scripts/ccdm peer label <label>` first"
+                    )
+                raise _CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         root_channels = registry.get("root_channels")
         if isinstance(root_channels, list):
             for entry in root_channels:
@@ -156,13 +177,24 @@ def _add(args: argparse.Namespace) -> int:
             raise _CommandError("machine must be an object")
         own_label = machine.get("label") if isinstance(machine, dict) else None
         has_label = _is_valid_label(own_label)
+        legacy = _legacy_label(own_label)
         has_channel = _existing_peer_id_str(registry.get("peer_channel_id")) is not None
         if not has_label and not has_channel:
+            if legacy is not None:
+                raise _CommandError(
+                    f"machine.label {legacy!r} is not a valid peer label and Peer Channel is not set; "
+                    "run `scripts/ccdm peer label <label>` and `scripts/ccdm peer channel <channel_id>` first"
+                )
             raise _CommandError(
                 "machine label and Peer Channel are not set; "
                 "run `scripts/ccdm peer label <label>` and `scripts/ccdm peer channel <channel_id>` first"
             )
         if not has_label:
+            if legacy is not None:
+                raise _CommandError(
+                    f"machine.label {legacy!r} is not a valid peer label; "
+                    "run `scripts/ccdm peer label <label>` first"
+                )
             raise _CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         if not has_channel:
             raise _CommandError("Peer Channel is not set; run `scripts/ccdm peer channel <channel_id>` first")
@@ -267,7 +299,9 @@ def _list(args: argparse.Namespace) -> int:
     machine = data.get("machine")
     if machine is not None and not isinstance(machine, dict):
         fail("machine must be an object")
-    label = machine.get("label") if isinstance(machine, dict) and isinstance(machine.get("label"), str) and machine.get("label") else None
+    raw_label = machine.get("label") if isinstance(machine, dict) else None
+    label = raw_label if _is_valid_label(raw_label) else None
+    legacy = _legacy_label(raw_label)
 
     raw_channel = data.get("peer_channel_id")
     if raw_channel is None:
@@ -291,14 +325,20 @@ def _list(args: argparse.Namespace) -> int:
             })
 
     if args.as_json:
-        print(json.dumps({
-            "label": label,
-            "channel_id": channel_id,
-            "peers": peers_out,
-        }, indent=2, ensure_ascii=False))
+        payload: Dict[str, Any] = {"label": label}
+        if legacy is not None:
+            payload["legacy_label"] = legacy
+        payload["channel_id"] = channel_id
+        payload["peers"] = peers_out
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
     print(f"label: {label if label is not None else 'none'}")
+    if legacy is not None:
+        print(
+            f"legacy machine label {json.dumps(legacy)} is not a peer label; "
+            "run scripts/ccdm peer label <label> before setting up a peer"
+        )
     print(f"channel: {channel_id if channel_id is not None else 'none'}")
     if not peers_out:
         print("peers: none")

@@ -16,7 +16,7 @@ edges:
     condition: for managing Agent Message Grants once peer setup is in place
   - target: context/discord-security.md
     condition: before changing Peer Channel trust or Session Scope rules
-last_updated: 2026-11-30
+last_updated: 2026-12-01
 ---
 
 # Setup Peer Machines
@@ -64,6 +64,7 @@ Confirm on machine B with `scripts/ccdm peer list` and `node scripts/router.js s
 3. Removing a label that is not recorded exits 0 and says there is nothing to remove.
 
 ## Gotchas
+- An existing Windows install whose `registry.json` still holds a legacy `machine.label` (such as `"Windows"` or `"Studio PC"`) keeps running normally with no peer settings (`router status` and `scripts/ccdm peer list` show no peer label with a hint to run `scripts/ccdm peer label <label>` before setting up a peer). `scripts/ccdm peer channel`, `scripts/ccdm peer add`, and peer `scripts/ccdm agent-messages allow`/`accept` refuse until `scripts/ccdm peer label <label>` updates it in place (preserving `machine.id`).
 - `scripts/ccdm peer add` requires both `machine.label` and `peer_channel_id` to be set first; running `add` before `label` or `channel` exits 1, names what is missing, and leaves `registry.json` unchanged.
 - Labels must match `^[a-z0-9][a-z0-9-]{0,31}$`. A peer label cannot equal this machine's own label, and `scripts/ccdm peer label` refuses a label already used by a peer.
 - Bot user IDs and channel IDs must be Discord IDs (digits only). A Peer Channel cannot reuse a project channel or a root channel, and two peers cannot share the same `bot_user_id`.
