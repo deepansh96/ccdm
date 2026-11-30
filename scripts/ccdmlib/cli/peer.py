@@ -270,11 +270,11 @@ def _remove(args: argparse.Namespace) -> int:
         return 0
     print(f"Removed peer {label}")
     if stale_grants:
-        print(f"Stale Agent Message Grants still naming {prefix}:")
+        print(f"Stale Agent Message Grants still naming {label}:")
         for source, target in stale_grants:
             print(f"  {source} -> {target}")
     if stale_accepts:
-        print(f"Stale Agent Message Accepts still naming {prefix}:")
+        print(f"Stale Agent Message Accepts still naming {label}:")
         for source, target in stale_accepts:
             print(f"  {source} => {target} (accept)")
     return 0

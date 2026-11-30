@@ -41,7 +41,7 @@ Run the three setup commands in order (`label`, `channel`, `add`):
 
 ```sh
 scripts/ccdm peer label mac
-scripts/ccdm peer channel <peer_channel_id>
+scripts/ccdm peer channel <channel_id>
 scripts/ccdm peer add win <win_bot_user_id>
 ```
 
@@ -52,7 +52,7 @@ Run the same three commands on the other machine with its own label, the same Pe
 
 ```sh
 scripts/ccdm peer label win
-scripts/ccdm peer channel <peer_channel_id>
+scripts/ccdm peer channel <channel_id>
 scripts/ccdm peer add mac <mac_bot_user_id>
 ```
 

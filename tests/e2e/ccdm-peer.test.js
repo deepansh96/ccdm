@@ -252,6 +252,8 @@ test("peer remove removes the peer, prints every Grant and Accept still naming <
 
   const removed = await ccdm(["peer", "remove", "win"]);
   assertOk(removed);
+  assert.match(removed.stdout, /^Stale Agent Message Grants still naming win:$/m);
+  assert.match(removed.stdout, /^Stale Agent Message Accepts still naming win:$/m);
   assert.match(removed.stdout, /alpha -> win:beta-win/);
   assert.match(removed.stdout, /beta -> win:api-win/);
   assert.match(removed.stdout, /win:ops-win => alpha/);
@@ -269,6 +271,8 @@ test("peer remove removes the peer, prints every Grant and Accept still naming <
   // Removing the last peer removes the empty peers object cleanly.
   const removedLinux = await ccdm(["peer", "remove", "linux"]);
   assertOk(removedLinux);
+  assert.match(removedLinux.stdout, /^Stale Agent Message Grants still naming linux:$/m);
+  assert.match(removedLinux.stdout, /^Stale Agent Message Accepts still naming linux:$/m);
   assert.match(removedLinux.stdout, /alpha -> linux:gamma-lin/);
   assert.match(removedLinux.stdout, /linux:gamma-lin => alpha/);
   assert.equal("peers" in readRegistry(workspace), false);
