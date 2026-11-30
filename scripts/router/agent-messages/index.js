@@ -937,6 +937,7 @@ function createAgentMessages({
     exchange.pending_fail_reason = null;
     exchange.fail_reason = reason;
     exchange.fail_code = code ?? null;
+    if (code && exchange.to?.machine) exchange.peer_state = code;
     exchange.fail_delivery_id = failDeliveryId;
     exchange.fail_at_ms = Date.parse(record.at);
     return true;
@@ -2281,8 +2282,9 @@ function createAgentMessages({
 
   async function handleInboundPeerReaction({ peerChannelId, fromMachine, messageId, emoji }) {
     if (closed) return;
-    const refusalCode = refusalCodeForPeerMark(emoji);
-    if (!refusalCode) return;
+    const isTakenMark = normalizeEmoji(emoji) === normalizeEmoji(PEER_MARK_TAKEN);
+    const refusalCode = isTakenMark ? null : refusalCodeForPeerMark(emoji);
+    if (!isTakenMark && !refusalCode) return;
 
     let exchange = findOutboundPeerExchangeByPart1({ peerChannelId, fromMachine, messageId });
     if (!exchange) {
@@ -2293,7 +2295,29 @@ function createAgentMessages({
     if (!exchange || exchange.state !== "open") return;
 
     if (ledger.error() !== null) {
-      log?.(`peer_mark_skipped_ledger_unavailable id=${exchange.request_id} from=${fromMachine} code=${refusalCode}`);
+      log?.(`peer_mark_skipped_ledger_unavailable id=${exchange.request_id} from=${fromMachine} code=${refusalCode ?? "taken"}`);
+      return;
+    }
+
+    if (isTakenMark) {
+      const updated = await withExchangeLock(exchange, async () => {
+        if (closed || exchange.state !== "open" || exchange.to?.machine !== fromMachine) return false;
+        if (exchange.peer_state === "received") return false;
+        const recorded = await appendBestEffort({
+          type: "peer_mark",
+          request_id: exchange.request_id,
+          channel_id: peerChannelId,
+          message_id: messageId,
+          emoji,
+          direction: "received",
+        });
+        if (!recorded) return false;
+        exchange.peer_state = "received";
+        return true;
+      });
+      if (updated) {
+        log?.(`peer_request_taken id=${exchange.request_id} by=${fromMachine}`);
+      }
       return;
     }
 
@@ -3538,8 +3562,13 @@ function createAgentMessages({
             if (exchange) {
               exchange.marks.add(`peer:${record.emoji}`);
             }
-          } else if (record.direction === "received" && exchange && record.code) {
-            exchange.received_peer_refusal = { code: record.code };
+          } else if (record.direction === "received" && exchange) {
+            if (record.code) {
+              exchange.received_peer_refusal = { code: record.code };
+              if (exchange.to?.machine) exchange.peer_state = record.code;
+            } else if (normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)) {
+              if (exchange.peer_state === "not seen") exchange.peer_state = "received";
+            }
           }
           break;
         }
@@ -3632,6 +3661,7 @@ function createAgentMessages({
             exchange.state = "failed";
             exchange.fail_reason = record.reason ?? null;
             exchange.fail_code = record.code ?? null;
+            if (record.code && exchange.to?.machine) exchange.peer_state = record.code;
             exchange.fail_delivery_id = record.delivery_id ?? null;
             exchange.fail_at_ms = atMs;
           }

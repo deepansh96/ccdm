@@ -6,18 +6,23 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 
+import { injectDiscordReaction } from "./support/bridge.js";
 import {
+  OWNER_ID,
+  createPeerWorkspace,
   createRouterWorkspace,
   routerRegistry,
   routerSocketPath,
   routerWithWebhooks,
+  runRouterCli,
   seedThreads,
   startRouter,
   waitFor,
+  writeProjectKey,
   writeThreadKey,
 } from "./support/router.js";
 import { runScript } from "./support/runner.js";
-import { updateState } from "./support/state.js";
+import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 test.afterEach(cleanup);
@@ -662,4 +667,426 @@ test("log ignores a torn final line, works after Router restart compaction, and 
   const tornStatAfter = fs.statSync(ledgerFile(workspace));
   assert.equal(tornStatAfter.size, tornStatBefore.size);
   assert.equal(tornStatAfter.mtimeMs, tornStatBefore.mtimeMs);
+});
+
+const PEER_CHANNEL_ID = "peer-channel-log";
+const MAC_TOKEN = "mac-log-bot-token";
+const WIN_TOKEN = "win-log-bot-token";
+const LINUX_TOKEN = "linux-log-bot-token";
+const MAC_BOT_ID = "111222333444555666";
+const WIN_BOT_ID = "999888777666555444";
+const LINUX_BOT_ID = "555444333222111000";
+
+async function ensureWebhooks(workspace, projects) {
+  for (const project of projects) {
+    const res = await runRouterCli(workspace, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+}
+
+test("peer log shows far-side label and peer state across not seen, received, refused, replied (with learned provider), filters, stopped Router, and restart", async () => {
+  // Include a local project sharing the remote peer project name on each machine
+  // so `--project` filtering proves it matches only the local project.
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "mac" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { win: { bot_user_id: WIN_BOT_ID } },
+    projects: {
+      alpha: {
+        channel_id: "alpha-channel",
+        type: "claude",
+        transport: "router",
+        agent_message_targets: ["win:beta-win", "win:no-accept"],
+      },
+      "beta-win": {
+        channel_id: "local-beta-win-channel",
+        type: "gemini",
+        transport: "router",
+      },
+    },
+  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "win" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { mac: { bot_user_id: MAC_BOT_ID } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_accepts: ["mac:alpha"],
+      },
+      "no-accept": {
+        channel_id: "no-accept-channel",
+        type: "claude",
+        transport: "router",
+      },
+      alpha: {
+        channel_id: "local-alpha-channel",
+        type: "gemini",
+        transport: "router",
+      },
+    },
+  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
+
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha", "beta-win"]);
+  await ensureWebhooks(workspaceB, ["beta-win", "no-accept", "alpha"]);
+
+  let routerA = await startRouter(workspaceA);
+  const alpha = await connectProject(workspaceA, "alpha", "alpha-key");
+
+  // 1. Send to win:beta-win before peer Router B is up -> log shows `beta-win @ win` and `not seen`.
+  const req1 = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "PEER_LOG_SECRET_REQ_1",
+    timeout_minutes: 30,
+    idempotency_key: "peer-log-req-1",
+  });
+  assert.equal(req1.ok, true, JSON.stringify(req1));
+  const req1Id = req1.result.request_id;
+
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return (discord.messages ?? []).find(
+      (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(req1Id),
+    );
+  }, () => `peer part 1 for ${req1Id}`);
+
+  const beforePeerText = await runLog(workspaceA);
+  assertOk(beforePeerText);
+  assert.equal(beforePeerText.stderr, "");
+  assert.match(beforePeerText.stdout, new RegExp(`${req1Id}\\s+alpha -> beta-win @ win\\s+open\\s+peer_state=not seen`));
+  assert.doesNotMatch(beforePeerText.stdout, /PEER_LOG_SECRET_REQ_1/);
+
+  const beforePeerJson = await runLog(workspaceA, ["--json"]);
+  assertOk(beforePeerJson);
+  assert.equal(beforePeerJson.stderr, "");
+  const beforePeerEntries = JSON.parse(beforePeerJson.stdout);
+  assert.equal(beforePeerEntries.length, 1);
+  assert.equal(beforePeerEntries[0].request_id, req1Id);
+  assert.equal(beforePeerEntries[0].to.machine, "win");
+  assert.equal(beforePeerEntries[0].to.project, "beta-win");
+  assert.equal(beforePeerEntries[0].peer_state, "not seen");
+  assert.equal(beforePeerEntries[0].outcome, "open");
+
+  // 2. Start peer Router B and connect beta-win -> B takes req1 and reacts 📥.
+  let routerB = await startRouter(workspaceB, {
+    env: { CCDM_ROUTER_AGENT_MESSAGE_SETTLE_DELAY_MS: "2000" },
+  });
+  const betaWin = await connectProject(workspaceB, "beta-win", "beta-win-key");
+  const req1Del = await waitForEvent(
+    betaWin,
+    (e) => e.event === "agent_message" && e.kind === "request" && e.request_id === req1Id,
+    "beta-win req1 delivery",
+  );
+  await betaWin.request("agent_message_ack", { delivery_id: req1Del.delivery_id });
+
+  // After peer's 📥: A's log shows peer_state=received while still open.
+  const receivedTextA = await waitFor(async () => {
+    const res = await runLog(workspaceA);
+    return res.exitCode === 0 && res.stdout.includes("peer_state=received") ? res : null;
+  }, () => `A log peer_state=received for ${req1Id}`, 10000);
+  assert.equal(receivedTextA.stderr, "");
+  assert.match(receivedTextA.stdout, new RegExp(`${req1Id}\\s+alpha -> beta-win @ win\\s+open\\s+peer_state=received`));
+
+  // On B while still open: log shows taken request from `alpha-claude @ mac`.
+  const openTextB = await runLog(workspaceB);
+  assertOk(openTextB);
+  assert.equal(openTextB.stderr, "");
+  assert.match(openTextB.stdout, new RegExp(`${req1Id}\\s+alpha-claude @ mac -> beta-win\\s+open`));
+
+  // 3. Send a second request to win:no-accept (no Accept on B) -> B places 🚫 -> A logs failed with peer_state=not_accepted, B logs refused with code=not_accepted.
+  const req2 = await alpha.request("agent_request", {
+    target: "win:no-accept",
+    text: "PEER_LOG_SECRET_REQ_2",
+    timeout_minutes: 30,
+    idempotency_key: "peer-log-req-2",
+  });
+  assert.equal(req2.ok, true, JSON.stringify(req2));
+  const req2Id = req2.result.request_id;
+  const notice2 = await waitForEvent(
+    alpha,
+    (e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === req2Id && e.outcome === "failed",
+    "not_accepted notice on A",
+  );
+  assert.equal(notice2.code, "not_accepted");
+
+  const refusedTextA = await runLog(workspaceA, ["--request", req2Id]);
+  assertOk(refusedTextA);
+  assert.equal(refusedTextA.stderr, "");
+  assert.match(refusedTextA.stdout, new RegExp(`${req2Id}\\s+alpha -> no-accept @ win\\s+failed\\s+peer_state=not_accepted`));
+
+  const refusedJsonA = await runLog(workspaceA, ["--request", req2Id, "--json"]);
+  assertOk(refusedJsonA);
+  const refusedEntryA = JSON.parse(refusedJsonA.stdout)[0];
+  assert.equal(refusedEntryA.outcome, "failed");
+  assert.equal(refusedEntryA.peer_state, "not_accepted");
+  assert.equal(refusedEntryA.to.machine, "win");
+
+  const refusedTextB = await runLog(workspaceB, ["--request", req2Id]);
+  assertOk(refusedTextB);
+  assert.equal(refusedTextB.stderr, "");
+  assert.match(refusedTextB.stdout, new RegExp(`${req2Id}\\s+alpha-claude @ mac -> no-accept\\s+refused\\s+code=not_accepted`));
+
+  // 4. Reply from beta-win (codex) -> log on both machines shows replied, with A learning `beta-win-codex @ win`.
+  const rep1 = await betaWin.request("agent_reply", {
+    request_id: req1Id,
+    text: "PEER_LOG_SECRET_REP_1",
+    idempotency_key: "peer-log-rep-1",
+  });
+  assert.equal(rep1.ok, true, JSON.stringify(rep1));
+  const rep1Del = await waitForEvent(
+    alpha,
+    (e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === req1Id,
+    "alpha reply delivery",
+  );
+  await alpha.request("agent_message_ack", { delivery_id: rep1Del.delivery_id });
+
+  // Capture output while Routers are running.
+  const runningTextA = await runLog(workspaceA);
+  const runningJsonA = await runLog(workspaceA, ["--json"]);
+  const runningTextB = await runLog(workspaceB);
+  const runningJsonB = await runLog(workspaceB, ["--json"]);
+  for (const res of [runningTextA, runningJsonA, runningTextB, runningJsonB]) {
+    assertOk(res);
+    assert.equal(res.stderr, "");
+  }
+
+  assert.match(runningTextA.stdout, new RegExp(`${req1Id}\\s+alpha -> beta-win-codex @ win\\s+replied\\s+peer_state=received`));
+  assert.match(runningTextA.stdout, new RegExp(`${req2Id}\\s+alpha -> no-accept @ win\\s+failed\\s+peer_state=not_accepted`));
+  assert.doesNotMatch(runningTextA.stdout, /PEER_LOG_SECRET_REQ_1|PEER_LOG_SECRET_REP_1/);
+
+  assert.match(runningTextB.stdout, new RegExp(`${req1Id}\\s+alpha-claude @ mac -> beta-win\\s+replied`));
+  assert.match(runningTextB.stdout, new RegExp(`${req2Id}\\s+alpha-claude @ mac -> no-accept\\s+refused\\s+code=not_accepted`));
+  assert.doesNotMatch(runningTextB.stdout, /PEER_LOG_SECRET_REQ_1|PEER_LOG_SECRET_REP_1/);
+
+  const parsedA = JSON.parse(runningJsonA.stdout);
+  assert.equal(parsedA.length, 2);
+  assert.equal(parsedA[0].request_id, req1Id);
+  assert.equal(parsedA[0].outcome, "replied");
+  assert.equal(parsedA[0].peer_state, "received");
+  assert.equal(parsedA[0].to.machine, "win");
+  assert.equal(parsedA[0].to.project, "beta-win");
+  assert.equal(parsedA[0].to.provider, "codex");
+
+  const parsedB = JSON.parse(runningJsonB.stdout);
+  assert.equal(parsedB.length, 2);
+  assert.equal(parsedB[0].request_id, req1Id);
+  assert.equal(parsedB[0].outcome, "replied");
+  assert.equal(parsedB[0].from.machine, "mac");
+  assert.equal(parsedB[0].from.project, "alpha");
+  assert.equal(parsedB[0].from.provider, "claude");
+  assert.equal(parsedB[1].kind, "refusal");
+  assert.equal(parsedB[1].code, "not_accepted");
+  assert.equal(parsedB[1].from.machine, "mac");
+
+  // 5. Stop both Routers -> log prints the exact same output with no unknown-record note.
+  alpha.close();
+  betaWin.close();
+  await routerA.stop();
+  await routerB.stop();
+
+  const stoppedTextA = await runLog(workspaceA);
+  const stoppedJsonA = await runLog(workspaceA, ["--json"]);
+  const stoppedTextB = await runLog(workspaceB);
+  const stoppedJsonB = await runLog(workspaceB, ["--json"]);
+  assert.equal(stoppedTextA.stdout, runningTextA.stdout);
+  assert.equal(stoppedJsonA.stdout, runningJsonA.stdout);
+  assert.equal(stoppedTextB.stdout, runningTextB.stdout);
+  assert.equal(stoppedJsonB.stdout, runningJsonB.stdout);
+  for (const res of [stoppedTextA, stoppedJsonA, stoppedTextB, stoppedJsonB]) {
+    assertOk(res);
+    assert.equal(res.stderr, "");
+  }
+
+  // 6. Filter flags: --project (matches local project only), --request, --limit, --text.
+  const projAlphaA = await runLog(workspaceA, ["--project", "alpha", "--json"]);
+  assertOk(projAlphaA);
+  assert.equal(JSON.parse(projAlphaA.stdout).length, 2);
+  const projRemoteNameOnA = await runLog(workspaceA, ["--project", "beta-win", "--json"]);
+  assertOk(projRemoteNameOnA);
+  assert.deepEqual(JSON.parse(projRemoteNameOnA.stdout), []);
+
+  const projBetaWinB = await runLog(workspaceB, ["--project", "beta-win", "--json"]);
+  assertOk(projBetaWinB);
+  assert.deepEqual(JSON.parse(projBetaWinB.stdout).map((e) => e.request_id), [req1Id]);
+  const projRemoteNameOnB = await runLog(workspaceB, ["--project", "alpha", "--json"]);
+  assertOk(projRemoteNameOnB);
+  assert.deepEqual(JSON.parse(projRemoteNameOnB.stdout), []);
+
+  const limit1A = await runLog(workspaceA, ["--limit", "1", "--json"]);
+  assertOk(limit1A);
+  assert.deepEqual(JSON.parse(limit1A.stdout).map((e) => e.request_id), [req2Id]);
+
+  const withTextA = await runLog(workspaceA, ["--request", req1Id, "--text"]);
+  assertOk(withTextA);
+  assert.match(withTextA.stdout, /PEER_LOG_SECRET_REQ_1/);
+  assert.match(withTextA.stdout, /PEER_LOG_SECRET_REP_1/);
+
+  const withTextJsonB = await runLog(workspaceB, ["--request", req1Id, "--text", "--json"]);
+  assertOk(withTextJsonB);
+  const bReq1 = JSON.parse(withTextJsonB.stdout)[0];
+  assert.equal(bReq1.text, "PEER_LOG_SECRET_REQ_1");
+  assert.equal(bReq1.reply.text, "PEER_LOG_SECRET_REP_1");
+
+  // 7. Restart both Routers (compacting both ledgers) and stop again -> log stays identical with no stderr note.
+  routerA = await startRouter(workspaceA);
+  routerB = await startRouter(workspaceB);
+  await routerA.stop();
+  await routerB.stop();
+
+  const restartedTextA = await runLog(workspaceA);
+  const restartedJsonA = await runLog(workspaceA, ["--json"]);
+  const restartedTextB = await runLog(workspaceB);
+  const restartedJsonB = await runLog(workspaceB, ["--json"]);
+  assert.equal(restartedTextA.stdout, runningTextA.stdout);
+  assert.equal(restartedJsonA.stdout, runningJsonA.stdout);
+  assert.equal(restartedTextB.stdout, runningTextB.stdout);
+  assert.equal(restartedJsonB.stdout, runningJsonB.stdout);
+  for (const res of [restartedTextA, restartedJsonA, restartedTextB, restartedJsonB]) {
+    assertOk(res);
+    assert.equal(res.stderr, "");
+  }
+});
+
+test("peer log ignores 📥 from owner, third bot, own bot, and continuation part", async () => {
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "mac" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: {
+      win: { bot_user_id: WIN_BOT_ID },
+      linux: { bot_user_id: LINUX_BOT_ID },
+    },
+    projects: {
+      alpha: {
+        channel_id: "alpha-channel",
+        type: "claude",
+        transport: "router",
+        agent_message_targets: ["win:beta-win", "linux:gamma-linux"],
+      },
+    },
+  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
+
+  const workspaceLinux = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "linux" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { mac: { bot_user_id: MAC_BOT_ID } },
+    projects: {
+      "gamma-linux": {
+        channel_id: "gamma-linux-channel",
+        type: "gemini",
+        transport: "router",
+        agent_message_accepts: ["mac:alpha"],
+      },
+    },
+  }, { token: LINUX_TOKEN, botUser: { id: LINUX_BOT_ID, username: "linux-bot" } });
+
+  createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    machine: { label: "win" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { mac: { bot_user_id: MAC_BOT_ID } },
+    projects: {},
+  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
+
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceLinux, "gamma-linux", "gamma-linux-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceLinux, ["gamma-linux"]);
+
+  const routerA = await startRouter(workspaceA);
+  const routerLinux = await startRouter(workspaceLinux);
+  const alpha = await connectProject(workspaceA, "alpha", "alpha-key");
+  const gammaLinux = await connectProject(workspaceLinux, "gamma-linux", "gamma-linux-key");
+
+  // Multi-part request to offline win peer.
+  const reqWin = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "P".repeat(2500),
+    timeout_minutes: 30,
+    idempotency_key: "log-ignored-taken-win",
+  });
+  assert.equal(reqWin.ok, true, JSON.stringify(reqWin));
+  const reqWinId = reqWin.result.request_id;
+
+  const parts = await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const msgs = (discord.messages ?? []).filter(
+      (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(reqWinId),
+    );
+    return msgs.length >= 2 ? msgs : null;
+  }, () => `multi-part peer request ${reqWinId}`);
+
+  // Inject ignored 📥 marks: owner, third bot, other peer bot, own bot, and peer bot on part 2.
+  injectDiscordReaction(workspaceA, {
+    channelId: PEER_CHANNEL_ID,
+    messageId: parts[0].id,
+    emoji: "📥",
+    user: { id: OWNER_ID, bot: false, username: "owner" },
+  });
+  injectDiscordReaction(workspaceA, {
+    channelId: PEER_CHANNEL_ID,
+    messageId: parts[0].id,
+    emoji: "📥",
+    user: { id: "777666555444333222", bot: true, username: "third-bot" },
+  });
+  injectDiscordReaction(workspaceA, {
+    channelId: PEER_CHANNEL_ID,
+    messageId: parts[0].id,
+    emoji: "📥",
+    asBot: LINUX_TOKEN,
+  });
+  injectDiscordReaction(workspaceA, {
+    channelId: PEER_CHANNEL_ID,
+    messageId: parts[0].id,
+    emoji: "📥",
+    asBot: MAC_TOKEN,
+  });
+  injectDiscordReaction(workspaceA, {
+    channelId: PEER_CHANNEL_ID,
+    messageId: parts[1].id,
+    emoji: "📥",
+    asBot: WIN_TOKEN,
+  });
+
+  // Barrier: real peer Router linux takes a later request and marks 📥 on part 1.
+  const reqLinux = await alpha.request("agent_request", {
+    target: "linux:gamma-linux",
+    text: "Barrier request",
+    timeout_minutes: 30,
+    idempotency_key: "log-ignored-taken-barrier",
+  });
+  assert.equal(reqLinux.ok, true, JSON.stringify(reqLinux));
+  const reqLinuxId = reqLinux.result.request_id;
+
+  await waitFor(async () => {
+    const res = await runLog(workspaceA, ["--request", reqLinuxId, "--json"]);
+    return res.exitCode === 0 && JSON.parse(res.stdout)[0]?.peer_state === "received";
+  }, () => `linux barrier ${reqLinuxId} received in log`, 10000);
+
+  alpha.close();
+  gammaLinux.close();
+  await routerLinux.stop();
+  await routerA.stop();
+
+  const winLogText = await runLog(workspaceA, ["--request", reqWinId]);
+  assertOk(winLogText);
+  assert.equal(winLogText.stderr, "");
+  assert.match(winLogText.stdout, new RegExp(`${reqWinId}\\s+alpha -> beta-win @ win\\s+open\\s+peer_state=not seen`));
+
+  const winLogJson = await runLog(workspaceA, ["--request", reqWinId, "--json"]);
+  assertOk(winLogJson);
+  assert.equal(JSON.parse(winLogJson.stdout)[0].peer_state, "not seen");
 });

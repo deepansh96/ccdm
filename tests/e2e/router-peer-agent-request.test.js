@@ -795,7 +795,7 @@ test("router status and ccdm agent-messages log show open peer request; after Ro
   assert.equal(logTextRes.exitCode, 0, `${logTextRes.stderr}\n${logTextRes.stdout}`);
   assert.equal(logTextRes.stderr.trim(), "", logTextRes.stderr);
   assert.ok(logTextRes.stdout.includes(requestId), logTextRes.stdout);
-  assert.ok(logTextRes.stdout.includes("alpha -> win:beta-win"), logTextRes.stdout);
+  assert.ok(logTextRes.stdout.includes("alpha -> beta-win @ win"), logTextRes.stdout);
   assert.ok(logTextRes.stdout.includes("open"), logTextRes.stdout);
   assert.ok(logTextRes.stdout.includes("peer_state=not seen"), logTextRes.stdout);
   assert.ok(logTextRes.stdout.includes("Waiting across restart"), logTextRes.stdout);

@@ -668,7 +668,8 @@ function createPeerChannel({ context, getTable = null, log }) {
       if (closed || !shouldCheckMarks()) return;
       if (reaction?.emoji?.id) continue;
       const emoji = reaction?.emoji?.name;
-      if (!refusalCodeForPeerMark(emoji)) continue;
+      const isTaken = typeof emoji === "string" && normalizeEmoji(emoji) === normalizeEmoji(PEER_MARK_TAKEN);
+      if (!isTaken && !refusalCodeForPeerMark(emoji)) continue;
       let users = [];
       try {
         users = await discordRequest(

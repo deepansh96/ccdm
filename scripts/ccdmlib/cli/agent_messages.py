@@ -624,9 +624,21 @@ def _public_conversation(conv: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _normalize_emoji(emoji: str) -> str:
+    return emoji.replace("\ufe0e", "").replace("\ufe0f", "")
+
+
 def _format_conversation(conv: Optional[Dict[str, Any]], fallback_target: Optional[str] = None) -> str:
     if conv is None:
         return fallback_target if fallback_target else "-"
+    if conv.get("machine"):
+        base = f"{conv['project']}-{conv['provider']}" if conv.get("provider") else str(conv["project"])
+        if conv.get("thread_id"):
+            thread_label = conv.get("thread_name") or conv["thread_id"]
+        else:
+            thread_label = conv.get("thread")
+        with_thread = f"{base} › {thread_label}" if thread_label else base
+        return f"{with_thread} @ {conv['machine']}"
     if conv.get("thread_id"):
         name = conv.get("thread_name")
         if name:
@@ -637,8 +649,6 @@ def _format_conversation(conv: Optional[Dict[str, Any]], fallback_target: Option
         base = f"{conv['project']}/{conv['thread']}"
     else:
         base = str(conv["project"])
-    if conv.get("machine"):
-        return f"{conv['machine']}:{base}"
     return base
 
 
@@ -671,16 +681,35 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
                 exchange["expires_at"] = record["expires_at"]
+        elif rec_type == "peer_mark":
+            if record.get("direction") == "received":
+                exchange = exchanges.get(record["request_id"])
+                if exchange is not None and exchange["to"].get("machine"):
+                    code = record.get("code")
+                    if isinstance(code, str) and code:
+                        exchange["peer_state"] = code
+                    elif _normalize_emoji(record["emoji"]) == "📥":
+                        if exchange.get("peer_state") == "not seen":
+                            exchange["peer_state"] = "received"
         elif rec_type == "reply":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
                 exchange["outcome"] = "replied"
                 exchange["ended_at"] = record["at"]
+                reply_from = _public_conversation(record["from"])
+                if exchange["to"].get("machine") and reply_from.get("machine") == exchange["to"].get("machine"):
+                    if reply_from.get("provider"):
+                        exchange["to"]["provider"] = reply_from["provider"]
+                    if reply_from.get("conversation_id"):
+                        exchange["to"]["conversation_id"] = reply_from["conversation_id"]
+                    if reply_from.get("thread_id"):
+                        exchange["to"]["thread_id"] = reply_from["thread_id"]
+                        exchange["to"]["thread_name"] = reply_from.get("thread_name")
                 if exchange.get("peer_state") == "not seen":
                     exchange["peer_state"] = "received"
                 exchange["_reply"] = {
                     "at": record["at"],
-                    "from": _public_conversation(record["from"]),
+                    "from": reply_from,
                     "to": _public_conversation(record["to"]),
                     "delivered_to_live_session": record["delivered_to_live_session"],
                     "_text": record["text"],
@@ -697,6 +726,9 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 exchange["ended_at"] = record["at"]
                 if isinstance(record.get("reason"), str) and record["reason"]:
                     exchange["_reason"] = record["reason"]
+                code = record.get("code")
+                if exchange["to"].get("machine") and isinstance(code, str) and code:
+                    exchange["peer_state"] = code
         elif rec_type == "refusal":
             to_raw = record.get("to")
             refusal_entry: Dict[str, Any] = {
@@ -803,6 +835,13 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
     return lines
 
 
+def _source_project(entry: Dict[str, Any]) -> str:
+    from_conv = entry["from"]
+    if from_conv.get("machine"):
+        return f"{from_conv['machine']}:{from_conv['project']}"
+    return str(from_conv["project"])
+
+
 def _target_project(entry: Dict[str, Any]) -> Optional[str]:
     to_conv = entry.get("to")
     if isinstance(to_conv, dict):
@@ -816,7 +855,7 @@ def _target_project(entry: Dict[str, Any]) -> Optional[str]:
 
 
 def _matches_project(entry: Dict[str, Any], project: str) -> bool:
-    return entry["from"]["project"] == project or _target_project(entry) == project
+    return _source_project(entry) == project or _target_project(entry) == project
 
 
 def _filter_log_entries(

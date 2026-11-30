@@ -343,7 +343,8 @@ async function status(json = false) {
 }
 
 function formatAgentConversation(conversation) {
-  const base = conversation.thread_id ? `${conversation.project}/${conversation.thread_id}` : conversation.project;
+  const suffix = conversation.thread_id ?? conversation.thread;
+  const base = suffix ? `${conversation.project}/${suffix}` : conversation.project;
   return conversation.machine ? `${conversation.machine}:${base}` : base;
 }
 
