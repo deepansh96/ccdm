@@ -534,7 +534,7 @@ Everything a receiving Router signals back about a Peer Channel message is a rea
    macOS and Linux (for example on `mac`):
    ```bash
    scripts/ccdm peer label mac
-   scripts/ccdm peer channel <peer_channel_id>
+   scripts/ccdm peer channel <channel_id>
    scripts/ccdm peer add win <win_bot_user_id>
    scripts/ccdm peer list
    ```
@@ -542,7 +542,7 @@ Everything a receiving Router signals back about a Peer Channel message is a rea
    Windows PowerShell (for example on `win`):
    ```powershell
    scripts\ccdm peer label win
-   scripts\ccdm peer channel <peer_channel_id>
+   scripts\ccdm peer channel <channel_id>
    scripts\ccdm peer add mac <mac_bot_user_id>
    scripts\ccdm peer list
    ```
