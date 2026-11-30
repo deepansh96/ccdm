@@ -409,6 +409,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
           parts: envelope.parts,
+          bodyLength: body.length,
           fromStartupCatchUp: Boolean(fromStartupCatchUp),
         });
         const key = `${senderPeerLabel}:request:${envelope.id}`;
@@ -647,9 +648,10 @@ function createPeerChannel({ context, getTable = null, log }) {
     shouldCheckMarks = () => true,
     logPrefix = "peer_pre_expiry",
   }) {
-    if (closed || !shouldCheckMarks() || !channelId || !part1MessageId || !peerLabel || !peerBotId) return;
+    if (closed) return { ok: false };
+    if (!shouldCheckMarks() || !channelId || !part1MessageId || !peerLabel || !peerBotId) return { ok: true };
     const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
-    if (ownBotId && String(peerBotId) === String(ownBotId)) return;
+    if (ownBotId && String(peerBotId) === String(ownBotId)) return { ok: true };
 
     let part1Message = null;
     try {
@@ -657,15 +659,16 @@ function createPeerChannel({ context, getTable = null, log }) {
         token: context.token,
       });
     } catch (error) {
-      if (!(error instanceof DiscordError && error.status === 404)) {
-        log?.(`${logPrefix}_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
-      }
-      return;
+      if (error instanceof DiscordError && error.status === 404) return { ok: true };
+      log?.(`${logPrefix}_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
+      return { ok: false };
     }
 
+    let ok = true;
     const reactions = Array.isArray(part1Message?.reactions) ? part1Message.reactions : [];
     for (const reaction of reactions) {
-      if (closed || !shouldCheckMarks()) return;
+      if (closed) return { ok: false };
+      if (!shouldCheckMarks()) return { ok: true };
       if (reaction?.emoji?.id) continue;
       const emoji = reaction?.emoji?.name;
       const isTaken = typeof emoji === "string" && normalizeEmoji(emoji) === normalizeEmoji(PEER_MARK_TAKEN);
@@ -678,7 +681,10 @@ function createPeerChannel({ context, getTable = null, log }) {
           { token: context.token, query: { limit: HISTORY_PAGE_LIMIT } },
         );
       } catch (error) {
-        log?.(`${logPrefix}_reaction_failed id=${requestId} emoji=${emoji} error=${error.message}`);
+        if (!(error instanceof DiscordError && error.status === 404)) {
+          log?.(`${logPrefix}_reaction_failed id=${requestId} emoji=${emoji} error=${error.message}`);
+          ok = false;
+        }
         continue;
       }
       const fromPeerBot = Array.isArray(users)
@@ -691,6 +697,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         emoji,
       }));
     }
+    return { ok: ok || !shouldCheckMarks() };
   }
 
   async function readExchangeBeforeExpiry({
@@ -701,7 +708,9 @@ function createPeerChannel({ context, getTable = null, log }) {
     peerBotId,
     shouldCheckMarks = () => true,
   }) {
-    if (closed || !channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) return;
+    if (closed) return { ok: false };
+    if (!channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) return { ok: true };
+    let historyOk = true;
     let chronological = [];
     try {
       chronological = await fetchPeerHistoryAfter({
@@ -711,6 +720,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         initialSeenIds: new Set([String(part1MessageId)]),
       });
     } catch (error) {
+      historyOk = false;
       log?.(`peer_pre_expiry_history_failed id=${requestId} channel=${channelId} error=${error.message}`);
     }
 
@@ -723,7 +733,10 @@ function createPeerChannel({ context, getTable = null, log }) {
       });
     }
 
-    await readPeerMarksOnMessage({
+    if (closed) return { ok: false };
+    if (!shouldCheckMarks()) return { ok: true };
+
+    const marksResult = await readPeerMarksOnMessage({
       channelId,
       part1MessageId,
       requestId,
@@ -732,6 +745,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       shouldCheckMarks,
       logPrefix: "peer_pre_expiry",
     });
+    return { ok: !closed && ((historyOk && marksResult.ok) || !shouldCheckMarks()) };
   }
 
   async function runCatchUp(trigger) {
