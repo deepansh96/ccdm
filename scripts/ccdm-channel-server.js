@@ -103,7 +103,7 @@ const ROOT_INSTRUCTIONS = [
   "You are the CCDM root agent. Messages arrive from root channels and from bot mentions in registered project channels. fetch_messages, read_last_x_messages_in_channel, and export_message_range read any root or registered project channel; reply, react, and edit_message act there as the root bot.",
 ].join("\n");
 const AGENT_MESSAGE_INSTRUCTIONS = [
-  'Agent Messages arrive as <channel source="ccdm" sender="agent" agent_message="request|reply|notice" request_id="..." from_project="..." from_conversation="..." user="..." ts="..."> (with message_id when a record post exists).',
+  'Agent Messages arrive as <channel source="ccdm" sender="agent" agent_message="request|reply|notice" request_id="..." from_project="..." from_conversation="..." user="..." ts="..."> (with machine="..." when from or about a Peer Machine, and message_id when a record post exists).',
   "Use list_agent_targets to see granted projects and live conversations, send_agent_request(target, text, timeout_minutes?) to send an Agent Request, and send_agent_reply(request_id, text) to answer one open Agent Request addressed to this conversation.",
   AGENT_MESSAGE_TRUST_NOTE,
 ].join(" ");
@@ -538,7 +538,8 @@ function notification(kind, event) {
         agent_message: event.kind,
         request_id: event.request_id,
         ...(party?.project ? { from_project: party.project } : {}),
-        ...(party ? { from_conversation: party.thread_id || "channel" } : {}),
+        ...(party ? { from_conversation: party.thread_id || party.thread || "channel" } : {}),
+        ...(party?.machine ? { machine: party.machine } : {}),
         user: agentMessageLabel(party),
         ts: event.ts,
         ...(event.post?.message_id ? { message_id: event.post.message_id } : {}),

@@ -765,6 +765,7 @@ function runRouterClaudeHost() {
             role: serverEnv.CCDM_ROUTER_ROLE || (serverEnv.CCDM_THREAD_ID ? "thread" : "project"),
             threadId: serverEnv.CCDM_THREAD_ID || null,
             tools: (message.result?.tools || []).map((tool) => tool.name),
+            toolDefs: message.result?.tools || [],
           });
         } else if (message.method === "notifications/claude/channel") {
           record("channelNotifications", message.params);

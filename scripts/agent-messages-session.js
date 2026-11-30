@@ -26,7 +26,7 @@ const AGENT_MESSAGE_TOOLS = Object.freeze({
       target: Object.freeze({
         type: "string",
         description:
-          "Target conversation: <project>, <project>/<thread id>, a Discord thread link, or a unique live <project>/<thread name>.",
+          "Target conversation: local (<project>, <project>/<thread id>, a Discord thread link, or a unique live <project>/<thread name>) or on a Peer Machine (<label>:<project>, <label>:<project>/<thread id>, or <label>:<project>/<thread name>). No label means local.",
       }),
       text: Object.freeze({
         type: "string",
@@ -70,8 +70,7 @@ const AGENT_MESSAGE_TOOLS = Object.freeze({
 
 function agentMessageLabel(party) {
   if (!party) return "router";
-  if (party.provider) return formatConversationLabel(party);
-  return party.thread_id ? `${party.project} › ${party.thread_name || party.thread_id}` : party.project;
+  return formatConversationLabel(party);
 }
 
 function formatAgentMessageTurn(event) {
@@ -181,6 +180,10 @@ function formatAgentRequestResult(result) {
 }
 
 function formatAgentReplyResult(result) {
+  if (result?.peer) {
+    const peerName = result.machine ? ` ${result.machine}` : "";
+    return `sent agent reply (id: ${result.request_id}); sent to peer machine${peerName}; the asker's session state is not known here`;
+  }
   return `sent agent reply (id: ${result.request_id}); sender session ${result.delivered_to_live_session ? "live" : "offline"} (delivered_to_live_session=${result.delivered_to_live_session})`;
 }
 
@@ -188,6 +191,7 @@ function formatAgentTargets(result) {
   const targets = Array.isArray(result?.targets) ? result.targets : [];
   if (targets.length === 0) return "(no granted agent message targets)";
   return targets.map((target) => {
+    if (target.peer) return `${target.project} (Peer Machine)`;
     const header = `${target.project} (channel: ${target.channel_live ? "live" : "offline"})`;
     const threads = Array.isArray(target.threads) ? target.threads : [];
     if (threads.length === 0) return header;
