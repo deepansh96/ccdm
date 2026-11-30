@@ -7,6 +7,7 @@ import {
   OWNER_ID,
   createPeerWorkspace,
   createRouterWorkspace,
+  killRouter,
   rawRouterSocket,
   runRouterCli,
   startRouter,
@@ -1049,4 +1050,364 @@ test("a local request on one machine with peer settings and skewed Discord clock
     peerFetchesBeforeLocalSend,
     "local request expiry must never read Peer Channel",
   );
+});
+
+test("a failed Peer Channel read before expiry keeps the request open and retries (including across A's restart), delivering a timely reply or mark or expiring once a read succeeds", async () => {
+  // Part A: history read fails at expiry while B replied in time (A's gateway down).
+  // Request stays open until the read succeeds, then delivers B's timely reply with ✅ and no expiry notice.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    const env = {
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    };
+    const routerA = await startRouter(workspaceA, { env });
+    await startRouter(workspaceB, { env });
+
+    const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const sendRes = await alpha.request("agent_request", {
+      target: "win:beta-win",
+      text: "Question answered before transient history read failure",
+      timeout_minutes: 2,
+      idempotency_key: "n3-history-fail-req",
+    });
+    assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+    const requestId = sendRes.result.request_id;
+
+    await waitFor(
+      () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+      () => `B delivered request: ${JSON.stringify(betaWin.events)}`,
+    );
+
+    // Hold A's gateway down so A misses B's reply live, and fail Peer Channel history GET on A repeatedly until cleared.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.gatewayDown ||= {};
+      state.fixtures.discord.gatewayDown[MAC_BOT_ID] = true;
+      state.fixtures.discord.restFailures = Array.from({ length: 50 }, () => ({
+        method: "GET",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages`,
+        status: 500,
+      }));
+    });
+
+    const replyLiteral = "Timely reply recovered after pre-expiry history failure";
+    const repRes = await betaWin.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n3-history-fail-rep",
+    });
+    assert.equal(repRes.ok, true, JSON.stringify(repRes));
+
+    // Wait for A's expiry timer to fire and fail its pre-expiry history read.
+    await waitFor(
+      () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
+      () => `expected peer_pre_expiry_history_failed in routerA stdout:\n${routerA.stdout}\n${routerA.stderr}`,
+      5000,
+    );
+
+    // Request MUST remain open (never expired on a failed read) with no ⚠️ and no notice.
+    const statusWhileFailing = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+    assert.equal(
+      statusWhileFailing.agent_messages.open_requests.some((r) => r.request_id === requestId),
+      true,
+      `request should remain open while pre-expiry read fails: ${JSON.stringify(statusWhileFailing.agent_messages)}`,
+    );
+    assert.deepEqual(
+      alpha.events.filter((e) => e.event === "agent_message" && e.request_id === requestId),
+      [],
+    );
+
+    // Clear the REST failure (keeping A's gateway down so only the retried pre-expiry read finds the reply).
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = [];
+    });
+
+    const replyEv = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+      () => `alpha reply from retried pre-expiry read: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
+      5000,
+    );
+    assert.equal(replyEv.text, replyLiteral);
+
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const peerReply = (discord.messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
+      return aReq && peerReply
+        && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("✅")
+        && reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReply.id, MAC_TOKEN).includes("📥");
+    }, () => `A marked ✅ and 📥 after retried pre-expiry read`);
+
+    // Fence: confirm no expired notice and no ⚠️ on A's sender record.
+    const statusAfter = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+    assert.deepEqual(statusAfter.agent_messages.open_requests, []);
+    assert.equal(
+      alpha.events.filter((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId).length,
+      0,
+    );
+    const discordAfter = readState(workspaceA.stateDir).fixtures.discord;
+    const aReqAfter = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    assert.deepEqual(reactionsByTokenOn(discordAfter, "alpha-channel", aReqAfter.id, MAC_TOKEN), ["✅"]);
+
+    await cleanup();
+  }
+
+  // Part B: part-1 mark read fails at expiry while B placed 🚫 (A's gateway down).
+  // Request stays open until the mark read succeeds, then delivers `failed` (`not_accepted`), never `expired`.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+      macTargets: ["win:no-accept"],
+      winProjects: {
+        "no-accept": {
+          channel_id: "no-accept-channel",
+          type: "codex",
+          transport: "router",
+        },
+      },
+    });
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["no-accept"]);
+
+    const env = {
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    };
+    const routerA = await startRouter(workspaceA, { env });
+    await startRouter(workspaceB, { env });
+
+    const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+
+    // Hold A's gateway down BEFORE sending so A misses B's 🚫 reaction live.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.gatewayDown ||= {};
+      state.fixtures.discord.gatewayDown[MAC_BOT_ID] = true;
+    });
+
+    const sendRes = await alpha.request("agent_request", {
+      target: "win:no-accept",
+      text: "Refused request with failing mark read",
+      timeout_minutes: 2,
+      idempotency_key: "n3-mark-fail-req",
+    });
+    assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+    const requestId = sendRes.result.request_id;
+
+    // Wait for part 1 to land AND B to place 🚫 on it.
+    const part1 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const msg = (discord.messages ?? []).find(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+      );
+      if (!msg) return null;
+      return reactionsByTokenOn(discord, PEER_CHANNEL_ID, msg.id, WIN_TOKEN).includes("🚫") ? msg : null;
+    }, () => `B placed 🚫 on part 1`);
+
+    // Fail GET on part 1 (mark read) repeatedly before expiry fires until cleared.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = Array.from({ length: 50 }, () => ({
+        method: "GET",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages/${part1.id}`,
+        status: 500,
+      }));
+    });
+
+    await waitFor(
+      () => routerA.stdout.includes(`peer_pre_expiry_message_failed id=${requestId}`),
+      () => `expected peer_pre_expiry_message_failed in routerA stdout:\n${routerA.stdout}`,
+      5000,
+    );
+
+    const statusWhileFailing = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+    assert.equal(
+      statusWhileFailing.agent_messages.open_requests.some((r) => r.request_id === requestId),
+      true,
+      `request should remain open while mark read fails: ${JSON.stringify(statusWhileFailing.agent_messages)}`,
+    );
+
+    // Clear failure -> retry reads 🚫 and delivers failed notice with not_accepted (not expired).
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = [];
+    });
+
+    const failNotice = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+      () => `alpha failed notice after mark read retry: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
+      5000,
+    );
+    assert.equal(failNotice.outcome, "failed");
+    assert.equal(failNotice.code, "not_accepted");
+
+    await cleanup();
+  }
+
+  // Part C: pre-expiry read fails, Router A restarts while the read is STILL failing (B replied in time),
+  // and after Discord recovers the retry surviving A's restart delivers B's timely reply instead of expiring.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    const env = {
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    };
+    let routerA = await startRouter(workspaceA, { env });
+    await startRouter(workspaceB, { env });
+
+    const alpha1 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const sendRes = await alpha1.request("agent_request", {
+      target: "win:beta-win",
+      text: "Retry must survive Router A restart",
+      timeout_minutes: 2,
+      idempotency_key: "n3-restart-retry-req",
+    });
+    assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+    const requestId = sendRes.result.request_id;
+
+    await waitFor(
+      () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+      () => `B delivered request for restart retry`,
+    );
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.gatewayDown ||= {};
+      state.fixtures.discord.gatewayDown[MAC_BOT_ID] = true;
+      state.fixtures.discord.restFailures = Array.from({ length: 50 }, () => ({
+        method: "GET",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages`,
+        status: 500,
+      }));
+    });
+
+    const replyLiteral = "Timely reply delivered after restart retry";
+    const repRes = await betaWin.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n3-restart-retry-rep",
+    });
+    assert.equal(repRes.ok, true, JSON.stringify(repRes));
+
+    await waitFor(
+      () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
+      () => `first routerA pre-expiry history failure:\n${routerA.stdout}`,
+      5000,
+    );
+
+    // Kill and restart Router A while Peer Channel history GET is STILL failing with 500.
+    killRouter(routerA);
+    await routerA.closed;
+    routerA = await startRouter(workspaceA, { env });
+
+    await waitFor(
+      () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
+      () => `restarted routerA pre-expiry history failure:\n${routerA.stdout}`,
+      5000,
+    );
+
+    const statusRestarted = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+    assert.equal(
+      statusRestarted.agent_messages.open_requests.some((r) => r.request_id === requestId),
+      true,
+      `request should remain open after restart while read still fails: ${JSON.stringify(statusRestarted.agent_messages)}`,
+    );
+
+    const alpha2 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = [];
+    });
+
+    const replyEv = await waitFor(
+      () => alpha2.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+      () => `alpha2 reply after restart retry: ${JSON.stringify(alpha2.events)}\n${routerA.stdout}`,
+      5000,
+    );
+    assert.equal(replyEv.text, replyLiteral);
+    assert.equal(
+      alpha2.events.filter((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId).length,
+      0,
+    );
+
+    await cleanup();
+  }
+
+  // Part D: unanswered request stays open while pre-expiry read fails, then expires once the read succeeds.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    const env = {
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    };
+    const routerA = await startRouter(workspaceA, { env });
+    await startRouter(workspaceB, { env });
+
+    const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const sendRes = await alpha.request("agent_request", {
+      target: "win:beta-win",
+      text: "Unanswered request expiring only after read succeeds",
+      timeout_minutes: 2,
+      idempotency_key: "n3-unanswered-retry-req",
+    });
+    assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+    const requestId = sendRes.result.request_id;
+
+    await waitFor(
+      () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+      () => `B delivered unanswered request`,
+    );
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = Array.from({ length: 50 }, () => ({
+        method: "GET",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages`,
+        status: 500,
+      }));
+    });
+
+    await waitFor(
+      () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
+      () => `unanswered pre-expiry history failure:\n${routerA.stdout}`,
+      5000,
+    );
+
+    const statusWhileFailing = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+    assert.equal(
+      statusWhileFailing.agent_messages.open_requests.some((r) => r.request_id === requestId),
+      true,
+    );
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = [];
+    });
+
+    const expNotice = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+      () => `alpha expiry notice after read succeeds: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
+      5000,
+    );
+    assert.equal(expNotice.outcome, "expired");
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
+    }, () => `A sender record marked ⚠️ after read succeeds`);
+  }
 });

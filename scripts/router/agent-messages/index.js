@@ -515,6 +515,7 @@ function createAgentMessages({
       clearTimeout(exchange.timer);
       exchange.timer = null;
     }
+    exchange.expiry_retrying = false;
   }
 
   function clearFailRetry(exchange) {
@@ -994,7 +995,7 @@ function createAgentMessages({
       record = await appendBestEffort(fields);
       if (!record) {
         if (!closed && exchange.state === "open" && !exchange.pending_fail_reason && ledger.error() === null) {
-          scheduleExpiry(exchange, expiryRetryDelayMs());
+          scheduleExpiry(exchange, expiryRetryDelayMs(), { retry: true });
         }
         return false;
       }
@@ -1003,7 +1004,7 @@ function createAgentMessages({
         record = await ledger.append(fields);
       } catch (error) {
         if (!closed && exchange.state === "open" && !exchange.pending_fail_reason && ledger.error() === null) {
-          scheduleExpiry(exchange, expiryRetryDelayMs());
+          scheduleExpiry(exchange, expiryRetryDelayMs(), { retry: true });
         }
         throw error;
       }
@@ -1019,6 +1020,7 @@ function createAgentMessages({
   async function expireRequest(exchange) {
     if (closed || exchange.expiring) return;
     exchange.expiring = true;
+    exchange.expiry_retrying = false;
     try {
       await waitForPostReady(exchange, recoveryReadyWaitMs());
       if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
@@ -1026,14 +1028,25 @@ function createAgentMessages({
         const table = getTable?.() ?? null;
         const peer = table?.peers?.get(exchange.to.machine) ?? null;
         if (exchange.peer_channel_id && peer?.bot_user_id) {
-          await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
-            channelId: exchange.peer_channel_id,
-            part1MessageId: exchange.peer_post_parts[0].message_id,
-            requestId: exchange.request_id,
-            peerLabel: exchange.to.machine,
-            peerBotId: peer.bot_user_id,
-            shouldCheckMarks: () => !closed && exchange.state === "open" && !exchange.pending_fail_reason,
-          }));
+          let readResult = { ok: false };
+          try {
+            readResult = await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
+              channelId: exchange.peer_channel_id,
+              part1MessageId: exchange.peer_post_parts[0].message_id,
+              requestId: exchange.request_id,
+              peerLabel: exchange.to.machine,
+              peerBotId: peer.bot_user_id,
+              shouldCheckMarks: () => !closed && exchange.state === "open" && !exchange.pending_fail_reason,
+            }));
+          } catch (error) {
+            log?.(`peer_pre_expiry_read_failed id=${exchange.request_id} error=${error.message}`);
+            readResult = { ok: false };
+          }
+          if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
+          if (!readResult?.ok) {
+            scheduleExpiry(exchange, expiryRetryDelayMs(), { retry: true });
+            return;
+          }
         }
         if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
       }
@@ -1052,14 +1065,16 @@ function createAgentMessages({
     }
   }
 
-  function scheduleExpiry(exchange, delayMs = null) {
+  function scheduleExpiry(exchange, delayMs = null, { retry = false } = {}) {
     clearExpiry(exchange);
     if (closed || exchange.state !== "open") return;
+    exchange.expiry_retrying = Boolean(retry);
     const delay = delayMs === null
       ? Math.max(0, expiryTargetMs(exchange) - exchangeNowMs(exchange))
       : Math.max(0, delayMs);
     exchange.timer = setTimeout(() => {
       exchange.timer = null;
+      exchange.expiry_retrying = false;
       expireRequest(exchange).catch(error => log?.(`agent_message_expire_failed id=${exchange.request_id} error=${error.message}`));
     }, delay);
   }
@@ -1067,7 +1082,7 @@ function createAgentMessages({
   function rescheduleDiscordClockExchanges() {
     if (closed) return;
     for (const exchange of exchanges.values()) {
-      if (exchange.state !== "open" || !usesDiscordClock(exchange) || !exchange.timer) continue;
+      if (exchange.state !== "open" || !usesDiscordClock(exchange) || !exchange.timer || exchange.expiry_retrying) continue;
       scheduleExpiry(exchange);
     }
     reschedulePendingSettleRequests();
@@ -1077,6 +1092,7 @@ function createAgentMessages({
     if (closed) return;
     for (const exchange of exchanges.values()) {
       if (exchange.state !== "open" || !usesDiscordClock(exchange)) continue;
+      if (exchange.expiry_retrying && exchange.timer) continue;
       if (expiryTargetMs(exchange) <= exchangeNowMs(exchange)) {
         clearExpiry(exchange);
         expireRequest(exchange).catch(error => log?.(`agent_message_expire_failed id=${exchange.request_id} error=${error.message}`));
