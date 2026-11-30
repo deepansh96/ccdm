@@ -236,18 +236,16 @@ function connectAgentThread(workspace, project, threadId, key, provider = "claud
 
 test("Gemini channel and thread system instructions and Discord MCP describe labelled Peer Machine targets with unchanged trust note", async () => {
   const { workspaceA } = createPeerGeminiWorkspaces();
-  const channelAgyDir = path.join(workspaceA.tmpRoot, "agy-channel-instr");
-  const threadAgyDir = path.join(workspaceA.tmpRoot, "agy-thread-instr");
-  agyPlan(channelAgyDir, { sessionIds: [SESSION_ID], turns: [] });
-  agyPlan(threadAgyDir, { sessionIds: [THREAD_SESSION_ID], turns: [{ reply: "thread ready" }] });
+  const agyDir = workspaceA.stateDir;
+  agyPlan(agyDir, { sessionIds: [SESSION_ID, THREAD_SESSION_ID], turns: [{ reply: "thread ready" }] });
 
   await ensureWebhooks(workspaceA, ["alpha"]);
   await startRouter(workspaceA);
   await startThreadSupervisor(workspaceA, {
-    env: { CCDM_AGY_BIN: fakeAgyBin(workspaceA), CCDM_FAKE_AGY_DIR: threadAgyDir },
+    env: { CCDM_AGY_BIN: fakeAgyBin(workspaceA) },
   });
 
-  await startGeminiChannel(workspaceA, "alpha", { CCDM_FAKE_AGY_DIR: channelAgyDir });
+  await startGeminiChannel(workspaceA, "alpha");
 
   createThread(workspaceA);
   await waitForThreadState(workspaceA, "alpha", MAC_THREAD_ID, () => true);
@@ -258,10 +256,11 @@ test("Gemini channel and thread system instructions and Discord MCP describe lab
     author: { id: OWNER_ID, username: "Owner" },
   });
   await waitForThreadState(workspaceA, "alpha", MAC_THREAD_ID, (row) => row.state === "live");
-  await waitFor(() => promptTexts(threadAgyDir).length >= 1, () => "thread bootstrap prompt", 15000);
+  await waitFor(() => promptTexts(agyDir).length >= 1, () => "thread bootstrap prompt", 15000);
 
-  const [channelCreated] = clientRequests(channelAgyDir, "session/new");
-  const [threadCreated] = clientRequests(threadAgyDir, "session/new");
+  const createdSessions = clientRequests(agyDir, "session/new");
+  assert.equal(createdSessions.length, 2, JSON.stringify(createdSessions));
+  const [channelCreated, threadCreated] = createdSessions;
   const channelInstruction = channelCreated.params._meta.antigravity.systemPrompt.append;
   const threadInstruction = threadCreated.params._meta.antigravity.systemPrompt.append;
 
@@ -280,16 +279,15 @@ test("Gemini channel and thread system instructions and Discord MCP describe lab
   }
 
   // Verify Discord MCP tool schema exposed to fake agy in both channel and thread sessions.
-  const channelToolsEvent = await waitFor(
-    () => agyEvents(channelAgyDir).find((event) => event.event === "mcp-tools"),
-    () => "channel mcp-tools logged",
+  const toolsEvents = await waitFor(
+    () => {
+      const found = agyEvents(agyDir).filter((event) => event.event === "mcp-tools");
+      return found.length >= 2 ? found : null;
+    },
+    () => "channel and thread mcp-tools logged",
     10000,
   );
-  const threadToolsEvent = await waitFor(
-    () => agyEvents(threadAgyDir).find((event) => event.event === "mcp-tools"),
-    () => "thread mcp-tools logged",
-    10000,
-  );
+  const [channelToolsEvent, threadToolsEvent] = toolsEvents;
 
   for (const [label, toolsEvent] of [["channel MCP", channelToolsEvent], ["thread MCP", threadToolsEvent]]) {
     for (const toolName of AGENT_TOOLS) {
@@ -329,7 +327,7 @@ test("Gemini lists peer targets beside local targets, sends to win:beta-win, rec
     [winBetaThreadId]: { type: 11, parentId: "beta-win-channel", name: "Win hidden thread", archived: false },
   });
 
-  const agyDirA = path.join(workspaceA.tmpRoot, "agy-send-peer");
+  const agyDirA = workspaceA.stateDir;
   agyPlan(agyDirA, {
     sessionIds: [SESSION_ID],
     turns: [
@@ -355,7 +353,7 @@ test("Gemini lists peer targets beside local targets, sends to win:beta-win, rec
   const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
   await connectAgentThread(workspaceB, "beta-win", winBetaThreadId, "win-beta-thread-key", "codex");
 
-  await startGeminiChannel(workspaceA, "alpha", { CCDM_FAKE_AGY_DIR: agyDirA });
+  await startGeminiChannel(workspaceA, "alpha");
 
   injectDiscordMessage(workspaceA, {
     id: "mac-owner-send-1",
@@ -458,7 +456,7 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
     },
   });
 
-  const agyDirB = path.join(workspaceB.tmpRoot, "agy-inbound-peer");
+  const agyDirB = workspaceB.stateDir;
   const releaseTurn1 = path.join(workspaceB.tmpRoot, "release-owner-turn-1");
   agyPlan(agyDirB, {
     sessionIds: [SESSION_ID],
@@ -487,7 +485,7 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
   const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
   const localHelper = await connectAgentProject(workspaceB, "local-helper", "local-helper-key");
 
-  await startGeminiChannel(workspaceB, "beta-win", { CCDM_FAKE_AGY_DIR: agyDirB });
+  await startGeminiChannel(workspaceB, "beta-win");
 
   // Start a held owner turn on win:beta-win.
   injectDiscordMessage(workspaceA, {
@@ -634,7 +632,7 @@ test("peer refusal starts a prompt headed beta-win @ win failed naming not_accep
     },
   });
 
-  const agyDirA = path.join(workspaceA.tmpRoot, "agy-refusal-expiry");
+  const agyDirA = workspaceA.stateDir;
   agyPlan(agyDirA, {
     sessionIds: [SESSION_ID],
     turns: [
@@ -659,8 +657,8 @@ test("peer refusal starts a prompt headed beta-win @ win failed naming not_accep
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
   const fastTiming = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
-    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1500" : "500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: process.platform === "win32" ? "200" : "100",
     CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "50",
   };
   await startRouter(workspaceA, { env: fastTiming });
@@ -669,7 +667,7 @@ test("peer refusal starts a prompt headed beta-win @ win failed naming not_accep
   await connectAgentProject(workspaceA, "local-beta", "local-beta-key");
   const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
 
-  await startGeminiChannel(workspaceA, "alpha", { CCDM_FAKE_AGY_DIR: agyDirA });
+  await startGeminiChannel(workspaceA, "alpha");
 
   // 1. Send to win:beta-win while win has no Accept -> refusal notice prompt naming beta-win @ win and not_accepted.
   injectDiscordMessage(workspaceA, {
@@ -765,7 +763,7 @@ test("while a Gemini session is paused, peer requests are held without ⏳, expi
     winBetaType: "gemini",
   });
 
-  const agyDirB = path.join(workspaceB.tmpRoot, "agy-paused-peer");
+  const agyDirB = workspaceB.stateDir;
   agyPlan(agyDirB, {
     sessionIds: [SESSION_ID],
     turns: [
@@ -782,15 +780,15 @@ test("while a Gemini session is paused, peer requests are held without ⏳, expi
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
   const fastTiming = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
-    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1500" : "500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: process.platform === "win32" ? "200" : "100",
   };
   await startRouter(workspaceA, { env: fastTiming });
   await startRouter(workspaceB, { env: fastTiming });
 
   const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
 
-  await startGeminiChannel(workspaceB, "beta-win", { CCDM_FAKE_AGY_DIR: agyDirB });
+  await startGeminiChannel(workspaceB, "beta-win");
 
   // Pause beta-win.
   injectDiscordMessage(workspaceA, {
@@ -887,7 +885,7 @@ test("a Gemini thread session holds an inbound peer request during bootstrap, ex
     [winThreadId]: { type: 11, parentId: "beta-win-channel", name: "win-fix", archived: false },
   });
 
-  const threadAgyDir = path.join(workspaceA.tmpRoot, "agy-thread-peer");
+  const threadAgyDir = workspaceA.stateDir;
   const releaseBoot = path.join(workspaceA.tmpRoot, "release-thread-boot");
   agyPlan(threadAgyDir, {
     sessionIds: [THREAD_SESSION_ID],
@@ -908,7 +906,7 @@ test("a Gemini thread session holds an inbound peer request during bootstrap, ex
   await startRouter(workspaceA);
   await startRouter(workspaceB);
   await startThreadSupervisor(workspaceA, {
-    env: { CCDM_AGY_BIN: fakeAgyBin(workspaceA), CCDM_FAKE_AGY_DIR: threadAgyDir },
+    env: { CCDM_AGY_BIN: fakeAgyBin(workspaceA) },
   });
 
   const winThread = await connectAgentThread(workspaceB, "beta-win", winThreadId, "win-thread-key", "claude");
@@ -1017,4 +1015,161 @@ test("a Gemini thread session holds an inbound peer request during bootstrap, ex
   assert.equal(replyLines[0], `[Agent Reply to ${outReqId} from beta-win-claude › win-fix @ win]`);
   assert.equal(replyLines.slice(2).join("\n"), "Windows thread verified the login fix");
   assert.deepEqual(overlaps(threadAgyDir), []);
+});
+
+function holdGatewayDown(workspace, botUserId) {
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    state.fixtures.discord.gatewayDown ||= {};
+    state.fixtures.discord.gatewayDown[botUserId] = true;
+  });
+}
+
+function wakeGateway(workspace, botUserId, event = "shardResume") {
+  let deliveredCountBefore = 0;
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    const discord = state.fixtures.discord;
+    deliveredCountBefore = (discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length;
+    if (discord.gatewayDown) delete discord.gatewayDown[botUserId];
+    const currentSeq = Number(discord.eventSeq) || 0;
+    discord.clientCursors ||= {};
+    discord.clientCursors[botUserId] = { injectedSinceSeq: currentSeq, botSinceSeq: currentSeq };
+    const nextSeq = currentSeq + 1;
+    discord.eventSeq = nextSeq;
+    discord.injectedGatewayEvents ||= [];
+    discord.injectedGatewayEvents.push({ event, targetUserId: botUserId, deliveredTo: [], seq: nextSeq });
+  });
+  return waitFor(
+    () => (readState(workspace.discordStateDir ?? workspace.stateDir).fixtures.discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length > deliveredCountBefore,
+    () => `gateway ${event} delivered to ${botUserId}`,
+    15000,
+  );
+}
+
+test("Gemini handles not_granted on sender, sleeping receiver, sleeping sender, and duplicate delivery across gateway resume", async () => {
+  const { workspaceA, workspaceB } = createPeerGeminiWorkspaces({
+    macAlphaTargets: ["win:beta-win"],
+    macAlphaAccepts: ["win:beta-win"],
+    winBetaTargets: ["mac:alpha"],
+    winBetaAccepts: ["mac:alpha"],
+  });
+  const agyDirA = workspaceA.stateDir;
+  agyPlan(agyDirA, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      {
+        mcpCalls: [
+          { name: "send_agent_request", args: { target: "win:ungranted-win", text: "Blocked by missing Grant" }, withScopeToken: true },
+          { name: "send_agent_request", args: { target: "win:beta-win", text: "Queued in Peer Channel for sleeping win" }, withScopeToken: true },
+        ],
+      },
+      {},
+      {},
+      {},
+    ],
+  });
+
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  const baseMs = Date.parse("2026-11-30T11:20:00.000Z");
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockNowMs = baseMs;
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  await startGeminiChannel(workspaceA, "alpha");
+
+  // 1. Sleeping receiver: hold win's gateway down before Gemini sends; also try an ungranted peer target.
+  holdGatewayDown(workspaceB, WIN_BOT_ID);
+
+  injectDiscordMessage(workspaceA, {
+    id: "gemini-sweep-owner-1",
+    channelId: "alpha-channel",
+    content: "send ungranted and sleeping peer requests",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(() => mcpCalls(agyDirA, "send_agent_request").length === 2, () => `gemini sweep mcp calls: ${JSON.stringify(mcpCalls(agyDirA))}`, 15000);
+
+  const sendCalls = mcpCalls(agyDirA, "send_agent_request");
+  assert.equal(sendCalls[0].result.isError, true, JSON.stringify(sendCalls[0]));
+  assert.match(sendCalls[0].result.content[0].text, /not_granted/);
+  assert.equal(sendCalls[1].result.isError, undefined, JSON.stringify(sendCalls[1]));
+  const outReqId = /\b(req-[0-9a-f]{12})\b/.exec(sendCalls[1].result.content[0].text)?.[1];
+  assert.ok(outReqId, sendCalls[1].result.content[0].text);
+
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(outReqId)),
+    () => "peer channel post for sleeping win",
+    15000,
+  );
+  const peerMessages = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+    .filter((m) => m.channelId === PEER_CHANNEL_ID);
+  assert.equal(peerMessages.some((m) => m.content.includes("ungranted-win")), false);
+  assert.equal(betaWin.events.some((e) => e.event === "agent_message" && e.request_id === outReqId), false);
+
+  // Wake win before expiry -> delivered once to beta-win.
+  await wakeGateway(workspaceB, WIN_BOT_ID, "shardResume");
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === outReqId),
+    () => `beta-win woke up and took ${outReqId}: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  // 2. Sleeping sender AND sleeping Gemini receiver: hold mac's gateway down while win replies AND sends a new request.
+  holdGatewayDown(workspaceA, MAC_BOT_ID);
+
+  const replyRes = await betaWin.request("agent_reply", {
+    request_id: outReqId,
+    text: "Timely reply while Mac slept",
+    idempotency_key: "gemini-sweep-reply-1",
+  });
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+
+  const inReqRes = await betaWin.request("agent_request", {
+    target: "mac:alpha",
+    text: "Inbound request while Mac slept",
+    idempotency_key: "gemini-sweep-inreq-1",
+  });
+  assert.equal(inReqRes.ok, true, JSON.stringify(inReqRes));
+  const inReqId = inReqRes.result.request_id;
+
+  await waitFor(
+    () => {
+      const msgs = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+        .filter((m) => m.channelId === PEER_CHANNEL_ID);
+      return msgs.some((m) => m.content.includes(outReqId) && m.content.includes("Timely reply while Mac slept"))
+        && msgs.some((m) => m.content.includes(inReqId));
+    },
+    () => "win reply and request in Peer Channel",
+    15000,
+  );
+
+  // Wake mac -> Gemini runs one prompt for the reply and one prompt for the inbound request.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  await waitFor(() => promptTexts(agyDirA).length === 3, () => `gemini woke up prompts: ${JSON.stringify(promptTexts(agyDirA))}`, 15000);
+
+  // 3. Duplicate safety: second gateway resume followed by a later owner message.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  injectDiscordMessage(workspaceA, {
+    id: "gemini-sweep-owner-after-resume",
+    channelId: "alpha-channel",
+    content: "sentinel after second resume",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(() => promptTexts(agyDirA).length === 4, () => `gemini sentinel prompt: ${JSON.stringify(promptTexts(agyDirA))}`, 15000);
+
+  const prompts = promptTexts(agyDirA);
+  const replyPrompts = prompts.filter((p) => p.startsWith(`[Agent Reply to ${outReqId} from beta-win-codex @ win]`));
+  const reqPrompts = prompts.filter((p) => p.startsWith(`[Agent Request ${inReqId} from beta-win-codex @ win]`));
+  assert.equal(replyPrompts.length, 1, JSON.stringify(prompts));
+  assert.equal(replyPrompts[0].includes("Timely reply while Mac slept"), true, replyPrompts[0]);
+  assert.equal(reqPrompts.length, 1, JSON.stringify(prompts));
+  assert.equal(reqPrompts[0].includes("Inbound request while Mac slept"), true, reqPrompts[0]);
+  assert.deepEqual(overlaps(agyDirA), []);
 });

@@ -10,6 +10,7 @@ import { gitBashTool, platformGate } from "./support/platform.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  createPeerWorkspace,
   createRouterWorkspace,
   rawRouterSocket,
   registerBotUser,
@@ -22,7 +23,7 @@ import {
   writeThreadKey,
 } from "./support/router.js";
 import { createWorkspace, runScript, scaledTimeout } from "./support/runner.js";
-import { seedRegistry } from "./support/state.js";
+import { readState, seedRegistry } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 test.afterEach(cleanup);
@@ -639,6 +640,9 @@ async function connectCapableSession(workspace, helloFrame) {
   assert.equal(hello.type, "hello_ok", JSON.stringify(hello));
   let seq = 0;
   return {
+    get events() {
+      return socket.frames.filter(frame => frame.type === "event");
+    },
     async request(op, args = {}, timeoutMs = 5000) {
       const id = `req-${++seq}`;
       socket.send({ type: "request", id, op, args });
@@ -833,4 +837,141 @@ test("scripts/ccdm agent-messages peer forms work through both scripts/ccdm (Git
   });
   assertOk(revokeCmd);
   assert.equal("agent_message_accepts" in readRegistry(workspace).projects.alpha, false);
+});
+
+test("with two live Routers, allow, accept, and both revoke shapes apply to the next cross-machine send with no restart", async () => {
+  const peerChannelId = "peer-channel-hotreload";
+  const macToken = "mac-bot-token";
+  const winToken = "win-bot-token";
+  const macBotId = "111222333444555666";
+  const winBotId = "999888777666555444";
+
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-1",
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    projects: {
+      alpha: { channel_id: "alpha-channel", type: "claude", transport: "router" },
+    },
+  }, { token: macToken, botUser: { id: macBotId, username: "mac-bot" } });
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-1",
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": { channel_id: "beta-win-channel", type: "codex", transport: "router" },
+    },
+  }, { token: winToken, botUser: { id: winBotId, username: "win-bot" } });
+
+  const reloadEnv = { CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "20" };
+  const routerA = await routerWithWebhooks(workspaceA, ["alpha"], { env: reloadEnv });
+  const routerB = await routerWithWebhooks(workspaceB, ["beta-win"], { env: reloadEnv });
+
+  const alpha = await connectCapableSession(workspaceA, { role: "project", project: "alpha", key: "alpha-key" });
+  const betaWin = await connectCapableSession(workspaceB, { role: "project", project: "beta-win", key: "beta-win-key" });
+
+  const ccdmOn = async (ws, args) => {
+    const result = await runScript(ws, "scripts/ccdm", { args, timeoutMs: 20000 });
+    return { ...result, stdout: unix(result.stdout), stderr: unix(result.stderr) };
+  };
+  const peerPosts = () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+    .filter(m => m.channelId === peerChannelId);
+
+  // 1. Before allow: refused not_granted on A, nothing posted in Peer Channel.
+  const beforeAllow = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "before allow",
+    idempotency_key: "hr-before-allow",
+  });
+  assert.equal(beforeAllow.ok, false);
+  assert.equal(beforeAllow.error.code, "not_granted");
+  assert.equal(peerPosts().length, 0);
+
+  // 2. allow on A (no restart) without Accept on B -> crosses to B, refused not_accepted.
+  assertOk(await afterRouterReload(routerA, () => ccdmOn(workspaceA, ["agent-messages", "allow", "alpha", "win:beta-win"])));
+  const afterAllow = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "after allow before accept",
+    idempotency_key: "hr-after-allow",
+  });
+  assert.equal(afterAllow.ok, true, JSON.stringify(afterAllow));
+  const reqBeforeAccept = afterAllow.result.request_id;
+  await waitFor(
+    () => alpha.events.some(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqBeforeAccept && e.outcome === "failed"),
+    () => `not_accepted notice on alpha: ${JSON.stringify(alpha.events)}`,
+    15000,
+  );
+  const notAcceptedNotice = alpha.events.find(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqBeforeAccept);
+  assert.equal(notAcceptedNotice.code, "not_accepted");
+  assert.equal(
+    (readState(workspaceA.stateDir).fixtures.discord.messages ?? []).filter(m => m.channelId === "beta-win-channel").length,
+    0,
+  );
+
+  // 3. accept on B (no restart) -> next send is delivered to beta-win and its reply returns to alpha.
+  assertOk(await afterRouterReload(routerB, () => ccdmOn(workspaceB, ["agent-messages", "accept", "mac:alpha", "beta-win"])));
+  const afterAccept = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "after allow and accept",
+    idempotency_key: "hr-after-accept",
+  });
+  assert.equal(afterAccept.ok, true, JSON.stringify(afterAccept));
+  const reqAccepted = afterAccept.result.request_id;
+  await waitFor(
+    () => betaWin.events.some(e => e.event === "agent_message" && e.kind === "request" && e.request_id === reqAccepted),
+    () => `beta-win request delivery: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+  const replyRes = await betaWin.request("agent_reply", {
+    request_id: reqAccepted,
+    text: "hot-reloaded reply",
+    idempotency_key: "hr-reply-1",
+  });
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+  await waitFor(
+    () => alpha.events.some(e => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqAccepted),
+    () => `alpha reply delivery: ${JSON.stringify(alpha.events)}`,
+    15000,
+  );
+
+  // 4. revoke Accept on B (no restart) -> next send is refused not_accepted again.
+  assertOk(await afterRouterReload(routerB, () => ccdmOn(workspaceB, ["agent-messages", "revoke", "mac:alpha", "beta-win"])));
+  const afterRevokeAccept = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "after revoke accept",
+    idempotency_key: "hr-after-revoke-accept",
+  });
+  assert.equal(afterRevokeAccept.ok, true, JSON.stringify(afterRevokeAccept));
+  const reqAfterRevokeAccept = afterRevokeAccept.result.request_id;
+  await waitFor(
+    () => alpha.events.some(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqAfterRevokeAccept && e.outcome === "failed"),
+    () => `not_accepted after accept revoke: ${JSON.stringify(alpha.events)}`,
+    15000,
+  );
+  assert.equal(
+    alpha.events.find(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqAfterRevokeAccept).code,
+    "not_accepted",
+  );
+
+  // 5. Re-accept on B and revoke Grant on A (no restart) -> next send is refused not_granted on A with no new Peer Channel post.
+  assertOk(await afterRouterReload(routerB, () => ccdmOn(workspaceB, ["agent-messages", "accept", "mac:alpha", "beta-win"])));
+  assertOk(await afterRouterReload(routerA, () => ccdmOn(workspaceA, ["agent-messages", "revoke", "alpha", "win:beta-win"])));
+  const postsBeforeRevokedSend = peerPosts().length;
+  const afterRevokeGrant = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "after revoke grant",
+    idempotency_key: "hr-after-revoke-grant",
+  });
+  assert.equal(afterRevokeGrant.ok, false);
+  assert.equal(afterRevokeGrant.error.code, "not_granted");
+  assert.equal(peerPosts().length, postsBeforeRevokedSend);
+
+  // Neither Router was restarted.
+  assert.equal(routerA.stdout.split("router ready").length - 1, 1);
+  assert.equal(routerB.stdout.split("router ready").length - 1, 1);
 });

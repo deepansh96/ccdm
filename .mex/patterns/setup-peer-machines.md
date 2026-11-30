@@ -72,7 +72,7 @@ Confirm on machine B with `scripts/ccdm peer list` and `node scripts/router.js s
 
 ## Verify
 - [ ] `scripts/ccdm peer list` on both machines shows each machine's own label, the shared Peer Channel ID, and the other machine's label and root bot user ID.
-- [ ] `node scripts/router.js status` on both machines shows the `peer:` block with `registry_error` absent and no `ignored (own bot)` warning on the peer entry.
+- [ ] `node scripts/router.js status` on both machines shows the `peer:` block with `registry_error` absent, no `ignored (own bot)` warning, no missing Peer Channel permission (`ViewChannel`, `SendMessages`, `ReadMessageHistory`, `AddReactions`), and no `@everyone` visibility warning.
 - [ ] No Router or session restart was required.
 
 ## Debug

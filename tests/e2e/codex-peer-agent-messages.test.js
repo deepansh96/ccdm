@@ -300,6 +300,8 @@ test("Codex channel and thread instructions and Discord MCP describe labelled Pe
     PROJECT_DIR: workspaceA.repoDir,
     WS_PORT: String(rootCodex.port),
     ALLOWED_USER_IDS: OWNER_ID,
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspaceA.fixtureDir, "codex.exe") } : {}),
   });
   const rootChild = spawn(process.execPath, [path.join(workspaceA.repoDir, "scripts/codex-bridge.js")], {
     cwd: workspaceA.repoDir,
@@ -1115,4 +1117,165 @@ test("a Codex thread session holds an inbound peer request during bootstrap, exc
   const replyLines = turnTexts(threadCodex)[2].split("\n");
   assert.equal(replyLines[0], `[Agent Reply to ${outReqId} from beta-win-claude › win-fix @ win]`);
   assert.equal(replyLines.slice(2).join("\n"), "Windows thread verified the login fix");
+});
+
+function holdGatewayDown(workspace, botUserId) {
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    state.fixtures.discord.gatewayDown ||= {};
+    state.fixtures.discord.gatewayDown[botUserId] = true;
+  });
+}
+
+function wakeGateway(workspace, botUserId, event = "shardResume") {
+  let deliveredCountBefore = 0;
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    const discord = state.fixtures.discord;
+    deliveredCountBefore = (discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length;
+    if (discord.gatewayDown) delete discord.gatewayDown[botUserId];
+    const currentSeq = Number(discord.eventSeq) || 0;
+    discord.clientCursors ||= {};
+    discord.clientCursors[botUserId] = { injectedSinceSeq: currentSeq, botSinceSeq: currentSeq };
+    const nextSeq = currentSeq + 1;
+    discord.eventSeq = nextSeq;
+    discord.injectedGatewayEvents ||= [];
+    discord.injectedGatewayEvents.push({ event, targetUserId: botUserId, deliveredTo: [], seq: nextSeq });
+  });
+  return waitFor(
+    () => (readState(workspace.discordStateDir ?? workspace.stateDir).fixtures.discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length > deliveredCountBefore,
+    () => `gateway ${event} delivered to ${botUserId}`,
+    15000,
+  );
+}
+
+test("Codex handles not_granted on sender, sleeping receiver, sleeping sender, and duplicate delivery across gateway resume", async () => {
+  const { workspaceA, workspaceB } = createPeerCodexWorkspaces({
+    macAlphaTargets: ["win:beta-win"],
+    macAlphaAccepts: ["win:beta-win"],
+    winBetaTargets: ["mac:alpha"],
+    winBetaAccepts: ["mac:alpha"],
+  });
+
+  const codexA = await startFakeCodexServer(workspaceA, {
+    channelId: "alpha-channel",
+    turns: [
+      {
+        turnId: "codex-sweep-send",
+        mcpCalls: () => [
+          ["send_agent_request", { target: "win:ungranted-win", text: "Blocked by missing Grant" }],
+          ["send_agent_request", { target: "win:beta-win", text: "Queued in Peer Channel for sleeping win" }],
+        ],
+      },
+      { turnId: "codex-sweep-wake-1" },
+      { turnId: "codex-sweep-wake-2" },
+      { turnId: "codex-sweep-sentinel" },
+    ],
+  });
+  setProjectPort(workspaceA, "alpha", codexA.port);
+
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  const baseMs = Date.parse("2026-11-30T11:10:00.000Z");
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockNowMs = baseMs;
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  await startCodexChannel(workspaceA, "alpha");
+  await waitForFinishedTurns(workspaceA, 1, 15000, codexA);
+
+  // 1. Sleeping receiver: hold win's gateway down before Codex sends; also try an ungranted peer target.
+  holdGatewayDown(workspaceB, WIN_BOT_ID);
+
+  injectDiscordMessage(workspaceA, {
+    id: "codex-sweep-owner-1",
+    channelId: "alpha-channel",
+    content: "send ungranted and sleeping peer requests",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitForFinishedTurns(workspaceA, 2, 15000, codexA);
+
+  const sendResults = readState(workspaceA.stateDir).fixtures.codex.protocolEvents
+    .filter((event) => event.event === "mcp-tool-result" && event.tool === "send_agent_request");
+  assert.equal(sendResults.length, 2, JSON.stringify(sendResults));
+  assert.equal(sendResults[0].result.isError, true, JSON.stringify(sendResults[0]));
+  assert.match(sendResults[0].result.content[0].text, /not_granted/);
+  assert.equal(sendResults[1].result.isError, undefined, JSON.stringify(sendResults[1]));
+  const outReqId = /\b(req-[0-9a-f]{12})\b/.exec(sendResults[1].result.content[0].text)?.[1];
+  assert.ok(outReqId, sendResults[1].result.content[0].text);
+
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(outReqId)),
+    () => "peer channel post for sleeping win",
+    15000,
+  );
+  const peerMessages = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+    .filter((m) => m.channelId === PEER_CHANNEL_ID);
+  assert.equal(peerMessages.some((m) => m.content.includes("ungranted-win")), false);
+  assert.equal(betaWin.events.some((e) => e.event === "agent_message" && e.request_id === outReqId), false);
+
+  // Wake win before expiry -> delivered once to beta-win.
+  await wakeGateway(workspaceB, WIN_BOT_ID, "shardResume");
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === outReqId),
+    () => `beta-win woke up and took ${outReqId}: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  // 2. Sleeping sender AND sleeping Codex receiver: hold mac's gateway down while win replies AND sends a new request.
+  holdGatewayDown(workspaceA, MAC_BOT_ID);
+
+  const replyRes = await betaWin.request("agent_reply", {
+    request_id: outReqId,
+    text: "Timely reply while Mac slept",
+    idempotency_key: "codex-sweep-reply-1",
+  });
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+
+  const inReqRes = await betaWin.request("agent_request", {
+    target: "mac:alpha",
+    text: "Inbound request while Mac slept",
+    idempotency_key: "codex-sweep-inreq-1",
+  });
+  assert.equal(inReqRes.ok, true, JSON.stringify(inReqRes));
+  const inReqId = inReqRes.result.request_id;
+
+  await waitFor(
+    () => {
+      const msgs = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+        .filter((m) => m.channelId === PEER_CHANNEL_ID);
+      return msgs.some((m) => m.content.includes(outReqId) && m.content.includes("Timely reply while Mac slept"))
+        && msgs.some((m) => m.content.includes(inReqId));
+    },
+    () => "win reply and request in Peer Channel",
+    15000,
+  );
+
+  // Wake mac -> Codex starts one turn for the reply and one turn for the inbound request.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  await waitForFinishedTurns(workspaceA, 4, 15000, codexA);
+
+  // 3. Duplicate safety: second gateway resume followed by a later owner message.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  injectDiscordMessage(workspaceA, {
+    id: "codex-sweep-owner-after-resume",
+    channelId: "alpha-channel",
+    content: "sentinel after second resume",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitForFinishedTurns(workspaceA, 5, 15000, codexA);
+
+  const turns = nonBootstrapTurnTexts(codexA);
+  const replyTurns = turns.filter((t) => t.startsWith(`[Agent Reply to ${outReqId} from beta-win-codex @ win]`));
+  const reqTurns = turns.filter((t) => t.startsWith(`[Agent Request ${inReqId} from beta-win-codex @ win]`));
+  assert.equal(replyTurns.length, 1, JSON.stringify(turns));
+  assert.equal(replyTurns[0].includes("Timely reply while Mac slept"), true, replyTurns[0]);
+  assert.equal(reqTurns.length, 1, JSON.stringify(turns));
+  assert.equal(reqTurns[0].includes("Inbound request while Mac slept"), true, reqTurns[0]);
 });

@@ -75,7 +75,7 @@ Project sessions never edit Grants or Accepts, and root never hand-edits `agent_
 - If `allow` or `accept` fails with `ccdm: unknown peer: …`, check `scripts/ccdm peer list` and record the peer first (`patterns/setup-peer-machines.md`).
 - If `allow` or `accept` fails mentioning a `remote:` project, explain that `remote:` projects do not take part in Agent Messages.
 - If a newly allowed send still returns `not_granted` or does not appear in `list_agent_targets`, check `node scripts/router.js status` for a registry load error.
-- Router refusal codes for `agent_request`, `agent_reply`, and `agent_targets` (see `README.md` under Agent Messages → Refusal codes for when each happens and whether anything is posted): `invalid_args`, `forbidden`, `ledger_unavailable`, `not_granted`, `unknown_target`, `ambiguous_target`, `text_too_long`, `request_rate_exceeded`, `open_requests_exceeded`, `depth_exceeded`, `target_closed`, `target_offline`, `unknown_request`, `request_expired`, `already_replied`, `request_failed`.
+- Router refusal codes for `agent_request`, `agent_reply`, and `agent_targets` (see `README.md` under Agent Messages → Refusal codes for when each happens and whether anything is posted): `invalid_args`, `forbidden`, `ledger_unavailable`, `not_granted`, `not_accepted`, `unknown_target`, `ambiguous_target`, `text_too_long`, `request_rate_exceeded`, `open_requests_exceeded`, `depth_exceeded`, `target_closed`, `target_offline`, `unknown_request`, `request_expired`, `already_replied`, `request_failed`.
 
 ## Update Scaffold
 - [ ] Update `.mex/ROUTER.md`, `.mex/patterns/root-commands.md`, `AGENTS.md`, and `CLAUDE.md.example` if `scripts/ccdm agent-messages` verbs change.

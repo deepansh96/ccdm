@@ -50,9 +50,8 @@ _GUEST_MODES = ("member-overwrites", "none")
 # "none" stays available for an owner who wants no guests.
 _DEFAULT_GUEST_MODE = "member-overwrites"
 _DEFAULT_MACHINE_ID = "win"
-_DEFAULT_MACHINE_LABEL = "Windows"
+_DEFAULT_MACHINE_LABEL = "win"
 _MACHINE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_MAX_LABEL_CHARS = 64
 _YES = ("y", "yes")
 
 _VALIDATE_REGISTRY = (
@@ -216,8 +215,8 @@ def _ask_registry() -> Dict[str, Any]:
     if not _MACHINE_ID.fullmatch(machine_id):
         raise SetupError("Error: the machine id is 1 to 32 lower-case letters, digits or hyphens, starting with a letter or digit.")
     label = _ask_default("Machine label", _DEFAULT_MACHINE_LABEL)
-    if len(label) > _MAX_LABEL_CHARS or not label.isprintable():
-        raise SetupError(f"Error: the machine label is at most {_MAX_LABEL_CHARS} printable characters.")
+    if not _MACHINE_ID.fullmatch(label):
+        raise SetupError("Error: the machine label is 1 to 32 lower-case letters, digits or hyphens, starting with a letter or digit.")
     print()
     print("Guest mode: how people you invite are let into one project channel.")
     print("  member-overwrites  each guest gets their own permission on the project channel;")

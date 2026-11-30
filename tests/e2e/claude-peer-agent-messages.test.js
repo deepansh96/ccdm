@@ -583,8 +583,8 @@ test("peer refusal arrives as a notice naming beta-win @ win and not_accepted, p
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
   const fastTiming = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "200",
-    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: process.platform === "win32" ? "1500" : "400",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: process.platform === "win32" ? "200" : "50",
     CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "50",
   };
   await startRouter(workspaceA, { env: fastTiming });
@@ -647,7 +647,7 @@ test("peer refusal arrives as a notice naming beta-win @ win and not_accepted, p
   });
   assert.equal(accepted.exitCode, 0, accepted.stderr || accepted.stdout);
   // Wait past the 50 ms hot-reload debounce so B accepts the next request.
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  await new Promise((resolve) => setTimeout(resolve, process.platform === "win32" ? 800 : 250));
 
   updateState(workspaceA.stateDir, (state) => {
     state.fixtures.claude.toolScript = [
@@ -864,4 +864,176 @@ test("a Claude thread session sends to and receives from the other machine with 
   assert.equal(winInboundReply.from.thread_id, MAC_THREAD_ID);
   assert.equal(winInboundReply.from.thread_name, "fix-login");
   assert.equal(winInboundReply.from.machine, "mac");
+});
+
+function holdGatewayDown(workspace, botUserId) {
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    state.fixtures.discord.gatewayDown ||= {};
+    state.fixtures.discord.gatewayDown[botUserId] = true;
+  });
+}
+
+function wakeGateway(workspace, botUserId, event = "shardResume") {
+  let deliveredCountBefore = 0;
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
+    const discord = state.fixtures.discord;
+    deliveredCountBefore = (discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length;
+    if (discord.gatewayDown) delete discord.gatewayDown[botUserId];
+    const currentSeq = Number(discord.eventSeq) || 0;
+    discord.clientCursors ||= {};
+    discord.clientCursors[botUserId] = { injectedSinceSeq: currentSeq, botSinceSeq: currentSeq };
+    const nextSeq = currentSeq + 1;
+    discord.eventSeq = nextSeq;
+    discord.injectedGatewayEvents ||= [];
+    discord.injectedGatewayEvents.push({ event, targetUserId: botUserId, deliveredTo: [], seq: nextSeq });
+  });
+  return waitFor(
+    () => (readState(workspace.discordStateDir ?? workspace.stateDir).fixtures.discord.deliveredGatewayEvents ?? [])
+      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length > deliveredCountBefore,
+    () => `gateway ${event} delivered to ${botUserId}`,
+    15000,
+  );
+}
+
+test("Claude handles not_granted on sender, sleeping receiver, sleeping sender, and duplicate delivery across gateway resume", async () => {
+  const { workspaceA, workspaceB } = createPeerClaudeWorkspaces({
+    macAlphaTargets: ["win:beta-win"],
+    macAlphaAccepts: ["win:beta-win"],
+    winBetaTargets: ["mac:alpha"],
+    winBetaAccepts: ["mac:alpha"],
+  });
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  const baseMs = Date.parse("2026-11-30T11:00:00.000Z");
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockNowMs = baseMs;
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  await startClaudeChannel(workspaceA, "alpha");
+
+  // 1. Sleeping receiver: hold win's gateway down before Claude sends; also try an ungranted peer target.
+  holdGatewayDown(workspaceB, WIN_BOT_ID);
+
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.claude.toolScript = [
+      { name: "send_agent_request", arguments: { target: "win:ungranted-win", text: "Blocked by missing Grant" } },
+      { name: "send_agent_request", arguments: { target: "win:beta-win", text: "Queued in Peer Channel for sleeping win" } },
+    ];
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "claude-sweep-owner-1",
+    channelId: "alpha-channel",
+    content: "send ungranted and sleeping peer requests",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.claude.toolResults?.length ?? 0) >= 2,
+    () => `claude sweep tool results: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.claude.toolResults)}`,
+    15000,
+  );
+  updateState(workspaceA.stateDir, (state) => {
+    delete state.fixtures.claude.toolScript;
+  });
+
+  const [notGrantedRes, peerSendRes] = readState(workspaceA.stateDir).fixtures.claude.toolResults;
+  assert.equal(notGrantedRes.result.isError, true, JSON.stringify(notGrantedRes));
+  assert.match(notGrantedRes.result.content[0].text, /not_granted/);
+  assert.equal(peerSendRes.result.isError, undefined, JSON.stringify(peerSendRes));
+  const outReqId = /\b(req-[0-9a-f]{12})\b/.exec(peerSendRes.result.content[0].text)?.[1];
+  assert.ok(outReqId, peerSendRes.result.content[0].text);
+
+  // Wait for Peer Channel post from mac; nothing posted for win:ungranted-win; sleeping win has not received outReqId yet.
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(outReqId)),
+    () => "peer channel post for sleeping win",
+    15000,
+  );
+  const peerMessages = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+    .filter((m) => m.channelId === PEER_CHANNEL_ID);
+  assert.equal(peerMessages.some((m) => m.content.includes("ungranted-win")), false);
+  assert.equal(betaWin.events.some((e) => e.event === "agent_message" && e.request_id === outReqId), false);
+
+  // Wake win before expiry -> delivered once to beta-win.
+  await wakeGateway(workspaceB, WIN_BOT_ID, "shardResume");
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === outReqId),
+    () => `beta-win woke up and took ${outReqId}: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  // 2. Sleeping sender AND sleeping Claude receiver: hold mac's gateway down while win replies AND sends a new request.
+  holdGatewayDown(workspaceA, MAC_BOT_ID);
+
+  const replyRes = await betaWin.request("agent_reply", {
+    request_id: outReqId,
+    text: "Timely reply while Mac slept",
+    idempotency_key: "claude-sweep-reply-1",
+  });
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+
+  const inReqRes = await betaWin.request("agent_request", {
+    target: "mac:alpha",
+    text: "Inbound request while Mac slept",
+    idempotency_key: "claude-sweep-inreq-1",
+  });
+  assert.equal(inReqRes.ok, true, JSON.stringify(inReqRes));
+  const inReqId = inReqRes.result.request_id;
+
+  await waitFor(
+    () => {
+      const msgs = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+        .filter((m) => m.channelId === PEER_CHANNEL_ID);
+      return msgs.some((m) => m.content.includes(outReqId) && m.content.includes("Timely reply while Mac slept"))
+        && msgs.some((m) => m.content.includes(inReqId));
+    },
+    () => "win reply and request in Peer Channel",
+    15000,
+  );
+
+  // Wake mac -> Claude receives both the timely reply and the waiting inbound request once.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  await waitFor(
+    () => {
+      const notifs = readState(workspaceA.stateDir).fixtures.claude.channelNotifications ?? [];
+      return notifs.some((n) => n.meta.agent_message === "reply" && n.meta.request_id === outReqId)
+        && notifs.some((n) => n.meta.agent_message === "request" && n.meta.request_id === inReqId);
+    },
+    () => `claude woke up notifications: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.claude.channelNotifications)}`,
+    15000,
+  );
+
+  // 3. Duplicate safety: a second gateway resume re-reads the Peer Channel, followed by a later owner message.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+  injectDiscordMessage(workspaceA, {
+    id: "claude-sweep-owner-after-resume",
+    channelId: "alpha-channel",
+    content: "sentinel after second resume",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.claude.channelNotifications ?? [])
+      .some((n) => n.meta.message_id === "claude-sweep-owner-after-resume"),
+    () => "sentinel owner message delivered to Claude",
+    15000,
+  );
+
+  const allNotifs = readState(workspaceA.stateDir).fixtures.claude.channelNotifications ?? [];
+  const replyNotifs = allNotifs.filter((n) => n.meta.agent_message === "reply" && n.meta.request_id === outReqId);
+  const reqNotifs = allNotifs.filter((n) => n.meta.agent_message === "request" && n.meta.request_id === inReqId);
+  assert.equal(replyNotifs.length, 1, JSON.stringify(replyNotifs));
+  assert.equal(replyNotifs[0].content, "Timely reply while Mac slept");
+  assert.equal(replyNotifs[0].meta.user, "beta-win-codex @ win");
+  assert.equal(replyNotifs[0].meta.machine, "win");
+  assert.equal(reqNotifs.length, 1, JSON.stringify(reqNotifs));
+  assert.equal(reqNotifs[0].content, "Inbound request while Mac slept");
+  assert.equal(reqNotifs[0].meta.user, "beta-win-codex @ win");
+  assert.equal(reqNotifs[0].meta.machine, "win");
 });

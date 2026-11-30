@@ -1288,3 +1288,145 @@ test("owner documentation, scaffold, and reminder/thread docs cover Agent Messag
     );
   }
 });
+
+test("owner documentation, scaffold, registry template, and scenario matrix cover Peer Machine Agent Messages (#412)", () => {
+  const readmeLines = operatorReadme.split(/\r?\n/);
+
+  // 1. README Agent Messages section covers Peer Machines end to end for macOS and Windows.
+  const agentRange = sectionRange(readmeLines, "## Agent Messages");
+  assert.ok(agentRange, 'README.md has no "## Agent Messages" section');
+  const agentSection = readmeLines.slice(agentRange[0], agentRange[1]).join("\n");
+  for (const phrase of [
+    "Peer Machine",
+    "Peer Channel",
+    "Agent Message Grant",
+    "Agent Message Accept",
+    "<label>:<project>",
+    "<label>:<project>/<thread id>",
+    "<label>:<project>/<thread name>",
+    "alpha-claude @ mac",
+    "View Channel",
+    "Send Messages",
+    "Read Message History",
+    "Add Reactions",
+    "by hand",
+    "scripts/ccdm peer label",
+    "scripts/ccdm peer channel",
+    "scripts/ccdm peer add",
+    "scripts/ccdm peer remove",
+    "scripts/ccdm peer list",
+    "scripts\\ccdm peer label",
+    "scripts\\ccdm peer channel",
+    "scripts\\ccdm peer add",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
+    "scripts/ccdm agent-messages revoke",
+    "scripts\\ccdm agent-messages accept",
+    "📥",
+    "🚫",
+    "❓",
+    "🔀",
+    "💤",
+    "🔒",
+    "📏",
+    "🪜",
+    "⚠️",
+    "not_accepted",
+    "Discord timestamp",
+    "sleeping",
+    "@everyone",
+    "not seen",
+    "received",
+    "older Router",
+    "moved aside",
+  ]) {
+    assert.ok(agentSection.includes(phrase), `README.md Agent Messages section is missing "${phrase}"`);
+  }
+
+  // Refusal table includes not_accepted.
+  const refusalLines = agentSection.split(/\r?\n/).filter((line) => line.startsWith("| `not_accepted` |"));
+  assert.equal(refusalLines.length, 1, "README.md refusal table must have one row for `not_accepted`");
+
+  // 2. README Configuration reference covers machine.label, peers, peer_channel_id, and agent_message_accepts.
+  const configRange = sectionRange(readmeLines, "## Configuration reference");
+  assert.ok(configRange, 'README.md has no "## Configuration reference" section');
+  const configSection = readmeLines.slice(configRange[0], configRange[1]).join("\n");
+  for (const field of ["`machine`", "`peers`", "`peer_channel_id`", "`agent_message_accepts`"]) {
+    assert.ok(configSection.includes(field), `README.md Configuration reference is missing ${field}`);
+  }
+
+  // 3. README Windows section names scripts\ccdm peer and scripts\ccdm agent-messages accept.
+  const winSection = windowsSection().join("\n");
+  for (const phrase of [
+    "scripts\\ccdm peer label",
+    "scripts\\ccdm peer channel",
+    "scripts\\ccdm peer add",
+    "scripts\\ccdm peer list",
+    "scripts\\ccdm agent-messages accept",
+  ]) {
+    assert.ok(winSection.includes(phrase), `README.md Windows section is missing "${phrase}"`);
+  }
+
+  // 4. Scaffold files and registry.example.json match shipped Peer Machine behaviour.
+  const scaffoldChecks = {
+    ".mex/ROUTER.md": ["scripts/ccdm", "agent_message_accepts", "Peer Channel", "not_accepted"],
+    ".mex/context/architecture.md": ["scripts/router/peer-channel/", "Peer Channel", "ADR 0010"],
+    ".mex/context/discord-security.md": [
+      "Peer Channel", "bot_user_id", "agent_message_accepts", "by hand", "@everyone", "ADR 0010",
+    ],
+    ".mex/context/session-management.md": [
+      "machine.label", "peer_channel_id", "agent_message_accepts", "scripts/ccdm peer",
+    ],
+    ".mex/patterns/manage-agent-message-grants.md": [
+      "agent_message_accepts", "not_accepted", "from => to (accept)",
+    ],
+    ".mex/patterns/setup-peer-machines.md": [
+      "scripts/ccdm peer label", "scripts/ccdm peer channel", "scripts/ccdm peer add",
+      "View Channel", "Send Messages", "Read Message History", "Add Reactions", "@everyone",
+    ],
+    ".mex/patterns/root-commands.md": [
+      "scripts/ccdm peer label", "scripts/ccdm agent-messages accept", "by hand",
+    ],
+    "CLAUDE.md.example": [
+      "agent_message_targets", "agent_message_accepts", "peer_channel_id", "scripts/ccdm peer label",
+    ],
+  };
+  for (const [file, phrases] of Object.entries(scaffoldChecks)) {
+    const source = fs.readFileSync(file, "utf8");
+    for (const phrase of phrases) {
+      assert.ok(source.includes(phrase), `${file} is missing "${phrase}"`);
+    }
+  }
+
+  // 5. No document says a script creates the Peer Channel or sets/PATCHes its permissions.
+  const peerDocs = new Set([
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md.example",
+    "tests/e2e/README.md",
+    ...runbookFiles,
+  ]);
+  for (const file of peerDocs) {
+    const source = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(
+      source,
+      /(?:script|ccdm(?:\s+peer)?|router(?:\.js)?)\s+(?:creates?|sets?|patches?|grants?)\s+(?:the\s+)?Peer Channel(?:\s+permissions)?/i,
+      `${file} says a script creates the Peer Channel or sets its permissions`,
+    );
+  }
+
+  // 6. Scenario matrix maps every PRD #412 acceptance scenario to existing passing test file(s).
+  const matrixLines = matrix.split(/\r?\n/);
+  const peerAuditRange = sectionRange(matrixLines, "## Peer Agent Messages Acceptance Audit (#412)");
+  assert.ok(peerAuditRange, 'SCENARIO_MATRIX.md has no "## Peer Agent Messages Acceptance Audit (#412)" section');
+  const peerAuditRows = matrixLines.slice(peerAuditRange[0], peerAuditRange[1]).filter((line) => line.startsWith("| PAM-"));
+  assert.equal(peerAuditRows.length, 14, `expected 14 PRD #412 acceptance rows (PAM-1..PAM-14), found ${peerAuditRows.length}`);
+  for (const row of peerAuditRows) {
+    assert.match(row, /\| Covered \|/, `peer acceptance row is not Covered: ${row}`);
+    const testFiles = [...row.matchAll(/tests\/e2e\/[a-z0-9-]+\.test\.js/g)].map(([match]) => match);
+    assert.ok(testFiles.length > 0, `peer acceptance row names no test file: ${row}`);
+    for (const testFile of testFiles) {
+      assert.ok(fs.existsSync(testFile), `peer acceptance row names missing test file ${testFile}: ${row}`);
+    }
+  }
+});
