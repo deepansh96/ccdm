@@ -139,6 +139,23 @@ export function runRouterCli(workspace, args, options = {}) {
   return runNodeEntrypoint(workspace, "scripts/router.js", { args, env: routerEnv(workspace), ...options });
 }
 
+// Agent Message tests shrink a timeout minute with
+// CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS. On a loaded Windows runner a request
+// can expire before the Router delivers it (dropped by design), or before the
+// test has finished its setup, so there every test minute, and every wait or
+// window tied to it, is AGENT_TIME_FACTOR times longer. Elsewhere it is unchanged.
+export const AGENT_TIME_FACTOR = WIN32 ? 4 : 1;
+
+// Scales a plain duration in ms tied to the Agent Message test minute.
+export function agentScaledMs(ms) {
+  return ms * AGENT_TIME_FACTOR;
+}
+
+// The CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS value for a test minute of `ms`.
+export function agentMinuteMs(ms) {
+  return String(agentScaledMs(ms));
+}
+
 // `env` adds to the Router's environment (rate-limit bounds).
 export async function startRouter(workspace, { env: extraEnv = {}, waitForReady = true } = {}) {
   const env = routerEnv(workspace, extraEnv);

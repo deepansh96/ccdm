@@ -14,6 +14,7 @@ import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
   createPeerWorkspace,
+  agentMinuteMs,
   createRouterWorkspace,
   rawRouterSocket,
   routerEnv,
@@ -168,6 +169,8 @@ function spawnCodexBridge(context, { project, channelId, port, keyFile, extraEnv
     WS_PORT: String(port),
     CODEX_HOME: codexHome,
     CCDM_REMINDER_STATE_DIR: context.stateDir,
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspace.fixtureDir, "codex.exe") } : {}),
     ...extraEnv,
   });
   const child = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/codex-bridge.js")], {
@@ -228,7 +231,7 @@ test("Codex channel Agent Messages leave reminder state unchanged across request
   const context = codexReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   const demoKey = writeProjectKey(workspace, "demo", "demo-codex-key");
   const betaKey = writeProjectKey(workspace, "beta", "beta-codex-key");
@@ -410,7 +413,7 @@ test("Codex channel Agent Messages leave reminder state unchanged across request
   assert.deepEqual(eyesIn(workspace, "beta-channel"), []);
 
   // Notice-started turn (expired request) + text-reply fallback during an Agent Request turn:
-  // beta sends a 1-minute (500ms) request to demo; demo posts text-reply fallback without replying;
+  // beta sends a 1-minute (500 ms; 2 s on Windows) request to demo; demo posts text-reply fallback without replying;
   // request expires -> beta posts MCP reply during expiry notice turn. Neither records receipts or completions.
   injectDiscordMessage(workspace, { id: "beta-owner-2", channelId: "beta-channel", author: owner, content: "ping demo briefly" });
   await waitForFinishedTurns(demoBridge, 4, 15000, demoCodex);
@@ -622,7 +625,10 @@ test("owner steer into an agent-started Codex channel turn creates reminder cont
 });
 
 test("Codex Thread Conversations isolate Agent Messages from reminders, keep armed reminders recurring, and arm on owner steer", async () => {
-  const context = codexReminderWorkspace();
+  // The registry setting turns on the threads' text-reply fallback: on Windows a
+  // thread starts under ccdm-host, which does not pass on the supervisor's
+  // CODEX_BRIDGE_TEXT_REPLY_FALLBACK.
+  const context = codexReminderWorkspace({ demo: { text_reply_fallback: true } });
   const { workspace } = context;
   const portA = 29610;
   const portB = 29611;
@@ -711,7 +717,7 @@ test("Codex Thread Conversations isolate Agent Messages from reminders, keep arm
   });
 
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   if (WIN) await startThreadHost(workspace);
   await startThreadSupervisor(workspace, {

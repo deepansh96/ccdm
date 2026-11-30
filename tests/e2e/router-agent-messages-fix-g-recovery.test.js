@@ -19,6 +19,7 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  agentMinuteMs,
   createRouterWorkspace,
   killRouter,
   routerRegistry,
@@ -142,7 +143,7 @@ test("G1: Router killed right after expiry (between ⚠️ marks, before notice 
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "350" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(350) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -151,7 +152,7 @@ test("G1: Router killed right after expiry (between ⚠️ marks, before notice 
   const sent = await demo1.request("agent_request", {
     target: "beta",
     text: "Expire before notice is delivered",
-    timeout_minutes: 2, // 700ms
+    timeout_minutes: 2, // 700 ms; 2.8 s on Windows
     idempotency_key: "fixg-g1-req-1",
   });
   assert.equal(sent.ok, true, JSON.stringify(sent));
@@ -462,7 +463,7 @@ test("G1: failed best-effort delivery append during expiry still delivers live a
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "300" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(300) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
   const ledgerFile = path.join(workspace.routerStateDir, "agent-messages.jsonl");
   registerTeardownCallback(() => {
@@ -475,7 +476,7 @@ test("G1: failed best-effort delivery append during expiry still delivers live a
   const sent = await demo1.request("agent_request", {
     target: "beta",
     text: "Expiry notice survives failed delivery append",
-    timeout_minutes: 2, // 600ms
+    timeout_minutes: 2, // 600 ms; 2.4 s on Windows
     idempotency_key: "fixg-g1-del-fail-1",
   });
   assert.equal(sent.ok, true, JSON.stringify(sent));

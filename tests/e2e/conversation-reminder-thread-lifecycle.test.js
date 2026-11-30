@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { injectDiscordMessage, injectDiscordReaction, startFakeCodexServer } from "./support/bridge.js";
-import { OWNER_ID, routerWithWebhooks, waitFor } from "./support/router.js";
+import { OWNER_ID, agentMinuteMs, routerWithWebhooks, waitFor } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 import { startThreadSupervisor, supervisorEnv } from "./support/thread-supervisor.js";
@@ -245,7 +245,7 @@ test("Agent Messages in Claude Thread Conversations never arm, acknowledge, or r
   const context = threadReminderWorkspace("claude", { agent_message_targets: ["demo"] });
   const { workspace } = context;
   const stop = await threadReminders(context, {
-    routerOptions: { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" } },
+    routerOptions: { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) } },
   });
 
   // Boot THREAD_B with an owner message and leave it open-paused (no reply),

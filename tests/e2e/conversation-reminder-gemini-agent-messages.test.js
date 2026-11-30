@@ -10,6 +10,7 @@ import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
   createPeerWorkspace,
+  agentMinuteMs,
   createRouterWorkspace,
   rawRouterSocket,
   routerEnv,
@@ -248,7 +249,7 @@ test("Gemini channel Agent Messages leave reminder state unchanged across reques
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   writeProjectKey(workspace, "demo", "demo-gemini-key");
   writeProjectKey(workspace, "beta", "beta-gemini-key");
@@ -583,11 +584,13 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   if (WIN) await startThreadHost(workspace);
 
-  const threadAgyDir = path.join(workspace.tmpRoot, "agy-thread-a");
+  // On Windows a thread starts under ccdm-host, which passes on CCDM_AGY_BIN but
+  // not CCDM_FAKE_AGY_DIR, so the threads' fake agy falls back to the state dir.
+  const threadAgyDir = WIN ? workspace.stateDir : path.join(workspace.tmpRoot, "agy-thread-a");
   const betaAgyDir = path.join(workspace.tmpRoot, "agy-beta-thread");
   const releaseThreadHeldReq = path.join(workspace.tmpRoot, "release-thread-held-req");
 
