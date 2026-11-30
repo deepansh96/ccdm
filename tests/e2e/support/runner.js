@@ -7,7 +7,14 @@ import path from "node:path";
 import { assertIsolatedPath, buildCommandDiagnostics } from "./diagnostics.js";
 import { fixtureLauncher, gitBashTool, hookShell, interpreterFor, PYTHON, withoutGitBashTmpWarning } from "./platform.js";
 import { readState, recordCommandInvocation, writeState } from "./state.js";
-import { createWorkspaceJob, registerTeardownCallback, workspaceOwnsPid } from "./teardown.js";
+import {
+  createWorkspaceJob,
+  registerTeardownCallback,
+  registerWorkspaceRoot,
+  workspaceLivePids,
+  workspaceOwnsPid,
+  writeTeardownLog,
+} from "./teardown.js";
 import { retireStateDir } from "./state.js";
 
 // Deadlines are upper bounds that a passing test never waits out, so they
@@ -1797,6 +1804,59 @@ async function terminateProcessGroup(pid, timeoutMs = 5000, { leaderExited = fal
   await waitForProcessGroupExit(pid, 1000);
 }
 
+async function terminateSinglePid(pid, timeoutMs = 5000) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + scaledTimeout(timeoutMs);
+  while (Date.now() < deadline && alive()) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (!alive()) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
+function terminateProcessGroupSync(pid, { leaderExited = false } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    if (!leaderExited) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Already gone.
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Group may already be gone.
+  }
+  if (!leaderExited) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Process may already be gone.
+    }
+  }
+}
+
 // A handle the harness holds needs no marker check while the process lives.
 // On Windows an exited child's PID can already belong to something else.
 async function stopHeldChild(child) {
@@ -1814,6 +1874,20 @@ async function stopHeldChild(child) {
     });
     child.kill();
   });
+}
+
+function stopHeldChildSync(child) {
+  const exited = child.exitCode !== null || child.signalCode !== null;
+  if (process.platform !== "win32") {
+    terminateProcessGroupSync(child.pid, { leaderExited: exited });
+    return;
+  }
+  if (exited || !Number.isInteger(child.pid)) return;
+  try {
+    child.kill();
+  } catch {
+    // Already gone.
+  }
 }
 
 // Node's os.homedir() reads USERPROFILE on Windows and os.tmpdir() reads TEMP/TMP;
@@ -1874,8 +1948,55 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
 
   // Registered before anything exists, so a throw below leaves nothing behind after cleanup().
   let tmpRoot;
+  let realTmpRoot = null;
   let stateDir;
   let workspaceJob;
+  const sweepWorkspaceProcessesAsync = async () => {
+    for (const row of workspaceLivePids(tmpRoot, realTmpRoot)) {
+      if (row.pgid === row.pid) {
+        await terminateProcessGroup(row.pid, 5000);
+      } else {
+        await terminateSinglePid(row.pid, 5000);
+      }
+    }
+  };
+  const teardownWorkspaceSync = () => {
+    if (tmpRoot === undefined) return;
+    workspaceJob?.terminateSync();
+    try {
+      const state = readState(stateDir);
+      for (const row of state.fixtures.processes ?? []) {
+        if (WIN && Number.isInteger(row?.pid) && !processGroupExists(row.pid)) continue;
+        if (row?.owned === true && row.ownerStateDir === stateDir && Number.isInteger(row.pid)
+            && workspaceOwnsPid(row.pid, tmpRoot)) {
+          terminateProcessGroupSync(row.pid);
+        }
+      }
+    } catch {
+      // Workspace removal should still proceed if fixture cleanup cannot read state.
+    }
+    if (!WIN) {
+      for (const row of workspaceLivePids(tmpRoot, realTmpRoot)) {
+        if (row.pgid === row.pid) {
+          terminateProcessGroupSync(row.pid);
+        } else {
+          try {
+            process.kill(row.pid, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    }
+    if (process.env.CCDM_E2E_KEEP_FAILED !== "1") {
+      retireStateDir(stateDir);
+      try {
+        fs.rmSync(tmpRoot, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Best-effort synchronous removal on process exit.
+      }
+    }
+  };
   registerTeardownCallback(async () => {
     if (tmpRoot === undefined) return;
     const stopping = workspaceJob?.stop();
@@ -1893,15 +2014,32 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
     } catch {
       // Workspace removal should still proceed if fixture cleanup cannot read state.
     }
+    if (!WIN) {
+      await sweepWorkspaceProcessesAsync();
+    }
     // With CCDM_E2E_KEEP_FAILED=1 the runner decides, once it knows the file's result.
     if (process.env.CCDM_E2E_KEEP_FAILED !== "1") {
       // From here a child that ends late has nowhere to record itself.
       retireStateDir(stateDir);
       await removeWorkspaceRoot(tmpRoot);
+      if (fs.existsSync(tmpRoot)) {
+        writeTeardownLog(`ccdm-e2e-teardown workspace still exists after cleanup: ${tmpRoot}\n`);
+      }
     }
-  });
+    if (!WIN) {
+      for (const survivor of workspaceLivePids(tmpRoot, realTmpRoot)) {
+        writeTeardownLog(`ccdm-e2e-teardown live process after cleanup: pid ${survivor.pid} (${tmpRoot})\n`);
+      }
+    }
+  }, teardownWorkspaceSync);
 
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccdm-e2e-"));
+  registerWorkspaceRoot(tmpRoot);
+  try {
+    realTmpRoot = fs.realpathSync(tmpRoot);
+  } catch {
+    realTmpRoot = null;
+  }
   // tests/run-e2e.mjs reads this line to remove workspaces a killed file left behind.
   process.stderr.write(`ccdm-e2e-workspace ${tmpRoot}\n`);
   stateDir = path.join(tmpRoot, "state");
@@ -1963,7 +2101,7 @@ function runProcess(workspace, command, args, options = {}) {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
-  registerTeardownCallback(() => stopHeldChild(child));
+  registerTeardownCallback(() => stopHeldChild(child), () => stopHeldChildSync(child));
   if (options.input) {
     child.stdin.end(options.input);
   } else {
