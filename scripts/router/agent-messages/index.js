@@ -324,8 +324,8 @@ function createAgentMessages({
   }
 
   function whenGatewayReady(fn) {
-    if (!context.gatewayReady) return;
-    context.gatewayReady.then(() => {
+    if (!context.gatewayReady) return null;
+    return context.gatewayReady.then(() => {
       if (closed) return;
       return fn();
     }).catch(error => log?.(`agent_message_gateway_retry_failed error=${error.message}`));
@@ -2746,6 +2746,14 @@ function createAgentMessages({
     if (exchange.from?.machine) {
       await withExchangeLock(exchange, async () => {
         if (closed || exchange.state !== "replied" || !exchange.reply_info) return;
+        if (
+          exchange.reply_sender_post_done
+          && exchange.peer_reply_post_done
+          && (!exchange.reply_sender_post || exchange.reply_sender_post_linked_url)
+          && (!exchange.receiver_post || exchange.marks.has(`receiver:${MARK_REPLIED}`))
+        ) {
+          return;
+        }
         const currentTable = getTable?.() ?? table;
         const replierRoute = routeForConversation(currentTable, from, exchange.to_channel_id);
         await finishOutboundPeerReply(exchange, {
@@ -2790,7 +2798,8 @@ function createAgentMessages({
 
   async function recoverReplyPublish(exchange) {
     if (!(await waitForGatewayReady(recoveryReadyWaitMs()))) {
-      whenGatewayReady(() => runRecoveredReplyPublish(exchange));
+      const deferred = whenGatewayReady(() => runRecoveredReplyPublish(exchange));
+      if (deferred) exchange.replyReady = deferred;
       return;
     }
     await runRecoveredReplyPublish(exchange);
@@ -3119,6 +3128,35 @@ function createAgentMessages({
       const settledAfterRecovery = lookupIdempotency(cacheKey, Date.now());
       if (settledAfterRecovery) return replayIdempotency(settledAfterRecovery);
       return withExchangeLock(exchange, async () => {
+        const settledInLock = lookupIdempotency(cacheKey, Date.now());
+        if (settledInLock) return replayIdempotency(settledInLock);
+        if (
+          exchange.state === "replied"
+          && exchange.from?.machine
+          && exchange.reply_info
+          && sameConversation(exchange.reply_info.from, from)
+          && exchange.reply_info.from_launch === fromLaunch
+          && exchange.reply_info.idempotency_key === args.idempotency_key
+          && Date.now() - (exchange.reply_info.at_ms ?? Date.parse(exchange.reply_info.ts)) < IDEMPOTENCY_TTL_MS
+        ) {
+          const replierRoute = routeForConversation(ctx.table, exchange.reply_info.from, exchange.to_channel_id)
+            ?? ctx.session.route;
+          const outcome = await finishOutboundPeerReply(exchange, {
+            table: ctx.table,
+            guildId: ctx.table.guildId,
+            replierRoute,
+            from: exchange.reply_info.from,
+            replyText: exchange.reply_info.text,
+            ts: exchange.reply_info.ts,
+            contextPct: exchange.reply_info.contextPct,
+            fromLaunch,
+            idempotencyKey: args.idempotency_key,
+          });
+          if (!outcome.ok) {
+            throw new OpError(outcome.code ?? "request_failed", outcome.message ?? `request ${args.request_id} failed`);
+          }
+          return outcome.result;
+        }
         if (exchange.state === "open" && exchange.pending_fail_reason) {
           const reason = exchange.pending_fail_reason;
           try {

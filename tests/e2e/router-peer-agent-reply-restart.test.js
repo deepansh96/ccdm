@@ -1517,3 +1517,199 @@ test("gateway resume during recovery and Router restart during catch-up add no s
     assert.equal(statusB.agent_messages.open_requests.length, 0);
   }
 });
+
+test("a same-key agent_reply retry after B restarts returns the original result even when recovery or gateway login exceeds the ready wait, while a different key gets already_replied", async () => {
+  // Part A: recovery holds the exchange lock longer than CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    await startRouter(workspaceA);
+    let routerB = await startRouter(workspaceB);
+
+    const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin1 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const { requestId } = await sendAndDeliverPeerRequest(workspaceA, workspaceB, alpha, betaWin1, {
+      idempotencyKey: "n4-slow-recovery-req",
+    });
+
+    const peerPostPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages`;
+    holdDiscordPath(workspaceB, { method: "POST", apiPath: peerPostPath });
+    const replyLiteral = "Reply whose recovery outlasts ready wait";
+    betaWin1.send({
+      type: "request",
+      id: "reply-n4-a",
+      op: "agent_reply",
+      args: {
+        request_id: requestId,
+        text: replyLiteral,
+        idempotency_key: "n4-slow-recovery-idem",
+      },
+    });
+    await waitForHoldHit(workspaceB, peerPostPath);
+
+    await betaWin1.close();
+    killRouter(routerB);
+    await routerB.closed;
+
+    // Hold the Peer Channel POST for 350 ms on restart while ready wait is 50 ms so
+    // waitForReplyReady times out while recovery still holds the exchange lock.
+    holdDiscordPath(workspaceB, { method: "POST", apiPath: peerPostPath, retryAfter: 0.35, count: 1 });
+    routerB = await startRouter(workspaceB, {
+      env: { CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS: "50" },
+    });
+    await waitForHoldHit(workspaceB, peerPostPath);
+
+    const betaWin2 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+    const retried = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n4-slow-recovery-idem",
+    }, 10000);
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.result.request_id, requestId);
+    assert.equal(retried.result.peer, true);
+    assert.equal(retried.result.machine, "mac");
+    assert.equal(retried.result.delivered_to_live_session, null);
+
+    // Repeating with the same key still returns the original success (no sticky already_replied).
+    const retriedAgain = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n4-slow-recovery-idem",
+    });
+    assert.equal(retriedAgain.ok, true, JSON.stringify(retriedAgain));
+    assert.equal(retriedAgain.result.request_id, requestId);
+
+    // A different key on the already-answered request still gets already_replied.
+    const diffKey = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: "Different reply key",
+      idempotency_key: "n4-slow-recovery-other-key",
+    });
+    assert.equal(diffKey.ok, false, JSON.stringify(diffKey));
+    assert.equal(diffKey.error.code, "already_replied");
+
+    // Restart B again and confirm no sticky already_replied refusal was journalled under the original key.
+    await betaWin2.close();
+    routerB = await crashAndRestartRouter(workspaceB, routerB);
+    const betaWin3 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+    const retriedAfterSecondRestart = await betaWin3.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n4-slow-recovery-idem",
+    });
+    assert.equal(retriedAfterSecondRestart.ok, true, JSON.stringify(retriedAfterSecondRestart));
+    assert.equal(retriedAfterSecondRestart.result.request_id, requestId);
+
+    const replyOnA = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+      () => `alpha reply event: ${JSON.stringify(alpha.events)}`,
+    );
+    assert.equal(replyOnA.text, replyLiteral);
+    await fenceOwnerMessage(workspaceA, alpha, "alpha-channel", "fence-n4-a");
+    assert.equal(
+      (discordState(workspaceA).messages ?? []).filter(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      ).length,
+      1,
+    );
+    assert.equal(alpha.events.filter((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId).length, 1);
+
+    await alpha.close();
+    await betaWin3.close();
+    await assertLedgerOk(workspaceB);
+  }
+
+  // Part B: gateway login itself takes longer than CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS
+  // and the same-key retry arrives before gateway login finishes.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    await startRouter(workspaceA);
+    let routerB = await startRouter(workspaceB);
+
+    const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin1 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const { requestId } = await sendAndDeliverPeerRequest(workspaceA, workspaceB, alpha, betaWin1, {
+      idempotencyKey: "n4-slow-login-req",
+    });
+
+    const peerPostPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages`;
+    holdDiscordPath(workspaceB, { method: "POST", apiPath: peerPostPath });
+    const replyLiteral = "Reply while gateway login is slow";
+    betaWin1.send({
+      type: "request",
+      id: "reply-n4-b",
+      op: "agent_reply",
+      args: {
+        request_id: requestId,
+        text: replyLiteral,
+        idempotency_key: "n4-slow-login-idem",
+      },
+    });
+    await waitForHoldHit(workspaceB, peerPostPath);
+
+    await betaWin1.close();
+    killRouter(routerB);
+    await routerB.closed;
+    clearDiscordHolds(workspaceB);
+
+    // Delay gateway ready by 500 ms while ready wait is 50 ms, and start B without waiting for ready.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.readyDelayMs = 500;
+    });
+    routerB = await startRouter(workspaceB, {
+      waitForReady: false,
+      env: { CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS: "50" },
+    });
+
+    const betaWin2 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+    const retried = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: replyLiteral,
+      idempotency_key: "n4-slow-login-idem",
+    }, 10000);
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.result.request_id, requestId);
+    assert.equal(retried.result.peer, true);
+    assert.equal(retried.result.machine, "mac");
+
+    await routerB.waitForOutput(/router ready/);
+
+    const diffKey = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: "Different reply key after slow login",
+      idempotency_key: "n4-slow-login-other-key",
+    });
+    assert.equal(diffKey.ok, false, JSON.stringify(diffKey));
+    assert.equal(diffKey.error.code, "already_replied");
+
+    const replyOnA = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+      () => `alpha reply event after slow login: ${JSON.stringify(alpha.events)}`,
+    );
+    assert.equal(replyOnA.text, replyLiteral);
+    await fenceOwnerMessage(workspaceA, alpha, "alpha-channel", "fence-n4-b");
+    assert.equal(
+      (discordState(workspaceA).messages ?? []).filter(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      ).length,
+      1,
+    );
+    assert.equal(alpha.events.filter((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId).length, 1);
+
+    await alpha.close();
+    await betaWin2.close();
+    await assertLedgerOk(workspaceB);
+  }
+});
