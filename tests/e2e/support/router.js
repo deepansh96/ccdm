@@ -140,7 +140,7 @@ export function runRouterCli(workspace, args, options = {}) {
 }
 
 // `env` adds to the Router's environment (rate-limit bounds).
-export async function startRouter(workspace, { env: extraEnv = {} } = {}) {
+export async function startRouter(workspace, { env: extraEnv = {}, waitForReady = true } = {}) {
   const env = routerEnv(workspace, extraEnv);
   const command = [process.execPath, path.join(workspace.repoDir, "scripts/router.js"), "serve"];
   const child = spawn(command[0], command.slice(1), {
@@ -152,7 +152,18 @@ export async function startRouter(workspace, { env: extraEnv = {} } = {}) {
   });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, detached: true, env }, workspace);
   registerTeardownCallback(() => running.stop());
-  await running.waitForOutput(/router ready/);
+  if (waitForReady) {
+    await running.waitForOutput(/router ready/);
+  } else {
+    await waitFor(
+      async () => {
+        const res = await runRouterCli(workspace, ["status", "--json"]);
+        return res.exitCode === 0 ? res : null;
+      },
+      () => `router socket listening:\n${running.stdout}\n${running.stderr}`,
+      10000,
+    );
+  }
   return running;
 }
 

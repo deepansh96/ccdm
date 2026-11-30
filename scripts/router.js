@@ -330,6 +330,15 @@ async function status(json = false) {
       const ignored = peer.ignored ? " ignored (own bot)" : "";
       console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
     }
+    if (result.peer.channel_id && result.peer.channel_exists === false) {
+      console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
+    }
+    if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
+      console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
+    }
+    if (result.peer.channel_id && result.peer.everyone_can_view === true) {
+      console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+    }
   }
 }
 

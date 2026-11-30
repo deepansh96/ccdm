@@ -12,6 +12,9 @@ const THREAD_PERMISSIONS = ["CreatePublicThreads", "SendMessagesInThreads", "Man
 // Useful but optional: the guild's View Audit Log lets the supervisor log who
 // archived a thread it reopens.
 const OPTIONAL_THREAD_PERMISSIONS = ["ViewAuditLog"];
+// What root needs in the hand-made Peer Channel to send, read and mark
+// cross-machine Agent Messages.
+const PEER_CHANNEL_PERMISSIONS = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AddReactions"];
 
 // How many projects' channels `status` checks at once.
 const STATUS_CONCURRENCY = 8;
@@ -20,21 +23,40 @@ const STATUS_CONCURRENCY = 8;
 // permissions there; `unknown` before the gateway is ready.
 async function channelView(ctx, channelId) {
   const client = ctx.discord?.client;
-  if (!client?.user) return { unknown: true, gone: false, permissions: null };
+  if (ctx.gateway?.state !== "ready" || !client?.user) {
+    return { unknown: true, gone: false, permissions: null, everyonePermissions: null };
+  }
   let channel = null;
   try {
     channel = await client.channels.fetch(channelId);
   } catch (error) {
     // Unknown Channel: the registry names a channel Discord no longer has.
-    if (error?.status === 404) return { unknown: false, gone: true, permissions: null };
+    if (error?.status === 404) {
+      return { unknown: false, gone: true, permissions: null, everyonePermissions: null };
+    }
+    // Missing Access: the channel exists, but root lacks access to inspect it.
+    if (error?.status === 403) {
+      return { unknown: false, gone: false, permissions: null, everyonePermissions: null };
+    }
+    return { unknown: true, gone: false, permissions: null, everyonePermissions: null };
+  }
+  if (!channel) {
+    return { unknown: true, gone: false, permissions: null, everyonePermissions: null };
   }
   let permissions = null;
+  let everyonePermissions = null;
   try {
-    permissions = channel?.permissionsFor?.(client.user) ?? null;
+    permissions = channel.permissionsFor?.(client.user) ?? null;
   } catch {
     // A partially cached guild cannot resolve permissions: report them all missing.
   }
-  return { unknown: false, gone: false, permissions };
+  try {
+    const everyone = channel.guild?.roles?.everyone;
+    everyonePermissions = everyone ? (channel.permissionsFor?.(everyone) ?? null) : null;
+  } catch {
+    // A partially cached guild cannot resolve @everyone permissions: report unknown.
+  }
+  return { unknown: false, gone: false, permissions, everyonePermissions };
 }
 
 // The flags root lacks in a channel view, or null when unknown.
@@ -84,24 +106,43 @@ async function projectStatus(ctx, route) {
   };
 }
 
-function peerStatus(ctx) {
+async function peerStatus(ctx) {
   const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
   const peers = [...(ctx.table.peers?.values() ?? [])].map(peer => ({
     label: peer.label,
     bot_user_id: peer.bot_user_id,
     ignored: Boolean(ownBotId && peer.bot_user_id === ownBotId),
   }));
+  const channelId = ctx.table.peerChannelId ?? null;
+  let channelExists = null;
+  let missingPeerPermissions = null;
+  let everyoneCanView = null;
+  if (channelId) {
+    const view = await channelView(ctx, channelId);
+    if (!view.unknown) {
+      channelExists = !view.gone;
+      if (channelExists) {
+        missingPeerPermissions = missingIn(view, PEER_CHANNEL_PERMISSIONS);
+        everyoneCanView = view.everyonePermissions ? Boolean(view.everyonePermissions.has("ViewChannel")) : null;
+      }
+    }
+  }
   return {
     label: ctx.table.machineLabel ?? null,
-    channel_id: ctx.table.peerChannelId ?? null,
+    channel_id: channelId,
+    channel_exists: channelExists,
+    missing_permissions: missingPeerPermissions,
+    everyone_can_view: everyoneCanView,
     peers,
     last_catch_up_at: ctx.peerChannel?.lastCatchUpAt?.() ?? null,
   };
 }
 
 async function status(ctx, args = {}) {
-  const projects = await mapLimited([...ctx.table.projects.values()], STATUS_CONCURRENCY,
-    route => projectStatus(ctx, route));
+  const [projects, peer] = await Promise.all([
+    mapLimited([...ctx.table.projects.values()], STATUS_CONCURRENCY, route => projectStatus(ctx, route)),
+    peerStatus(ctx),
+  ]);
   const supervisor = ctx.supervisor?.();
   return {
     gateway: ctx.gateway.state,
@@ -118,7 +159,7 @@ async function status(ctx, args = {}) {
     projects,
     scope_violations: ctx.violations(),
     agent_messages: ctx.agentMessages.status(),
-    peer: peerStatus(ctx),
+    peer,
     ...(args.project === undefined ? {} : { target: await target(ctx, String(args.project)) }),
   };
 }

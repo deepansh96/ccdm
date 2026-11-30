@@ -44,22 +44,43 @@ function fixtureChannel(id, overrides = {}) {
   const discord = readState().fixtures?.discord ?? {};
   const raw = { ...(discord.channels ?? []).find(channel => channel.id === id),
     ...discord.threads?.[id], ...overrides };
+  const guildId = raw.guildId ?? raw.guild_id ?? "guild-id";
   return {
     type: raw.type ?? 0,
+    guildId,
+    guild: {
+      id: guildId,
+      roles: {
+        everyone: { id: guildId, name: "@everyone" },
+      },
+    },
     parentId: raw.parentId ?? raw.parent_id ?? null,
     isThread() { return [10, 11, 12].includes(this.type); },
     ...([10, 11, 12].includes(raw.type) ? fixtureThread({ ...raw, id }) : {}),
     id,
     name: raw.name ?? `channel-${id}`,
     permissionsFor(member) {
-      const discord = readState().fixtures?.discord || {};
-      if (discord.guildUnavailable) {
+      const current = readState().fixtures?.discord || {};
+      if (current.guildUnavailable) {
         // Mirrors discord.js when the guild's roles are not cached.
         throw new TypeError("Cannot read properties of undefined (reading 'permissions')");
       }
       const userId = typeof member === "string" ? member : member?.id;
+      const denied = [
+        ...(current.permissionDenials?.[userId] || []),
+        ...(current.channelPermissionDenials?.[id]?.[userId] || []),
+      ];
+      if (userId === guildId) {
+        const canView = (current.everyoneCanViewChannels || []).includes(id) || Boolean(raw.everyoneCanView);
+        return {
+          has(permission) {
+            if (permission === "ViewChannel") return canView && !denied.includes(permission);
+            return !denied.includes(permission);
+          },
+        };
+      }
       return { has(permission) {
-        return !(readState().fixtures?.discord?.permissionDenials?.[userId] || []).includes(permission);
+        return !denied.includes(permission);
       } };
     },
     async send(content) {

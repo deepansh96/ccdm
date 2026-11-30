@@ -122,6 +122,9 @@ test("scripts/ccdm --help lists peer and its five verbs; label, channel, and add
   assert.deepEqual(statusJson.peer, {
     label: "mac",
     channel_id: "2345678901",
+    channel_exists: true,
+    missing_permissions: [],
+    everyone_can_view: false,
     peers: [{ label: "win", bot_user_id: "1234567890", ignored: false }],
     last_catch_up_at: null,
   });
