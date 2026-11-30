@@ -39,6 +39,7 @@ const DEFAULT_TIMEOUT_MINUTES = 30;
 const MAX_TIMEOUT_MINUTES = 120;
 const DEFAULT_MINUTE_MS = 60000;
 const DEFAULT_PEER_EXPIRY_GUARD_MS = 5000;
+const DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_PEER_SETTLE_DELAY_MS = 45000;
 const DEFAULT_RATE_WINDOW_MS = 3600000;
 const DEFAULT_RECOVERY_READY_WAIT_MS = 2000;
@@ -100,6 +101,14 @@ function peerExpiryGuardMs(env = process.env) {
   const value = Number(raw);
   if (raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0) return value;
   return Math.min(DEFAULT_PEER_EXPIRY_GUARD_MS, Math.round(minuteMs(env) / 12));
+}
+
+function peerExpiryRetryWindowMs(env = process.env) {
+  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS;
+  const value = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0
+    ? value
+    : DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS;
 }
 
 function peerSettleDelayMs(env = process.env) {
@@ -981,13 +990,14 @@ function createAgentMessages({
     });
   }
 
-  async function transitionToExpired(exchange, { bestEffort = false } = {}) {
+  async function transitionToExpired(exchange, { bestEffort = false, reason = null } = {}) {
     clearExpiry(exchange);
     const isInboundPeer = Boolean(exchange.from?.machine);
     const expiredDeliveryId = isInboundPeer ? null : mintId("del");
     const fields = {
       type: "expired",
       request_id: exchange.request_id,
+      ...(reason ? { reason } : {}),
       ...(expiredDeliveryId ? { delivery_id: expiredDeliveryId } : {}),
     };
     let record;
@@ -1011,9 +1021,12 @@ function createAgentMessages({
     }
     clearFailRetry(exchange);
     exchange.state = "expired";
+    exchange.expired_reason = reason ?? null;
     exchange.expired_delivery_id = expiredDeliveryId;
     exchange.expired_at_ms = Date.parse(record.at);
-    log?.(`agent_request_expired id=${exchange.request_id}`);
+    log?.(reason
+      ? `agent_request_expired id=${exchange.request_id} reason=${reason}`
+      : `agent_request_expired id=${exchange.request_id}`);
     return true;
   }
 
@@ -1024,11 +1037,12 @@ function createAgentMessages({
     try {
       await waitForPostReady(exchange, recoveryReadyWaitMs());
       if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
+      let expiryReason = null;
       if (exchange.to?.machine && exchange.peer_post_parts[0]?.message_id) {
         const table = getTable?.() ?? null;
         const peer = table?.peers?.get(exchange.to.machine) ?? null;
         if (exchange.peer_channel_id && peer?.bot_user_id) {
-          let readResult = { ok: false };
+          let readResult = { ok: false, conclusive: false, failureDetail: "pre-expiry Peer Channel read failed" };
           try {
             readResult = await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
               channelId: exchange.peer_channel_id,
@@ -1040,12 +1054,24 @@ function createAgentMessages({
             }));
           } catch (error) {
             log?.(`peer_pre_expiry_read_failed id=${exchange.request_id} error=${error.message}`);
-            readResult = { ok: false };
+            readResult = { ok: false, conclusive: false, failureDetail: error.message };
           }
           if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
           if (!readResult?.ok) {
-            scheduleExpiry(exchange, expiryRetryDelayMs(), { retry: true });
-            return;
+            const retryDeadlineMs = Math.max(
+              exchange.expires_at_ms + 1,
+              exchange.expires_at_ms + peerExpiryRetryWindowMs(),
+            );
+            const nowMs = exchangeNowMs(exchange);
+            if (nowMs < retryDeadlineMs) {
+              const delayMs = Math.min(expiryRetryDelayMs(), (retryDeadlineMs - nowMs) + 1);
+              scheduleExpiry(exchange, delayMs, { retry: true });
+              return;
+            }
+            const detail = readResult?.failureDetail || "Peer Channel read failed";
+            expiryReason = `Peer Channel pre-expiry read retry window elapsed (${detail})`;
+          } else if (readResult?.reason) {
+            expiryReason = readResult.reason;
           }
         }
         if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
@@ -1056,7 +1082,7 @@ function createAgentMessages({
       }
       const expired = await withExchangeLock(exchange, async () => {
         if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return false;
-        return transitionToExpired(exchange, { bestEffort: true });
+        return transitionToExpired(exchange, { bestEffort: true, reason: expiryReason });
       });
       if (!expired) return;
       await withDeadline(null, () => notifyExpired(exchange));
@@ -2070,6 +2096,7 @@ function createAgentMessages({
       reply_receiver_post_chunks: [],
       reply_receiver_post_done: false,
       expired_delivery_id: null,
+      expired_reason: null,
       expired_at_ms: null,
       pending_fail_reason: null,
       fail_reason: null,
@@ -3126,6 +3153,7 @@ function createAgentMessages({
           reply_receiver_post_chunks: [],
           reply_receiver_post_done: false,
           expired_delivery_id: null,
+          expired_reason: null,
           expired_at_ms: null,
           pending_fail_reason: null,
           fail_reason: null,
@@ -3535,6 +3563,7 @@ function createAgentMessages({
             reply_receiver_post_chunks: [],
             reply_receiver_post_done: false,
             expired_delivery_id: null,
+            expired_reason: null,
             expired_at_ms: null,
             pending_fail_reason: null,
             fail_reason: null,
@@ -3743,6 +3772,7 @@ function createAgentMessages({
           const exchange = exchanges.get(record.request_id);
           if (exchange) {
             exchange.state = "expired";
+            exchange.expired_reason = record.reason ?? null;
             exchange.expired_delivery_id = record.delivery_id ?? null;
             exchange.expired_at_ms = atMs;
           }

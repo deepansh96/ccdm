@@ -738,6 +738,8 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if exchange is not None:
                 exchange["outcome"] = "expired"
                 exchange["ended_at"] = record["at"]
+                if isinstance(record.get("reason"), str) and record["reason"]:
+                    exchange["_reason"] = record["reason"]
         elif rec_type == "failed":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:

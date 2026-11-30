@@ -99,6 +99,7 @@ function validateRecord(record) {
     case "expired":
       if (!isNonEmptyString(record.request_id)) return "expired missing request_id";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "expired invalid delivery_id";
+      if (record.reason !== undefined && !isNonEmptyString(record.reason)) return "expired invalid reason";
       return null;
     case "failed":
       if (!isNonEmptyString(record.request_id)) return "failed missing request_id";
