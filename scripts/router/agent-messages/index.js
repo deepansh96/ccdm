@@ -1713,6 +1713,7 @@ function createAgentMessages({
     const table = getTable?.() ?? null;
     const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
     if (typeof chars !== "number" || chars <= limits.max_characters) return false;
+    if (typeof part1.bodyLength === "number" && part1.bodyLength > chars) return false;
 
     if (ledger.error() !== null) {
       log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
@@ -1802,18 +1803,6 @@ function createAgentMessages({
 
     if (seenPeerMessageIds.has(part1MessageId) || pendingSettleRequests.has(part1MessageId)) return;
 
-    const existingExchange = exchanges.get(requestId);
-    if (existingExchange && isSameInboundPeerRequest(existingExchange, {
-      fromMachine,
-      from: rawFrom,
-      targetProject: rawTarget.project,
-      targetThread: rawTarget.thread ?? null,
-      text,
-    })) {
-      recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
-      return;
-    }
-
     const cappedTimeoutMinutes = Math.min(timeoutMinutes, MAX_TIMEOUT_MINUTES);
     const expiresAtMs = part1TimestampMs + cappedTimeoutMinutes * minuteMs();
     const uncertaintyMs = activePeerChannel.clockUncertaintyMs?.() ?? 0;
@@ -1828,19 +1817,6 @@ function createAgentMessages({
 
     if (ledger.error() !== null) {
       log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
-      return;
-    }
-
-    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
-    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
-      recordSeenPeer({ messageIds: partMessageIds });
-      await markPeerPart1({
-        channelId: peerChannelId,
-        messageId: part1MessageId,
-        emoji: priorDecision.emoji,
-        requestId,
-        code: priorDecision.code,
-      });
       return;
     }
 
@@ -1865,6 +1841,48 @@ function createAgentMessages({
       fromMachine,
       partMessageIds,
     });
+
+    // Integrity check runs before all other checks so corrupted envelopes always
+    // receive ⚠️ (`request_failed`) and no later check reads unverified fields.
+    if (
+      typeof chars !== "number"
+      || text.length !== chars
+      || typeof sha256 !== "string"
+      || sha256Hex(text) !== sha256
+    ) {
+      await refuseInbound({
+        code: "request_failed",
+        emoji: PEER_MARK_FAILED,
+        message: `peer request ${requestId} failed integrity check`,
+        recordPair: !exchanges.has(requestId),
+      });
+      return;
+    }
+
+    const existingExchange = exchanges.get(requestId);
+    if (existingExchange && isSameInboundPeerRequest(existingExchange, {
+      fromMachine,
+      from: rawFrom,
+      targetProject: rawTarget.project,
+      targetThread: rawTarget.thread ?? null,
+      text,
+    })) {
+      recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
+      return;
+    }
+
+    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
+    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
+      recordSeenPeer({ messageIds: partMessageIds });
+      await markPeerPart1({
+        channelId: peerChannelId,
+        messageId: part1MessageId,
+        emoji: priorDecision.emoji,
+        requestId,
+        code: priorDecision.code,
+      });
+      return;
+    }
 
     const table = getTable?.() ?? null;
     const targetRoute = table?.projects?.get(rawTarget.project) ?? null;
@@ -1952,22 +1970,6 @@ function createAgentMessages({
         message: `request ${requestId} is already known as a different exchange`,
         to,
         recordPair: false,
-      });
-      return;
-    }
-
-    // Integrity check: chars and sha256 must match joined text.
-    if (
-      typeof chars !== "number"
-      || text.length !== chars
-      || typeof sha256 !== "string"
-      || sha256Hex(text) !== sha256
-    ) {
-      await refuseInbound({
-        code: "request_failed",
-        emoji: PEER_MARK_FAILED,
-        message: `peer request ${requestId} failed integrity check`,
-        to,
       });
       return;
     }

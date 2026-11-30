@@ -409,6 +409,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
           parts: envelope.parts,
+          bodyLength: body.length,
           fromStartupCatchUp: Boolean(fromStartupCatchUp),
         });
         const key = `${senderPeerLabel}:request:${envelope.id}`;

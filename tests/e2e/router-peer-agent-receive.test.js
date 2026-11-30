@@ -1270,4 +1270,177 @@ test("a request refused under (peer label, request ID) is never delivered on a l
   assert.equal(statusB.agent_messages.ledger.ok, true);
 });
 
+test("integrity check (chars/sha256) runs before Accept, target, limits, and liveness so corrupted envelopes always get ⚠️ while valid over-long part 1 still gets 📏", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    winExtra: {
+      agent_message_limits: { max_characters: 50, depth: 1 },
+    },
+    winProjects: {
+      "no-accept": {
+        channel_id: "no-accept-channel",
+        type: "codex",
+        transport: "router",
+      },
+    },
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win", "no-accept"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  // Leave beta-win offline so liveness check would otherwise return 💤.
+
+  const badSha = "0000000000000000000000000000000000000000000000000000000000000000";
+  // Literal sha256("hello")
+  const helloSha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+  // 1. Corrupted sha256 + missing Accept -> ⚠️ (never 🚫)
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-noaccept",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **no-accept @ win** · req-n2noaccept01",
+      `{"v":1,"kind":"request","id":"req-n2noaccept01","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"no-accept"},"depth":1,"timeout_minutes":30,"parts":1,"chars":5,"sha256":"${badSha}","sender_post":null}`,
+      "hello",
+    ].join("\n"),
+  });
+
+  // 2. Corrupted sha256 + unknown thread target -> ⚠️ (never ❓)
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-target",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2target0002",
+      `{"v":1,"kind":"request","id":"req-n2target0002","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win","thread":"missing-thread"},"depth":1,"timeout_minutes":30,"parts":1,"chars":5,"sha256":"${badSha}","sender_post":null}`,
+      "hello",
+    ].join("\n"),
+  });
+
+  // 3. Corrupted chars (999 > max_characters 50, actual body 5 chars) -> ⚠️ (never 📏)
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-chars",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2chars00003",
+      `{"v":1,"kind":"request","id":"req-n2chars00003","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win"},"depth":1,"timeout_minutes":30,"parts":1,"chars":999,"sha256":"${helloSha}","sender_post":null}`,
+      "hello",
+    ].join("\n"),
+  });
+
+  // 4. Corrupted sha256 + over-depth (depth 5 > limit 1) -> ⚠️ (never 🪜)
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-depth",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2depth00004",
+      `{"v":1,"kind":"request","id":"req-n2depth00004","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win"},"depth":5,"timeout_minutes":30,"parts":1,"chars":5,"sha256":"${badSha}","sender_post":null}`,
+      "hello",
+    ].join("\n"),
+  });
+
+  // 5. Corrupted sha256 + offline target -> ⚠️ (never 💤)
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-offline",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2offline005",
+      `{"v":1,"kind":"request","id":"req-n2offline005","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win"},"depth":1,"timeout_minutes":30,"parts":1,"chars":5,"sha256":"${badSha}","sender_post":null}`,
+      "hello",
+    ].join("\n"),
+  });
+
+  // 6. Multi-part envelope whose part 1 alone already exceeds declared chars (70 > 60 > max_characters 50):
+  // must NOT get early 📏 on part 1; once part 2 arrives, fails integrity with ⚠️.
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-mp-p1",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2corruptmp6",
+      `{"v":1,"kind":"request","id":"req-n2corruptmp6","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win"},"depth":1,"timeout_minutes":30,"parts":2,"chars":60,"sha256":"${badSha}","sender_post":null}`,
+      "a".repeat(70),
+    ].join("\n"),
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "n2-corrupt-mp-p2",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request · req-n2corruptmp6 · part 2/2",
+      "tail",
+    ].join("\n"),
+  });
+
+  // 7. Consistent multi-part over-long envelope (chars 80 > 50, part 1 is 40 chars <= 80, part 2 never sent) -> still gets 📏 from part 1 alone.
+  injectDiscordMessage(workspaceA, {
+    id: "n2-valid-overlong-p1",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      "-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · req-n2overlongp7",
+      `{"v":1,"kind":"request","id":"req-n2overlongp7","from_machine":"mac","to_machine":"win","from":{"project":"alpha","provider":"claude","conversation_id":"alpha-channel"},"target":{"project":"beta-win"},"depth":1,"timeout_minutes":30,"parts":2,"chars":80,"sha256":"${helloSha}","sender_post":null}`,
+      "b".repeat(40),
+    ].join("\n"),
+  });
+
+  const corruptIds = [
+    "n2-corrupt-noaccept",
+    "n2-corrupt-target",
+    "n2-corrupt-chars",
+    "n2-corrupt-depth",
+    "n2-corrupt-offline",
+    "n2-corrupt-mp-p1",
+  ];
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return corruptIds.every((id) => reactionsByWinOn(discord, id).length > 0)
+      && reactionsByWinOn(discord, "n2-valid-overlong-p1").length > 0;
+  }, () => `N2 marks: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  const discordBeforeFence = readState(workspaceA.stateDir).fixtures.discord;
+  for (const id of corruptIds) {
+    assert.deepEqual(reactionsByWinOn(discordBeforeFence, id), ["⚠️"], `expected ⚠️ on ${id}`);
+  }
+  assert.deepEqual(reactionsByWinOn(discordBeforeFence, "n2-valid-overlong-p1"), ["📏"]);
+
+  // Fence: connect beta-win and send a valid short request.
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  const fenceRes = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "valid after N2",
+    idempotency_key: "n2-fence",
+  });
+  assert.equal(fenceRes.ok, true, JSON.stringify(fenceRes));
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.request_id === fenceRes.result.request_id),
+    () => `beta-win N2 fence: ${JSON.stringify(betaWin.events)}`,
+  );
+
+  assert.deepEqual(
+    betaWin.events.filter((e) => e.event === "agent_message").map((e) => e.request_id),
+    [fenceRes.result.request_id],
+  );
+  const discordFinal = readState(workspaceA.stateDir).fixtures.discord;
+  assert.equal(
+    (discordFinal.messages ?? []).filter((m) => m.channelId === "beta-win-channel" || m.channelId === "no-accept-channel").length,
+    1,
+  );
+  const statusB = JSON.parse((await runRouterCli(workspaceB, ["status", "--json"])).stdout);
+  assert.equal(statusB.agent_messages.ledger.ok, true);
+  assert.equal(
+    statusB.agent_messages.recent_refusals.filter((r) => r.code === "request_failed").length,
+    corruptIds.length,
+    JSON.stringify(statusB.agent_messages.recent_refusals),
+  );
+});
+
 
