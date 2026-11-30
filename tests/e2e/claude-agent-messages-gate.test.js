@@ -9,6 +9,7 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  createPeerWorkspace,
   createRouterWorkspace,
   listenAsRouter,
   proofReply,
@@ -16,7 +17,9 @@ import {
   routerRegistry,
   routerSocketPath,
   routerWithWebhooks,
+  runRouterCli,
   seedThreads,
+  startRouter,
   waitFor,
   writeProjectKey,
   writeThreadKey,
@@ -1106,4 +1109,210 @@ test("in a Claude thread session, a request expiring while held is dropped and t
     threadAgentNotifs.some((n) => n.meta.agent_message === "request" && n.meta.request_id === inThreadLive.result.request_id),
     `fresh thread request must arrive: ${JSON.stringify(threadAgentNotifs)}`,
   );
+});
+
+test("in a Claude channel session, cross-machine Agent Messages from a Peer Machine wait behind running turns and /pause, deliver one per turn end oldest first, and drop expired peer requests", async () => {
+  const peerChannelId = "peer-channel-claude-gate";
+  const macBotId = "111222333444555622";
+  const winBotId = "999888777666555422";
+
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    projects: {
+      demo: {
+        channel_id: "demo-channel",
+        type: "claude",
+        transport: "router",
+        screen_name: "demo_claude",
+        session_id: null,
+        pid: null,
+        agent_message_targets: ["win:beta-win", "win:unaccepted-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: "mac-gate-token", botUser: { id: macBotId, username: "mac-bot" } });
+  const regAFile = path.join(workspaceA.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspaceA.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+      "unaccepted-win": {
+        channel_id: "unaccepted-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: [],
+        agent_message_accepts: [],
+      },
+    },
+  }, { token: "win-gate-token", botUser: { id: winBotId, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  for (const project of Object.values(regB.projects)) project.path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  for (const [ws, project] of [[workspaceA, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  const peerEnv = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "80",
+  };
+  await startRouter(workspaceA, { env: peerEnv });
+  await startRouter(workspaceB, { env: peerEnv });
+  await startClaudeChannel(workspaceA, "demo");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // Hold Turn 1 on demo; during it, demo sends a request to win:unaccepted-win (gets failure notice),
+  // while win:beta-win sends an expiring request (1 min = 400ms) and two live peer requests.
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.claude.holdTurnsIn = ["demo-channel"];
+    state.fixtures.claude.toolScript = [
+      { name: "send_agent_request", arguments: { target: "win:unaccepted-win", text: "Unaccepted peer gate check" } },
+    ];
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "peer-gate-owner-1",
+    channelId: "demo-channel",
+    content: "Start held owner turn",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.message_id === "peer-gate-owner-1"),
+    () => `held owner turn: ${JSON.stringify(claudeNotifications(workspaceA, "demo-channel"))}`,
+    15000,
+  );
+  updateState(workspaceA.stateDir, (state) => {
+    delete state.fixtures.claude.toolScript;
+  });
+
+  // Wait for the refusal mark 🚫 in the Peer Channel from win on demo's unaccepted request.
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
+      .some((r) => r.channelId === peerChannelId && decodeURIComponent(r.emoji) === "🚫"),
+    () => `peer refusal mark: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`,
+    15000,
+  );
+
+  // Send one expiring peer request and two live peer requests from win:beta-win while demo's turn is held.
+  const peerExp = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Peer request expiring while held",
+    timeout_minutes: 1,
+    idempotency_key: "peer-gate-exp-1",
+  });
+  assert.equal(peerExp.ok, true, JSON.stringify(peerExp));
+  await waitForReceiverPost(workspaceA, "demo-channel", peerExp.result.request_id);
+
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "notice" && e.outcome === "expired" && e.request_id === peerExp.result.request_id),
+    () => `beta-win expired notice: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  const peerLive1 = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "First live peer request",
+    timeout_minutes: 30,
+    idempotency_key: "peer-gate-live-1",
+  });
+  assert.equal(peerLive1.ok, true, JSON.stringify(peerLive1));
+  await waitForReceiverPost(workspaceA, "demo-channel", peerLive1.result.request_id);
+
+  const peerLive2 = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Second live peer request",
+    timeout_minutes: 30,
+    idempotency_key: "peer-gate-live-2",
+  });
+  assert.equal(peerLive2.ok, true, JSON.stringify(peerLive2));
+  await waitForReceiverPost(workspaceA, "demo-channel", peerLive2.result.request_id);
+
+  // Mid-turn owner fence proves none of the peer notice/requests steered Turn 1.
+  injectDiscordMessage(workspaceA, {
+    id: "peer-gate-fence-1",
+    channelId: "demo-channel",
+    content: "Mid-turn owner fence",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.message_id === "peer-gate-fence-1"),
+    () => "peer gate fence 1",
+    15000,
+  );
+  assert.deepEqual(
+    claudeNotifications(workspaceA, "demo-channel").filter((n) => n.meta.sender === "agent"),
+    [],
+  );
+
+  // Release Turn 1: ONLY the oldest non-expired peer event (the failure notice) arrives.
+  releaseOneTurn(workspaceA, "demo-channel");
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.sender === "agent" && n.meta.agent_message === "notice"),
+    () => `peer failure notice after turn 1: ${JSON.stringify(claudeNotifications(workspaceA, "demo-channel"))}`,
+    15000,
+  );
+  injectDiscordMessage(workspaceA, {
+    id: "peer-gate-fence-2",
+    channelId: "demo-channel",
+    content: "Fence during notice turn",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.message_id === "peer-gate-fence-2"),
+    () => "peer gate fence 2",
+    15000,
+  );
+  const afterNoticeRelease = claudeNotifications(workspaceA, "demo-channel").filter((n) => n.meta.sender === "agent");
+  assert.equal(afterNoticeRelease.length, 1, JSON.stringify(afterNoticeRelease));
+  assert.equal(afterNoticeRelease[0].meta.machine, "win");
+
+  // Release notice turn -> ONLY peerLive1 arrives (peerExp was dropped!).
+  releaseOneTurn(workspaceA, "demo-channel");
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.request_id === peerLive1.result.request_id),
+    () => `peerLive1 after notice turn: ${JSON.stringify(claudeNotifications(workspaceA, "demo-channel"))}`,
+    15000,
+  );
+  const afterLive1Release = claudeNotifications(workspaceA, "demo-channel").filter((n) => n.meta.sender === "agent");
+  assert.equal(afterLive1Release.length, 2, JSON.stringify(afterLive1Release));
+  assert.equal(afterLive1Release[1].meta.machine, "win");
+  assert.equal(afterLive1Release.some((n) => n.meta.request_id === peerExp.result.request_id), false);
+
+  // Release peerLive1 turn -> peerLive2 arrives.
+  releaseOneTurn(workspaceA, "demo-channel");
+  await waitFor(
+    () => claudeNotifications(workspaceA, "demo-channel").some((n) => n.meta.request_id === peerLive2.result.request_id),
+    () => `peerLive2 after live1 turn: ${JSON.stringify(claudeNotifications(workspaceA, "demo-channel"))}`,
+    15000,
+  );
+  const allAgent = claudeNotifications(workspaceA, "demo-channel").filter((n) => n.meta.sender === "agent");
+  assert.equal(allAgent.length, 3, JSON.stringify(allAgent));
+  assert.equal(allAgent[2].meta.request_id, peerLive2.result.request_id);
+  assert.equal(allAgent[2].meta.machine, "win");
+
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.claude.holdTurnsIn = [];
+  });
 });
