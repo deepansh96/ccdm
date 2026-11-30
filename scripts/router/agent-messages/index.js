@@ -259,9 +259,9 @@ function createAgentMessages({
   const exchanges = new Map();
   // delivery_id -> delivery record
   const deliveries = new Map();
-  // Inbound Peer Channel deduplication: message IDs and `${fromMachine}:${requestId}` pairs.
+  // Inbound Peer Channel deduplication: message IDs and `${fromMachine}:${requestId}` decisions.
   const seenPeerMessageIds = new Set();
-  const seenPeerRequests = new Set();
+  const seenPeerRequests = new Map();
   const seenPeerReplyMessageIds = new Set();
   const seenPeerReplies = new Set();
   // Peer Channel marks already placed by this Router: `${channelId}:${messageId}:${normalizedEmoji}`.
@@ -1582,12 +1582,17 @@ function createAgentMessages({
     return { ok: true, to, targetListener: connection, archived: Boolean(channel.archived) };
   }
 
-  function recordSeenPeer({ fromMachine, requestId, messageIds = [] }) {
+  function recordSeenPeer({ fromMachine, requestId, messageIds = [], outcome = null, code = null, emoji = null }) {
     for (const id of messageIds) {
       if (id) seenPeerMessageIds.add(id);
     }
-    if (fromMachine && requestId) {
-      seenPeerRequests.add(peerRequestKey(fromMachine, requestId));
+    if (!fromMachine || !requestId) return;
+    const key = peerRequestKey(fromMachine, requestId);
+    if (outcome === "taken") {
+      seenPeerRequests.set(key, { outcome: "taken" });
+    } else if (outcome === "refused" && !seenPeerRequests.has(key)) {
+      const mark = emoji ?? peerMarkForRefusalCode(code);
+      if (mark) seenPeerRequests.set(key, { outcome: "refused", code, emoji: mark });
     }
   }
 
@@ -1653,6 +1658,7 @@ function createAgentMessages({
         fromMachine: recordPair ? fromMachine : null,
         requestId: recordPair ? requestId : null,
         messageIds: partMessageIds,
+        ...(recordPair ? { outcome: "refused", code, emoji } : {}),
       });
       await markPeerPart1({
         channelId: peerChannelId,
@@ -1686,6 +1692,23 @@ function createAgentMessages({
     const cappedTimeoutMinutes = Math.min(timeoutMinutes, MAX_TIMEOUT_MINUTES);
     const expiresAtMs = part1TimestampMs + cappedTimeoutMinutes * minuteMs();
     if (activePeerChannel.discordNowMs() > expiresAtMs) return true;
+
+    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
+    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
+      if (ledger.error() !== null) {
+        log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+        return true;
+      }
+      recordSeenPeer({ messageIds: [part1MessageId] });
+      await markPeerPart1({
+        channelId: peerChannelId,
+        messageId: part1MessageId,
+        emoji: priorDecision.emoji,
+        requestId,
+        code: priorDecision.code,
+      });
+      return true;
+    }
 
     const table = getTable?.() ?? null;
     const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
@@ -1787,7 +1810,7 @@ function createAgentMessages({
       targetThread: rawTarget.thread ?? null,
       text,
     })) {
-      recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds });
+      recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
       return;
     }
 
@@ -1805,6 +1828,19 @@ function createAgentMessages({
 
     if (ledger.error() !== null) {
       log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+      return;
+    }
+
+    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
+    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
+      recordSeenPeer({ messageIds: partMessageIds });
+      await markPeerPart1({
+        channelId: peerChannelId,
+        messageId: part1MessageId,
+        emoji: priorDecision.emoji,
+        requestId,
+        code: priorDecision.code,
+      });
       return;
     }
 
@@ -1968,7 +2004,7 @@ function createAgentMessages({
       return;
     }
 
-    recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds });
+    recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
 
     const exchange = {
       request_id: requestId,
@@ -3501,6 +3537,7 @@ function createAgentMessages({
               messageIds: Array.isArray(record.peer_part_message_ids)
                 ? record.peer_part_message_ids
                 : (record.peer_message_id ? [record.peer_message_id] : []),
+              outcome: "taken",
             });
           } else {
             addRateTimestamp(record.from.project, atMs);
@@ -3712,6 +3749,9 @@ function createAgentMessages({
               fromMachine: record.from.machine,
               requestId: record.request_id,
               messageIds: record.peer_message_id ? [record.peer_message_id] : [],
+              ...(atMs >= retentionCutoff && record.request_id && !exchanges.has(record.request_id)
+                ? { outcome: "refused", code: record.code }
+                : {}),
             });
             if (atMs >= retentionCutoff && record.peer_channel_id && record.peer_message_id) {
               inboundPeerRefusals.push({
