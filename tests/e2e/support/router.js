@@ -168,7 +168,7 @@ export async function startRouter(workspace, { env: extraEnv = {}, waitForReady 
     windowsHide: true,
   });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, detached: true, env }, workspace);
-  registerTeardownCallback(() => running.stop());
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   if (waitForReady) {
     await running.waitForOutput(/router ready/);
   } else {
@@ -352,7 +352,7 @@ export async function startRouterWithConsole(workspace, { env: extraEnv = {} } =
   const command = [process.execPath, path.join(workspace.repoDir, "scripts/router.js"), "serve"];
   const child = spawnWithCtrlBreak(command[0], command.slice(1), { cwd: workspace.repoDir, env, stdio: ["pipe", "pipe", "pipe"] });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, env }, workspace);
-  registerTeardownCallback(() => running.stop());
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   await running.waitForOutput(/router ready/);
   return running;
 }
@@ -435,7 +435,7 @@ export async function startBridge(workspace, options = {}) {
     });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, detached: true, env }, workspace);
   if (WIN32 && !options.ctrlBreak) stopByClosingStdin(running);
-  registerTeardownCallback(() => running.stop());
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   running.router = router;
   return running;
 }

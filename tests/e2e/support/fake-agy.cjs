@@ -110,7 +110,7 @@ const update = (sessionId, body) => send({ method: "session/update", params: { s
 function startMcp(server) {
   const env = { ...process.env };
   for (const { name, value } of server.env || []) env[name] = value;
-  const child = spawn(server.command, server.args || [], { env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(server.command, server.args || [], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let buffer = "";
   let nextId = 1;
   const pending = new Map();
@@ -346,3 +346,4 @@ function exitSoon(reason) {
 }
 process.stdin.on("end", () => exitSoon("stdin closed"));
 process.on("SIGTERM", () => exitSoon("SIGTERM"));
+process.on("SIGINT", () => exitSoon("SIGINT"));

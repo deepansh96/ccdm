@@ -582,10 +582,19 @@ export async function startFakeHost(workspace, { badProof = false, env: extraEnv
     windowsHide: true,
   });
   const exited = new Promise(resolve => child.once("exit", resolve));
+  const stopHostSync = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    }
+  };
   registerTeardownCallback(async () => {
-    child.kill();
+    stopHostSync();
     await exited;
-  });
+  }, stopHostSync);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
   await new Promise((resolve, reject) => {
@@ -657,7 +666,8 @@ except session_host.SessionHostError as error:
 
 // `python` is the interpreter to use; the harness's PYTHON, passed in so this
 // file keeps to node: imports.
-export function callSeam(workspace, language, verb, { positional = [], options, env = {}, python }) {
+export async function callSeam(workspace, language, verb, { positional = [], options, env = {}, python }) {
+  const { registerTeardownCallback } = await import("./teardown.js");
   const childEnv = { ...workspace.env, ...env, PYTHONDONTWRITEBYTECODE: "1" };
   const [command, args] = language === "node"
     ? [process.execPath, ["-e", NODE_DRIVER, path.join(workspace.repoDir, "scripts", "lib", "session-host.js"),
@@ -667,6 +677,16 @@ export function callSeam(workspace, language, verb, { positional = [], options, 
           ? Object.fromEntries(Object.entries(options).map(([key, value]) => [SNAKE_OPTIONS[key] ?? key, value])) : null])]];
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd: workspace.tmpRoot, env: childEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const stopChild = () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill();
+        } catch {
+          // Already exited.
+        }
+      }
+    };
+    registerTeardownCallback(stopChild, stopChild);
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
