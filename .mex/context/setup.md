@@ -15,7 +15,7 @@ edges:
     condition: when understanding how components connect during setup
   - target: context/discord-security.md
     condition: when configuring the root token, Session Scope, guest roles, or root channel permissions
-last_updated: 2026-11-21
+last_updated: 2026-11-30
 ---
 
 # Setup
@@ -79,7 +79,8 @@ Each service is opt-in. Install one only when the operator asks.
 - `npx mex-agent check` - checks memory scaffold drift.
 - macOS: `python3 scripts/setup-codex-mimo.py --home ~/.codex-mimo --billing payg` - prepares an isolated MiMo Codex home (Python 3.10+, recent Codex supporting provider auth commands); use `--billing token-plan` for subscription keys or `--rotate-key` to replace an existing key.
 - macOS: `python3 scripts/setup-codex-deepseek.py --home ~/.codex-deepseek` - prepares an isolated DeepSeek Flash home using the same private credential pattern; `--catalog-file` accepts catalog JSON or a vendor script parsed as data, and `--rotate-key` preserves other home state.
-- Windows: `python scripts/setup-codex-mimo.py --home ~/.codex-mimo --billing payg` and `python scripts/setup-codex-deepseek.py --home ~/.codex-deepseek` - the same two helpers with the same options. Windows has no `/bin/cat`, so the home's auth command is `node`, which reads the private `api-key` file; Node must be on `PATH` for a session that uses the home. The helper protects the home's access list and stops if it cannot.
+- macOS: `python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter` - prepares an isolated OpenRouter home using private provider authentication, the Responses API, and the configured rolling or concrete OpenRouter model slug; `--rotate-key` preserves other home state.
+- Windows: `python scripts/setup-codex-mimo.py --home ~/.codex-mimo --billing payg`, `python scripts/setup-codex-deepseek.py --home ~/.codex-deepseek`, and `python scripts/setup-codex-openrouter.py --home ~/.codex-openrouter` - the same helpers with the same options. Windows has no `/bin/cat`, so the home's auth command is `node`, which reads the private `api-key` file; Node must be on `PATH` for a session that uses the home. The helper protects the home's access list and stops if it cannot.
 - `scripts/ccdm transcribe "<audio path>"` - prints the transcript of a voice message with local `whisper`, on macOS and Windows; exits 3 when `whisper` is not installed.
 
 ## Common Issues

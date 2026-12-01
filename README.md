@@ -625,9 +625,39 @@ Exa's hosted endpoint offers keyless, rate-limited access; searches and requeste
 
 References: [DeepSeek Codex integration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/) and [DeepSeek model reference](https://api-docs.deepseek.com/quick_start/pricing/).
 
+#### OpenRouter API accounts
+
+OpenRouter exposes an OpenAI-compatible Responses endpoint, so a Codex home can
+select any OpenRouter model without an OpenAI login. Prepare an isolated home
+with Python 3.10+ and a recent Codex CLI:
+
+```bash
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter
+```
+
+The helper stores the key in a private `api-key` file, configures
+`https://openrouter.ai/api/v1` with `wire_api = "responses"`, and sets the model
+to `~deepseek/deepseek-flash-latest` by default. That OpenRouter alias follows
+the latest DeepSeek Flash release; pass `--model` to create a home for another
+concrete or rolling model slug. Enter the key at the hidden prompt, or pipe it
+through stdin; automation can use `OPENROUTER_API_KEY`.
+
+The helper refuses existing homes and paths inside this checkout, edits no
+registry, restarts nothing, and makes no billable call. The home is `0700` and
+its files are `0600`. Add the home to `codex_accounts` only after testing it.
+
+Rotate its key without changing the model or other home state, then restart the
+sessions that use it:
+
+```bash
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter --rotate-key
+```
+
+OpenRouter usage is separate from the ChatGPT/Codex usage dashboard.
+
 #### Using an API home on a project
 
-The same steps apply to MiMo and DeepSeek homes:
+The same steps apply to MiMo, DeepSeek, and OpenRouter homes:
 
 1. Test the home in a disposable directory first:
    ```bash
@@ -648,6 +678,7 @@ To switch back, restore the project's previous selector and restart it.
 ```bash
 python3 scripts/setup-codex-mimo.py --home ~/.codex-mimo --billing payg --rotate-key   # the home's original billing option
 python3 scripts/setup-codex-deepseek.py --home ~/.codex-deepseek --rotate-key
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter --rotate-key
 ```
 
 ### Gemini accounts

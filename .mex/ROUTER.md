@@ -20,7 +20,7 @@ edges:
     condition: when starting a task — check the pattern index for a matching pattern file
   - target: patterns/root-commands.md
     condition: when the owner asks root to list, start, stop or restart a project, report context, restart itself, or create a poll
-last_updated: 2026-11-25
+last_updated: 2026-12-01
 ---
 
 # Session Bootstrap
@@ -55,6 +55,7 @@ Then read this file fully before doing anything else in this session.
 - Named Codex Account aliases and `default_codex_account` select root and project Codex Homes, while legacy `codex_home` and root overrides remain supported.
 - `scripts/setup-codex-mimo.py` prepares isolated MiMo Codex homes with private file-backed provider authentication, validated vendor catalogs, and key rotation; existing named-account launchers select them without lifecycle changes.
 - `scripts/setup-codex-deepseek.py` prepares DeepSeek Flash homes with private credentials and key rotation, extracting the vendor catalog as data without executing its installer; `deepseek-flash` currently selects V4.1 Flash with image support; optional `--with-exa` adds hosted web search/page reading.
+- `scripts/setup-codex-openrouter.py` prepares isolated OpenRouter Codex homes with private command-backed authentication, the Responses API, a rolling or concrete model slug, and key rotation; it changes no registry defaults or running sessions.
 - Project Codex launches resolve and validate the selected named or legacy home before MCP cleanup, tmux creation, or PID recording through `scripts/resolve-codex-home.py`.
 - Project Codex launches support explicit `--resume <thread_uuid>` for saved conversations, including a copied rollout after a home change; resume waits for listener readiness and cleans runtime state on failure, without falling back to a fresh thread.
 - Codex startup waits for the scoped Discord reply tool, uses a no-action bootstrap, and tracks bootstrap completion or explicitly interrupts on timeout.
