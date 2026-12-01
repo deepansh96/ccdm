@@ -1565,10 +1565,6 @@ module.exports = {
   createPeerExchanges,
   isPeerInbound,
   isPeerOutbound,
-  peerConversation,
   peerExpiryGuardMs,
-  peerExpiryRetryWindowMs,
-  peerPart1MessageIds,
   peerReplyResult,
-  peerSettleDelayMs,
 };
