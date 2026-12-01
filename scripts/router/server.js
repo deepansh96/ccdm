@@ -550,9 +550,6 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     handlePeerReaction(reaction, user) {
       return peerChannel.handleReaction(reaction, user);
     },
-    syncPeerClock() {
-      return peerChannel.syncClock();
-    },
     catchUpPeerChannel(trigger) {
       return peerChannel.catchUp(trigger);
     },
@@ -593,7 +590,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       }
       agentMessages.onRoutesRefreshed();
       if (getTable().peerChannelId && !peerChannel.hasClockSample()) {
-        peerChannel.syncClock().catch(error => log(`peer_clock_sync_failed error=${error.message}`));
+        peerChannel.syncClock();
       }
     },
     close() {

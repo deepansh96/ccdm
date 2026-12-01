@@ -573,7 +573,7 @@ async function updateRegistry(file, updater) {
 }
 
 module.exports = {
-  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, PEER_LABEL_RE, buildRoutingTable, guestModeProblem, isPeerLabel,
+  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, buildRoutingTable, guestModeProblem,
   loadRoutingTable, parsePeerPair, peerLabelForBot, readRegistry, updateRegistry,
   validateRegistry, watchRegistry, withRegistryLock,
   // For the E2E suite's stale-lock race checks.

@@ -28,7 +28,6 @@ const {
   PEER_MARK_TARGET_OFFLINE,
   PEER_MARK_TEXT_TOO_LONG,
   PEER_MARK_UNKNOWN_TARGET,
-  createPeerChannel,
   normalizeEmoji,
   peerMarkForRefusalCode,
   refusalCodeForPeerMark,
@@ -260,14 +259,13 @@ function createAgentMessages({
   stateDir,
   context,
   getTable,
-  peerChannel = null,
+  peerChannel,
   findListener,
   listThreadListeners = () => [],
   deliver,
   log,
 }) {
-  const ownsPeerChannel = !peerChannel;
-  const activePeerChannel = peerChannel ?? createPeerChannel({ context, getTable, log });
+  const activePeerChannel = peerChannel;
   const ledger = createAgentMessageLedger({ stateDir });
   // request_id -> exchange state
   const exchanges = new Map();
@@ -1073,7 +1071,7 @@ function createAgentMessages({
         const table = getTable?.() ?? null;
         const peer = table?.peers?.get(exchange.to.machine) ?? null;
         if (exchange.peer_channel_id && peer?.bot_user_id) {
-          let readResult = { ok: false, conclusive: false, failureDetail: "pre-expiry Peer Channel read failed" };
+          let readResult = { ok: false, failureDetail: "pre-expiry Peer Channel read failed" };
           try {
             readResult = await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
               channelId: exchange.peer_channel_id,
@@ -1085,7 +1083,7 @@ function createAgentMessages({
             }));
           } catch (error) {
             log?.(`peer_pre_expiry_read_failed id=${exchange.request_id} error=${error.message}`);
-            readResult = { ok: false, conclusive: false, failureDetail: error.message };
+            readResult = { ok: false, failureDetail: error.message };
           }
           if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
           if (!readResult?.ok) {
@@ -4236,7 +4234,6 @@ function createAgentMessages({
 
   function close() {
     closed = true;
-    if (ownsPeerChannel) activePeerChannel.close();
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
     for (const entry of pendingSettleRequests.values()) {
