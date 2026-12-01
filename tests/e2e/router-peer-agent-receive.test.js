@@ -14,7 +14,11 @@ import {
   connectAgentProject,
   createMacAndWinWorkspaces,
   ensureWebhooks,
+  fenceOwnerMessage,
+  holdGatewayDown,
   reactionsByTokenOn,
+  sha256,
+  wakeGateway,
 } from "./support/peer.js";
 import {
   OWNER_ID,
@@ -2185,6 +2189,356 @@ test("multi-part request duplicate part 1 survives B restart before 📥 or refu
     await routerA.stop();
     await routerB.stop();
   }
+});
+
+test("multi-part part 1 with empty body (part_end sentinel only) or full-text body does not match early as a duplicate; incomplete gets no mark and corrupted part 2 gets ⚠️", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // Take three genuine requests on B so each crafted part 1 targets its own known request ID cleanly.
+  const texts = ["hello world", "exact full body", "corrupted tail target"];
+  const reqIds = [];
+  for (let i = 0; i < texts.length; i += 1) {
+    const sent = await alpha.request("agent_request", {
+      target: "win:beta-win",
+      text: texts[i],
+      idempotency_key: `f2-prefix-req-${i + 1}`,
+    });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    const reqId = sent.result.request_id;
+    reqIds.push(reqId);
+    const del = await waitFor(
+      () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === reqId),
+      () => `beta-win delivery for ${reqId}`,
+    );
+    assert.equal((await betaWin.request("agent_message_ack", { delivery_id: del.delivery_id })).ok, true);
+  }
+
+  // Wait until B has marked 📥 on all three original part 1 messages.
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return reqIds.every((id) => {
+      const msg = (discord.messages ?? []).find(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(id),
+      );
+      return msg && reactionsByWinOn(discord, msg.id).includes("📥");
+    });
+  }, () => `initial 📥 marks on ${reqIds.join(", ")}`);
+
+  const fromObj = { project: "alpha", provider: "claude", conversation_id: "alpha-channel" };
+
+  // (a) Crafted part 1 with known request ID, matching chars & sha256, parts: 2, part_end: "|", empty stripped body ("|"), no part 2.
+  injectDiscordMessage(workspaceA, {
+    id: "p-f2-empty-body-p1",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      `-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · ${reqIds[0]}`,
+      JSON.stringify({
+        v: 1,
+        kind: "request",
+        id: reqIds[0],
+        from_machine: "mac",
+        to_machine: "win",
+        from: fromObj,
+        target: { project: "beta-win" },
+        depth: 1,
+        timeout_minutes: 30,
+        parts: 2,
+        part_end: "|",
+        chars: texts[0].length,
+        sha256: sha256(texts[0]),
+        sender_post: null,
+      }),
+      "|",
+    ].join("\n"),
+  });
+
+  // (b) Crafted part 1 with known request ID, matching chars & sha256, parts: 2, body equal to the full text, no part 2.
+  injectDiscordMessage(workspaceA, {
+    id: "p-f2-full-body-p1",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      `-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · ${reqIds[1]}`,
+      JSON.stringify({
+        v: 1,
+        kind: "request",
+        id: reqIds[1],
+        from_machine: "mac",
+        to_machine: "win",
+        from: fromObj,
+        target: { project: "beta-win" },
+        depth: 1,
+        timeout_minutes: 30,
+        parts: 2,
+        chars: texts[1].length,
+        sha256: sha256(texts[1]),
+        sender_post: null,
+      }),
+      texts[1],
+    ].join("\n"),
+  });
+
+  // (c) Crafted part 1 (empty stripped body, parts: 2) followed by a corrupted part 2 -> must fall through to assembly and get ⚠️ (not 📥).
+  injectDiscordMessage(workspaceA, {
+    id: "p-f2-corrupt-set-p1",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      `-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · ${reqIds[2]}`,
+      JSON.stringify({
+        v: 1,
+        kind: "request",
+        id: reqIds[2],
+        from_machine: "mac",
+        to_machine: "win",
+        from: fromObj,
+        target: { project: "beta-win" },
+        depth: 1,
+        timeout_minutes: 30,
+        parts: 2,
+        part_end: "|",
+        chars: texts[2].length,
+        sha256: sha256(texts[2]),
+        sender_post: null,
+      }),
+      "|",
+    ].join("\n"),
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "p-f2-corrupt-set-p2",
+    channelId: PEER_CHANNEL_ID,
+    asBot: MAC_TOKEN,
+    content: [
+      `-# ⇄ Agent Request · ${reqIds[2]} · part 2/2`,
+      "wrong tail|",
+    ].join("\n"),
+  });
+
+  // Wait for B's ⚠️ on (c) and send a later fence request through the serialized Peer Channel queue.
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return reactionsByWinOn(discord, "p-f2-corrupt-set-p1").length > 0;
+  }, () => `corrupt set mark: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  const fence = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "fence after F2 crafted part 1s",
+    idempotency_key: "f2-prefix-fence",
+  });
+  assert.equal(fence.ok, true, JSON.stringify(fence));
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === fence.result.request_id),
+    () => `beta-win fence delivery: ${JSON.stringify(betaWin.events)}`,
+  );
+
+  const discord = readState(workspaceA.stateDir).fixtures.discord;
+  assert.deepEqual(reactionsByWinOn(discord, "p-f2-empty-body-p1"), [], "empty-body part 1 must get no mark without part 2");
+  assert.deepEqual(reactionsByWinOn(discord, "p-f2-full-body-p1"), [], "full-text part 1 claiming parts: 2 must get no mark without part 2");
+  assert.deepEqual(reactionsByWinOn(discord, "p-f2-corrupt-set-p1"), ["⚠️"], "corrupted multi-part set must get ⚠️, not 📥");
+});
+
+test("duplicate part 1 arriving past expires_at_ms while B's timely reply is in flight waits for the exchange lock, carries no ⚠️, and A delivers the reply", async () => {
+  const peerPostPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages`;
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  // A's first Peer Channel POST (copy 1 at T) succeeds on Discord then returns 502 to A;
+  // A's retry POST is held by an authorization-scoped 429 so WIN_TOKEN can still post.
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.restAcceptedFailures = [
+      { path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, status: 502 },
+    ];
+    state.fixtures.discord.rateLimits = [
+      { method: "POST", path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, skip: 1, count: null, retryAfter: 0.1 },
+    ];
+    state.fixtures.discord.rateLimitHits = [];
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // 4-minute timeout (expires_at_ms = T + 4m): long enough to advance past Discord's 3-minute
+  // nonce dedupe window for copy 1 while keeping B's reply inside its own 3-minute nonce window.
+  const sent = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Answer before expiry while duplicate arrives late",
+    timeout_minutes: 4,
+    idempotency_key: "f1-in-flight-reply-req",
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const { request_id: requestId } = sent.result;
+
+  // B receives copy 1 at T, marks 📥, and delivers to beta-win.
+  const deliveredOnB = await waitFor(
+    () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `beta-win delivery for ${requestId}: ${JSON.stringify(betaWin.events)}`,
+  );
+  assert.equal((await betaWin.request("agent_message_ack", { delivery_id: deliveredOnB.delivery_id })).ok, true);
+
+  // Confirm A's retry POST is held on the 429 rule while copy 1 is already marked 📥.
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const copy1 = (discord.messages ?? []).find(
+      (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+    );
+    const macHeld = (discord.rateLimitHits ?? []).some(
+      (h) => h.path === peerPostPath && h.authorization === `Bot ${MAC_TOKEN}`,
+    );
+    return copy1 && reactionsByWinOn(discord, copy1.id).includes("📥") && macHeld;
+  }, () => `copy 1 📥 and MAC retry hold for ${requestId}`);
+
+  // Advance Discord's clock to T + 3m (still <= T + 4m expiry). Hold A's gateway down so B's
+  // reply does not reach A before copy 2 is posted. B's reply POST lands on Discord at T + 3m
+  // (valid and in time), gets 502, and its retry is held inside finishOutboundPeerReply (with
+  // exchange.state still "open" and withExchangeLock held).
+  holdGatewayDown(workspaceA, MAC_BOT_ID);
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockOffsetMs = 3 * 60000;
+    state.fixtures.discord.restAcceptedFailures = [
+      { path: peerPostPath, authorization: `Bot ${WIN_TOKEN}`, status: 502 },
+    ];
+    state.fixtures.discord.rateLimits = [
+      { method: "POST", path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, count: null, retryAfter: 0.1 },
+      { method: "POST", path: peerPostPath, authorization: `Bot ${WIN_TOKEN}`, skip: 1, count: null, retryAfter: 0.1 },
+    ];
+    state.fixtures.discord.rateLimitHits = [];
+  });
+
+  const replyPromise = betaWin.request("agent_reply", {
+    request_id: requestId,
+    text: "Valid reply posted before expiry",
+    idempotency_key: "f1-in-flight-reply-rep",
+  }, 20000);
+  replyPromise.catch(() => {});
+
+  let copy2;
+  try {
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const replyPosted = (discord.messages ?? []).some(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      );
+      const winHeld = (discord.rateLimitHits ?? []).some(
+        (h) => h.path === peerPostPath && h.authorization === `Bot ${WIN_TOKEN}`,
+      );
+      return replyPosted && winHeld;
+    }, () => `B reply posted in time and retry held for ${requestId}`);
+
+    // Advance Discord's clock to T + 4m + 5s (past expires_at_ms = T + 4m, past A's 3m nonce
+    // dedupe window from T, still within B's 3m nonce dedupe window from T + 3m) and release only
+    // A's retry so copy 2 lands past expires_at_ms and reaches B while B's reply is still in flight.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.clockOffsetMs = 4 * 60000 + 5000;
+      state.fixtures.discord.rateLimits = [
+        { method: "POST", path: peerPostPath, authorization: `Bot ${WIN_TOKEN}`, count: null, retryAfter: 0.1 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    copy2 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const copies = (discord.messages ?? []).filter(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+      );
+      if (copies.length < 2) return null;
+      const second = copies[1];
+      const senderRec = (discord.messages ?? []).find(
+        (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+      );
+      const linked = senderRec?.content.includes(`/${PEER_CHANNEL_ID}/${second.id}`);
+      const deliveredToB = (discord.gatewayBotMessages ?? []).some(
+        (m) => m.id === second.id && (m.deliveredTo ?? []).includes(WIN_BOT_ID),
+      );
+      return linked && deliveredToB ? second : null;
+    }, () => `copy 2 posted, linked on A, and delivered to B for ${requestId}`);
+
+    // Fence B's gateway queue after copy 2 and confirm B's reply retry is still held in flight.
+    await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "f1-fence-after-copy2");
+    const hitsAfterFence = (readState(workspaceA.stateDir).fixtures.discord.rateLimitHits ?? []).filter(
+      (h) => h.path === peerPostPath && h.authorization === `Bot ${WIN_TOKEN}`,
+    ).length;
+    await waitFor(() => {
+      const hits = (readState(workspaceA.stateDir).fixtures.discord.rateLimitHits ?? []).filter(
+        (h) => h.path === peerPostPath && h.authorization === `Bot ${WIN_TOKEN}`,
+      ).length;
+      return hits > hitsAfterFence;
+    }, () => `WIN reply still held after copy 2 fence`);
+
+    // While B's reply is still in flight, B must NOT have jumped ahead to mark copy 2 with ⚠️.
+    assert.deepEqual(
+      reactionsByWinOn(readState(workspaceA.stateDir).fixtures.discord, copy2.id),
+      [],
+      "duplicate part 1 must wait for B's in-flight reply instead of marking ⚠️ while state is still open",
+    );
+  } finally {
+    // Release B's held reply POST: B deduplicates via enforce_nonce to its T + 3m reply,
+    // settles exchange.state = "replied", and then marks copy 2 with 📥 (no ⚠️).
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.rateLimits = [];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+  }
+
+  const replyRes = await replyPromise;
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+
+  await waitFor(() => {
+    const marks = reactionsByWinOn(readState(workspaceA.stateDir).fixtures.discord, copy2.id);
+    return marks.includes("📥");
+  }, () => `B 📥 mark on copy 2 after reply settles: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  // Wake A's gateway so A catches up B's timely reply and marks on copy 2.
+  await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume");
+
+  const replyOnA = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+    () => `alpha reply delivery for ${requestId}: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(replyOnA.text, "Valid reply posted before expiry");
+  assert.equal((await alpha.request("agent_message_ack", { delivery_id: replyOnA.delivery_id })).ok, true);
+
+  // Fence A's gateway after delivery and confirm A never failed the request and copy 2 carries no ⚠️.
+  await fenceOwnerMessage(workspaceA, alpha, "alpha-channel", "f1-fence-on-a");
+  const noticesOnA = alpha.events.filter(
+    (e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId,
+  );
+  assert.deepEqual(noticesOnA, [], `expected no failure/expiry notice on A, got ${JSON.stringify(noticesOnA)}`);
+
+  const discordFinal = readState(workspaceA.stateDir).fixtures.discord;
+  const copies = (discordFinal.messages ?? []).filter(
+    (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+  );
+  assert.equal(copies.length, 2);
+  assert.deepEqual(reactionsByWinOn(discordFinal, copies[0].id), ["📥"]);
+  assert.deepEqual(reactionsByWinOn(discordFinal, copies[1].id), ["📥"]);
+
+  const senderRec = (discordFinal.messages ?? []).find(
+    (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+  );
+  const receiverRec = (discordFinal.messages ?? []).find(
+    (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+  );
+  assert.ok(senderRec);
+  assert.ok(receiverRec);
+  assert.deepEqual(reactionsByTokenOn(discordFinal, "alpha-channel", senderRec.id, MAC_TOKEN), ["✅"]);
+  assert.deepEqual(reactionsByTokenOn(discordFinal, "beta-win-channel", receiverRec.id, WIN_TOKEN), ["✅"]);
 });
 
 
