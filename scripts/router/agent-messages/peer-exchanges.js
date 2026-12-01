@@ -724,20 +724,37 @@ function createPeerExchanges({
       part1MessageId,
       ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
     ];
+    // Wait for any in-flight state transition (such as finishOutboundPeerReply)
+    // to settle under the exchange lock before judging whether the duplicate is
+    // expired, replied, or failed.
+    const decision = await lifecycle.withExchangeLock(existingExchange, () => {
+      if (isClosed()) return null;
+      const state = existingExchange.state;
+      const alreadyExpired = state === "expired"
+        || (
+          state === "open"
+          && Number.isFinite(existingExchange.expires_at_ms)
+          && part1TimestampMs > existingExchange.expires_at_ms
+        );
+      if (!alreadyExpired) {
+        for (const messageId of duplicatePart1Ids) {
+          if (messageId && messageId !== existingExchange.peer_message_id) {
+            existingExchange.peer_extra_part1_ids?.add(messageId);
+          }
+        }
+      }
+      return { alreadyExpired, isFailed: state === "failed" };
+    });
+    if (!decision) return;
     recordSeenPeer({
       fromMachine,
       requestId,
       messageIds: [...partMessageIds, ...extraPart1MessageIds],
       outcome: "taken",
     });
-    const alreadyExpired = existingExchange.state === "expired"
-      || (
-        existingExchange.state === "open"
-        && Number.isFinite(existingExchange.expires_at_ms)
-        && part1TimestampMs > existingExchange.expires_at_ms
-      );
     for (const messageId of duplicatePart1Ids) {
-      if (alreadyExpired) {
+      if (isClosed()) return;
+      if (decision.alreadyExpired) {
         await markPeerPart1({
           channelId: peerChannelId,
           messageId,
@@ -747,16 +764,13 @@ function createPeerExchanges({
         });
         continue;
       }
-      if (messageId && messageId !== existingExchange.peer_message_id) {
-        existingExchange.peer_extra_part1_ids?.add(messageId);
-      }
       await markPeerPart1({
         channelId: peerChannelId,
         messageId,
         emoji: PEER_MARK_TAKEN,
         requestId,
       });
-      if (!isClosed() && existingExchange.state === "failed") {
+      if (!isClosed() && (decision.isFailed || existingExchange.state === "failed")) {
         await markPeerPart1({
           channelId: peerChannelId,
           messageId,

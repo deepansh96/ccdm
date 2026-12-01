@@ -198,14 +198,16 @@ function takeRestFailure(method, url, init = {}) {
   });
 }
 
-// Scripted rate limits: a rule `{ method, path, count, retryAfter, bucket, global }`
+// Scripted rate limits: a rule `{ method, path, authorization, count, retryAfter, bucket, global }`
 // answers matching requests with Discord's 429 shape until `count` runs out
 // (`count: null` never does). Unlike `restFailures`, any rule may match, so one
 // limited route leaves the others alone. Each 429 is recorded in `rateLimitHits`.
-function takeRateLimit(method, url) {
+function takeRateLimit(method, url, init = {}) {
+  const authorization = headerValue(init.headers, "Authorization");
   const rules = readState().fixtures?.discord?.rateLimits;
   if (!Array.isArray(rules) || rules.length === 0) return null;
   const matches = rule => (!rule.method || rule.method === method) && rule.path === url.pathname
+    && (!rule.authorization || rule.authorization === authorization)
     && (rule.count === null || rule.count > 0);
   let rule = null;
   updateState((state) => {
@@ -218,7 +220,11 @@ function takeRateLimit(method, url) {
     rule = candidate;
     if (rule.count !== null) rule.count -= 1;
     state.fixtures.discord.rateLimitHits ||= [];
-    state.fixtures.discord.rateLimitHits.push({ method, path: url.pathname });
+    state.fixtures.discord.rateLimitHits.push({
+      method,
+      path: url.pathname,
+      ...(rule.authorization ? { authorization } : {}),
+    });
   });
   if (!rule) return null;
   const retryAfter = rule.retryAfter ?? 1;
@@ -651,7 +657,7 @@ function routeDiscordApi(url, init = {}) {
   const method = (init.method || "GET").toUpperCase();
   if (url.hostname === "discord.com") {
     recordRequest(method, url, init);
-    const limited = takeRateLimit(method, url);
+    const limited = takeRateLimit(method, url, init);
     if (limited) return limited;
     const failure = takeRestFailure(method, url, init);
     if (failure) return failure;
