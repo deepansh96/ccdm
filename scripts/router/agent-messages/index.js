@@ -57,9 +57,14 @@ const MARK_FAILED = "⚠️";
 const PUBLIC_THREAD = 11;
 const FORUM_TYPES = new Set([15, 16]);
 const ARCHIVED_THREAD_CODE = 50083;
+const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const DISCORD_LINK = /^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/[^/\s]+\/([^/\s]+)(?:\/[^/\s]+)?\/?$/;
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
+const isValidPeerThreadSpec = value => isNonEmptyString(value)
+  && value.length <= MAX_DISCORD_THREAD_NAME_LENGTH
+  && !CONTROL_CHAR_RE.test(value);
 const isId = value => typeof value === "string" && /^[\w-]+$/.test(value);
 const isArchivedThreadError = error => error instanceof DiscordError && error.body?.code === ARCHIVED_THREAD_CODE;
 const isSettledMarkError = error => error instanceof DiscordError && (error.status === 404 || error.body?.code === ARCHIVED_THREAD_CODE);
@@ -605,7 +610,7 @@ function createAgentMessages({
       if (!peer || (ownBotId && peer.bot_user_id === ownBotId)) return deny();
       const canonical = `${pair.label}:${pair.project}`;
       if (!senderRoute.agent_message_targets.has(canonical)) return deny();
-      if (slash >= 0 && !isNonEmptyString(targetThreadSpec)) return unknown();
+      if (slash >= 0 && !isValidPeerThreadSpec(targetThreadSpec)) return unknown();
       const to = {
         project: pair.project,
         provider: null,

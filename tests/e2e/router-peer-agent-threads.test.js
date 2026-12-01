@@ -1112,3 +1112,142 @@ test("Session Scope is unchanged for thread sessions on both machines, and threa
   assert.equal(aOwn.ok, true, JSON.stringify(aOwn));
   assert.equal(bOwn.ok, true, JSON.stringify(bOwn));
 });
+
+test("peer thread names with control characters or over 100 characters are refused immediately on A as unknown_target without posting", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: ["win:beta-win"],
+    winAccepts: ["mac:alpha"],
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  assert.equal(alpha.hello.type, "hello_ok");
+
+  const badTargets = [
+    ["newline", "win:beta-win/foo\nbar"],
+    ["carriage return", "win:beta-win/foo\rbar"],
+    ["tab", "win:beta-win/foo\tbar"],
+    ["nul", "win:beta-win/foo\u0000bar"],
+    ["del", "win:beta-win/foo\u007fbar"],
+    ["c1 control", "win:beta-win/foo\u0085bar"],
+    ["101 chars", `win:beta-win/${"a".repeat(101)}`],
+    ["2000 chars", `win:beta-win/${"x".repeat(2000)}`],
+  ];
+
+  for (const [label, target] of badTargets) {
+    const res = await alpha.request("agent_request", {
+      target,
+      text: `Bad thread test: ${label}`,
+      idempotency_key: `k5-bad-${label}`,
+    });
+    assert.equal(res.ok, false, `${label} should be refused`);
+    assert.equal(res.error.code, "unknown_target", `${label}: ${JSON.stringify(res)}`);
+    assert.equal(res.error.message, `unknown target: ${target}`, `${label}: ${JSON.stringify(res)}`);
+  }
+
+  // Ungranted peer project still gets not_granted before thread validation.
+  const ungranted = await alpha.request("agent_request", {
+    target: "win:other/foo\nbar",
+    text: "Ungranted bad thread",
+    idempotency_key: "k5-ungranted",
+  });
+  assert.equal(ungranted.ok, false);
+  assert.equal(ungranted.error.code, "not_granted", JSON.stringify(ungranted));
+
+  const discord = readState(workspaceA.stateDir).fixtures.discord;
+  assert.deepEqual(
+    discord.messages.filter((m) => m.channelId === PEER_CHANNEL_ID),
+    [],
+    "nothing should be posted to the Peer Channel",
+  );
+  assert.deepEqual(
+    discord.messages.filter((m) => m.channelId === "alpha-channel"),
+    [],
+    "nothing should be posted to alpha-channel",
+  );
+});
+
+test("peer thread names with spaces, non-ASCII letters, and up to 100 characters deliver and reply normally", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: ["win:beta-win"],
+    winAccepts: ["mac:alpha"],
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  const unicodeName = "Café résumé — über 日本語 thread";
+  const maxLenName = "t".repeat(100);
+  seedThreads(workspaceB, {
+    "beta-unicode": { type: 11, parentId: "beta-win-channel", name: unicodeName },
+    "beta-maxlen": { type: 11, parentId: "beta-win-channel", name: maxLenName },
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const unicodeThread = await connectAgentThread(workspaceB, {
+    project: "beta-win",
+    threadId: "beta-unicode",
+    provider: "codex",
+  });
+  const maxLenThread = await connectAgentThread(workspaceB, {
+    project: "beta-win",
+    threadId: "beta-maxlen",
+    provider: "codex",
+  });
+  assert.equal(alpha.hello.type, "hello_ok");
+  assert.equal(unicodeThread.hello.type, "hello_ok");
+  assert.equal(maxLenThread.hello.type, "hello_ok");
+
+  const sentUnicode = await alpha.request("agent_request", {
+    target: `win:beta-win/${unicodeName}`,
+    text: "Hello unicode peer thread",
+    idempotency_key: "k5-unicode-1",
+  });
+  assert.equal(sentUnicode.ok, true, JSON.stringify(sentUnicode));
+  const unicodeReqId = sentUnicode.result.request_id;
+
+  const reqOnUnicode = await waitFor(
+    () => unicodeThread.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === unicodeReqId),
+    () => `unicode thread request: ${JSON.stringify(unicodeThread.events)}`,
+  );
+  assert.equal(reqOnUnicode.text, "Hello unicode peer thread");
+  assert.equal(reqOnUnicode.post?.channel_id, "beta-unicode");
+
+  const repliedUnicode = await unicodeThread.request("agent_reply", {
+    request_id: unicodeReqId,
+    text: "Bonjour from unicode thread",
+    idempotency_key: "k5-unicode-reply-1",
+  });
+  assert.equal(repliedUnicode.ok, true, JSON.stringify(repliedUnicode));
+
+  const replyOnAlpha = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === unicodeReqId),
+    () => `alpha reply from unicode thread: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(replyOnAlpha.text, "Bonjour from unicode thread");
+  assert.equal(replyOnAlpha.from.thread_name, unicodeName);
+
+  const sentMaxLen = await alpha.request("agent_request", {
+    target: `win:beta-win/${maxLenName}`,
+    text: "Hello 100-char peer thread",
+    idempotency_key: "k5-maxlen-1",
+  });
+  assert.equal(sentMaxLen.ok, true, JSON.stringify(sentMaxLen));
+  const maxLenReqId = sentMaxLen.result.request_id;
+
+  const reqOnMaxLen = await waitFor(
+    () => maxLenThread.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === maxLenReqId),
+    () => `100-char thread request: ${JSON.stringify(maxLenThread.events)}`,
+  );
+  assert.equal(reqOnMaxLen.text, "Hello 100-char peer thread");
+});
