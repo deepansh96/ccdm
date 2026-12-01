@@ -168,8 +168,11 @@ function sameConversation(a, b) {
   );
 }
 
+const isPeerOutbound = exchange => Boolean(exchange?.to?.machine);
+const isPeerInbound = exchange => Boolean(exchange?.from?.machine);
+
 function isAddressedToCaller(exchange, from) {
-  if (exchange.to.machine) return false;
+  if (isPeerOutbound(exchange)) return false;
   if (sameConversation(exchange.to, from)) return true;
   // A channel conversation whose project moved to another channel while open
   // still addresses that project's channel role; route validation closes it as `failed`.
@@ -182,7 +185,7 @@ function checkOpenExchangeRoutes(table, exchange, from) {
   if (targetRoute.channel_id !== exchange.to_channel_id || !sameConversation(exchange.to, from)) {
     return `target project ${exchange.to.project} moved to another channel`;
   }
-  if (exchange.from?.machine) return null;
+  if (isPeerInbound(exchange)) return null;
   const senderRoute = table.projects.get(exchange.from.project);
   if (!senderRoute || senderRoute.remote) return `sender project ${exchange.from.project} is no longer registered`;
   if (senderRoute.channel_id !== exchange.from_channel_id) {
@@ -524,7 +527,7 @@ function createAgentMessages({
   }
 
   function usesDiscordClock(exchange) {
-    return Boolean(exchange.from?.machine || (exchange.to?.machine && exchange.peer_expiry_fixed));
+    return isPeerInbound(exchange) || (isPeerOutbound(exchange) && Boolean(exchange.peer_expiry_fixed));
   }
 
   function exchangeNowMs(exchange) {
@@ -532,10 +535,10 @@ function createAgentMessages({
   }
 
   function expiryTargetMs(exchange) {
-    if (exchange.to?.machine && exchange.peer_expiry_fixed) {
+    if (isPeerOutbound(exchange) && exchange.peer_expiry_fixed) {
       return exchange.expires_at_ms + peerExpiryGuardMs();
     }
-    if (exchange.from?.machine) {
+    if (isPeerInbound(exchange)) {
       return exchange.expires_at_ms + 1;
     }
     return exchange.expires_at_ms;
@@ -928,7 +931,7 @@ function createAgentMessages({
   }
 
   function needsPeerFailedMark(exchange) {
-    if (!exchange.from?.machine || exchange.state !== "failed" || !exchange.peer_channel_id) return false;
+    if (!isPeerInbound(exchange) || exchange.state !== "failed" || !exchange.peer_channel_id) return false;
     const failedNorm = normalizeEmoji(PEER_MARK_FAILED);
     for (const messageId of peerPart1MessageIds(exchange)) {
       if (!placedPeerMarks.has(`${exchange.peer_channel_id}:${messageId}:${failedNorm}`)) {
@@ -942,7 +945,7 @@ function createAgentMessages({
     return Boolean(
       (exchange.sender_post && !exchange.marks.has(`sender:${emoji}`))
       || (exchange.receiver_post && !exchange.marks.has(`receiver:${emoji}`))
-      || (exchange.from?.machine && emoji === MARK_FAILED && exchange.reply_sender_post && !exchange.marks.has(`reply:sender:${emoji}`))
+      || (isPeerInbound(exchange) && emoji === MARK_FAILED && exchange.reply_sender_post && !exchange.marks.has(`reply:sender:${emoji}`))
       || (emoji === MARK_FAILED && needsPeerFailedMark(exchange)),
     );
   }
@@ -967,7 +970,7 @@ function createAgentMessages({
     if (closed) return;
     await markRequestSide(exchange, "sender", MARK_FAILED);
     await markRequestSide(exchange, "receiver", MARK_FAILED);
-    if (exchange.from?.machine && exchange.reply_sender_post) {
+    if (isPeerInbound(exchange) && exchange.reply_sender_post) {
       await markReplySide(exchange, "sender", MARK_FAILED);
     }
   }
@@ -982,7 +985,7 @@ function createAgentMessages({
     if (closed) return;
     await markExpiredPosts(exchange);
     if (closed) return;
-    if (exchange.from?.machine) {
+    if (isPeerInbound(exchange)) {
       if (exchange.peer_channel_id) {
         let allSettled = true;
         for (const messageId of peerPart1MessageIds(exchange)) {
@@ -1008,7 +1011,7 @@ function createAgentMessages({
   }
 
   async function transitionToFailed(exchange, reason, { bestEffort = false, code = null } = {}) {
-    const isInboundPeer = Boolean(exchange.from?.machine);
+    const isInboundPeer = isPeerInbound(exchange);
     const failDeliveryId = isInboundPeer ? null : mintId("del");
     const fields = {
       type: "failed",
@@ -1030,7 +1033,7 @@ function createAgentMessages({
     exchange.pending_fail_reason = null;
     exchange.fail_reason = reason;
     exchange.fail_code = code ?? null;
-    if (code && exchange.to?.machine) exchange.peer_state = code;
+    if (code && isPeerOutbound(exchange)) exchange.peer_state = code;
     exchange.fail_delivery_id = failDeliveryId;
     exchange.fail_at_ms = Date.parse(record.at);
     return true;
@@ -1065,7 +1068,7 @@ function createAgentMessages({
   async function notifyExpired(exchange, { deliverNotice = true } = {}) {
     if (closed) return;
     await markExpiredPosts(exchange);
-    if (closed || !deliverNotice || exchange.from?.machine) return;
+    if (closed || !deliverNotice || isPeerInbound(exchange)) return;
     await sendNotice(exchange, {
       deliveryId: exchange.expired_delivery_id,
       outcome: "expired",
@@ -1075,7 +1078,7 @@ function createAgentMessages({
 
   async function transitionToExpired(exchange, { bestEffort = false, reason = null } = {}) {
     clearExpiry(exchange);
-    const isInboundPeer = Boolean(exchange.from?.machine);
+    const isInboundPeer = isPeerInbound(exchange);
     const expiredDeliveryId = isInboundPeer ? null : mintId("del");
     const fields = {
       type: "expired",
@@ -1121,7 +1124,7 @@ function createAgentMessages({
       await waitForPostReady(exchange, recoveryReadyWaitMs());
       if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
       let expiryReason = null;
-      if (exchange.to?.machine && exchange.peer_post_parts[0]?.message_id) {
+      if (isPeerOutbound(exchange) && exchange.peer_post_parts[0]?.message_id) {
         const table = getTable?.() ?? null;
         const peer = table?.peers?.get(exchange.to.machine) ?? null;
         if (exchange.peer_channel_id && peer?.bot_user_id) {
@@ -1218,7 +1221,7 @@ function createAgentMessages({
     const list = [];
     for (const exchange of exchanges.values()) {
       if (exchange.state !== "open" || exchange.pending_fail_reason) continue;
-      if (!exchange.to?.machine || exchange.peer_channel_id !== peerChannelId) continue;
+      if (!isPeerOutbound(exchange) || exchange.peer_channel_id !== peerChannelId) continue;
       const part1 = exchange.peer_post_parts[0];
       if (!part1?.message_id) continue;
       const peer = table?.peers?.get(exchange.to.machine) ?? null;
@@ -1531,7 +1534,7 @@ function createAgentMessages({
 
   async function deliverRequestReceiverSide(exchange, { post }) {
     if (closed || exchange.state !== "open" || exchangeNowMs(exchange) >= exchange.expires_at_ms) return;
-    const deliveredExpiresAt = exchange.from?.machine
+    const deliveredExpiresAt = isPeerInbound(exchange)
       ? activePeerChannel.toLocalIso(exchange.expires_at_ms)
       : exchange.expires_at;
     await enqueueDelivery({
@@ -2702,7 +2705,7 @@ function createAgentMessages({
     if (closed) return;
     if (exchange.state !== "open" && exchange.state !== "expired" && exchange.state !== "replied") return;
     const table = getTable?.() ?? null;
-    if (exchange.to?.machine) {
+    if (isPeerOutbound(exchange)) {
       await activePeerChannel.ensureClockFresh();
       if (closed) return;
       if (!exchange.from_machine) exchange.from_machine = table?.machineLabel ?? null;
@@ -2738,7 +2741,7 @@ function createAgentMessages({
       }
       return;
     }
-    if (exchange.from?.machine) {
+    if (isPeerInbound(exchange)) {
       await activePeerChannel.ensureClockFresh();
       if (closed) return;
       await withDeadline(null, () => publishInboundPeerRequest(exchange, {
@@ -2918,7 +2921,7 @@ function createAgentMessages({
     if (closed || exchange.state !== "replied" || !exchange.reply_info) return;
     const table = getTable?.() ?? null;
     const { from, text, ts, contextPct } = exchange.reply_info;
-    if (exchange.from?.machine) {
+    if (isPeerInbound(exchange)) {
       await withExchangeLock(exchange, async () => {
         if (closed || exchange.state !== "replied" || !exchange.reply_info) return;
         if (
@@ -2945,7 +2948,7 @@ function createAgentMessages({
       });
       return;
     }
-    if (exchange.to?.machine && from?.machine) {
+    if (isPeerOutbound(exchange) && from?.machine) {
       await withDeadline(null, () => publishInboundPeerReply(exchange, {
         guildId: table?.guildId ?? null,
         table,
@@ -2983,7 +2986,7 @@ function createAgentMessages({
   async function runRecoveredFailedNotice(exchange, { deliverNotice }) {
     if (closed || exchange.state !== "failed") return;
     await withDeadline(null, async () => {
-      if (deliverNotice || exchange.from?.machine) {
+      if (deliverNotice || isPeerInbound(exchange)) {
         await notifyFailed(exchange, exchange.fail_reason ?? "request failed");
       } else {
         await markExpiredPosts(exchange);
@@ -3280,7 +3283,7 @@ function createAgentMessages({
         if (settledInLock) return replayIdempotency(settledInLock);
         if (
           exchange.state === "replied"
-          && exchange.from?.machine
+          && isPeerInbound(exchange)
           && exchange.reply_info
           && sameConversation(exchange.reply_info.from, from)
           && exchange.reply_info.from_launch === fromLaunch
@@ -3318,7 +3321,7 @@ function createAgentMessages({
           withDeadline(null, () => notifyFailed(exchange, reason))
             .catch(error => log?.(`agent_message_fail_notify_failed id=${exchange.request_id} error=${error.message}`));
         }
-        if (exchange.state === "open" && !exchange.from?.machine && Date.now() >= exchange.expires_at_ms) {
+        if (exchange.state === "open" && !isPeerInbound(exchange) && Date.now() >= exchange.expires_at_ms) {
           await transitionToExpired(exchange);
           withDeadline(null, () => notifyExpired(exchange))
             .catch(error => log?.(`agent_message_expire_notify_failed id=${exchange.request_id} error=${error.message}`));
@@ -3377,7 +3380,7 @@ function createAgentMessages({
           throw new OpError("text_too_long", message);
         }
 
-        const isInboundPeer = Boolean(exchange.from?.machine);
+        const isInboundPeer = isPeerInbound(exchange);
         const ts = new Date().toISOString();
         const contextPct = normalizeContextPct(args.context_pct);
         const guildId = ctx.table.guildId;
@@ -3709,7 +3712,7 @@ function createAgentMessages({
             if (exchange) {
               exchange.marks.add(`peer:${record.emoji}`);
               if (
-                exchange.from?.machine
+                isPeerInbound(exchange)
                 && record.channel_id === exchange.peer_channel_id
                 && record.message_id
                 && record.message_id !== exchange.peer_message_id
@@ -3722,7 +3725,7 @@ function createAgentMessages({
           } else if (record.direction === "received" && exchange) {
             if (record.code) {
               exchange.received_peer_refusal = { code: record.code };
-              if (exchange.to?.machine) exchange.peer_state = record.code;
+              if (isPeerOutbound(exchange)) exchange.peer_state = record.code;
             } else if (normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)) {
               if (exchange.peer_state === "not seen") exchange.peer_state = "received";
             }
@@ -3819,7 +3822,7 @@ function createAgentMessages({
             exchange.state = "failed";
             exchange.fail_reason = record.reason ?? null;
             exchange.fail_code = record.code ?? null;
-            if (record.code && exchange.to?.machine) exchange.peer_state = record.code;
+            if (record.code && isPeerOutbound(exchange)) exchange.peer_state = record.code;
             exchange.fail_delivery_id = record.delivery_id ?? null;
             exchange.fail_at_ms = atMs;
           }
@@ -3939,7 +3942,7 @@ function createAgentMessages({
       const lastPeerReplyTsMs = lastPeerReplyPart?.timestamp ? Date.parse(lastPeerReplyPart.timestamp) : NaN;
       const outboundPeerReplySettledInTime = Boolean(
         exchange.state === "replied"
-        && exchange.from?.machine
+        && isPeerInbound(exchange)
         && exchange.peer_reply_post_done
         && Number.isFinite(lastPeerReplyTsMs)
         && lastPeerReplyTsMs <= exchange.expires_at_ms,
@@ -3967,7 +3970,7 @@ function createAgentMessages({
       }
 
       const needsOutboundPeerRequestRecovery = Boolean(
-        exchange.to?.machine
+        isPeerOutbound(exchange)
         && exchange.state === "open"
         && (
           !exchange.sender_post_done
@@ -3977,7 +3980,7 @@ function createAgentMessages({
         ),
       );
       const needsInboundPeerMark = Boolean(
-        exchange.from?.machine
+        isPeerInbound(exchange)
         && exchange.state === "open"
         && exchange.peer_channel_id
         && exchange.peer_message_id
@@ -3985,7 +3988,7 @@ function createAgentMessages({
       );
       const needsOutboundPeerReplyRecovery = Boolean(
         exchange.state === "replied"
-        && exchange.from?.machine
+        && isPeerInbound(exchange)
         && exchange.reply_info
         && Date.parse(exchange.reply_info.ts) >= retentionCutoff
         && (
@@ -4009,7 +4012,7 @@ function createAgentMessages({
         : null;
       const needsInboundPeerReplyRecovery = Boolean(
         exchange.state === "replied"
-        && exchange.to?.machine
+        && isPeerOutbound(exchange)
         && exchange.reply_info?.from?.machine
         && Date.parse(exchange.reply_info.ts) >= retentionCutoff
         && (
@@ -4023,7 +4026,7 @@ function createAgentMessages({
       );
       if (
         exchange.state === "open"
-        && exchange.to?.machine
+        && isPeerOutbound(exchange)
         && exchange.received_peer_refusal?.code
       ) {
         const refusalCode = exchange.received_peer_refusal.code;
@@ -4054,8 +4057,8 @@ function createAgentMessages({
         || needsInboundPeerReplyRecovery
         || (
           exchange.state === "replied"
-          && !exchange.to?.machine
-          && !exchange.from?.machine
+          && !isPeerOutbound(exchange)
+          && !isPeerInbound(exchange)
           && exchange.reply_info
           && Date.parse(exchange.reply_info.ts) >= retentionCutoff
           && replyDeliveryPending
@@ -4066,7 +4069,7 @@ function createAgentMessages({
           .catch(error => log?.(`agent_message_recover_reply_failed id=${exchange.request_id} error=${error.message}`));
       } else if (
         exchange.state === "failed"
-        && (exchange.fail_delivery_id || exchange.from?.machine)
+        && (exchange.fail_delivery_id || isPeerInbound(exchange))
         && (exchange.fail_at_ms ?? 0) >= retentionCutoff
       ) {
         const deliverNotice = Boolean(exchange.fail_delivery_id)
@@ -4079,7 +4082,7 @@ function createAgentMessages({
         }
       } else if (
         exchange.state === "expired"
-        && (exchange.expired_delivery_id || exchange.from?.machine)
+        && (exchange.expired_delivery_id || isPeerInbound(exchange))
         && (exchange.expired_at_ms ?? 0) >= retentionCutoff
       ) {
         const deliverNotice = Boolean(exchange.expired_delivery_id)
@@ -4151,7 +4154,7 @@ function createAgentMessages({
     const table = getTable?.() ?? null;
     if (!table) return;
     for (const exchange of exchanges.values()) {
-      if (exchange.state !== "open" || !exchange.from?.machine) continue;
+      if (exchange.state !== "open" || !isPeerInbound(exchange)) continue;
       const targetRoute = table.projects.get(exchange.to.project);
       let reason = null;
       if (!targetRoute || targetRoute.remote) {
