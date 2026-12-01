@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
-import importlib.util
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..platform.paths import state_root
-from .list import REGISTRY, _read_registry, fail
+from ._registry import (
+    CommandError,
+    NoChange,
+    PEER_LABEL_RE,
+    is_valid_peer_label,
+    locked_update,
+    read_registry_json,
+)
+from .list import fail
 
-_REGISTRY_UPDATE_SCRIPT = Path(__file__).resolve().parents[2] / "registry-update.py"
 _LEDGER_FILENAME = "agent-messages.jsonl"
 _LEDGER_VERSION = 1
 _DEFAULT_LOG_LIMIT = 50
@@ -39,44 +45,7 @@ _VALID_POST_KINDS = frozenset(("request", "reply"))
 _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
 _VALID_PEER_MARK_DIRECTIONS = frozenset(("placed", "received"))
-_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
-
-
-class _CommandError(Exception):
-    """A validation or registry problem reported as `ccdm: …` with exit 1."""
-
-
-class _NoChange(Exception):
-    """Sentinel raised inside a locked updater when nothing in registry.json changed."""
-
-
-def _load_registry_update() -> Any:
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("ccdm_registry_update", str(_REGISTRY_UPDATE_SCRIPT))
-    if spec is None or spec.loader is None:
-        fail(f"could not load {_REGISTRY_UPDATE_SCRIPT}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _locked_update(updater: Callable[[Dict[str, Any]], None]) -> bool:
-    """Run `updater(registry)` under the shared registry lock; False if `_NoChange`."""
-    registry_update = _load_registry_update()
-    try:
-        registry_update.update_registry(str(REGISTRY), updater)
-    except _NoChange:
-        return False
-    except _CommandError as error:
-        fail(str(error))
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except (TimeoutError, OSError) as error:
-        fail(str(error))
-    return True
 
 
 def _targets_list(project: str, entry: Dict[str, Any]) -> List[str]:
@@ -84,7 +53,7 @@ def _targets_list(project: str, entry: Dict[str, Any]) -> List[str]:
     if raw is None:
         return []
     if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() != "" for item in raw):
-        raise _CommandError(f"project {project}: agent_message_targets must be a list of non-empty strings")
+        raise CommandError(f"project {project}: agent_message_targets must be a list of non-empty strings")
     return list(raw)
 
 
@@ -93,7 +62,7 @@ def _accepts_list(project: str, entry: Dict[str, Any]) -> List[str]:
     if raw is None:
         return []
     if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() != "" for item in raw):
-        raise _CommandError(f"project {project}: agent_message_accepts must be a list of non-empty strings")
+        raise CommandError(f"project {project}: agent_message_accepts must be a list of non-empty strings")
     return list(raw)
 
 
@@ -114,7 +83,7 @@ def _parse_peer_pair(value: Any) -> Optional[Tuple[str, str]]:
         return None
     label = value[:colon]
     project = value[colon + 1 :]
-    if not _LABEL_RE.fullmatch(label):
+    if not PEER_LABEL_RE.fullmatch(label):
         return None
     if not project or project == "root" or _BAD_PEER_PROJECT_RE.search(project):
         return None
@@ -125,7 +94,7 @@ def _own_label(registry: Dict[str, Any]) -> Optional[str]:
     machine = registry.get("machine")
     if isinstance(machine, dict):
         label = machine.get("label")
-        if isinstance(label, str) and _LABEL_RE.fullmatch(label):
+        if is_valid_peer_label(label):
             return label
     return None
 
@@ -135,30 +104,30 @@ def _check_own_label_for_peer(registry: Dict[str, Any]) -> Optional[str]:
     if machine is None:
         return None
     if not isinstance(machine, dict):
-        raise _CommandError("machine must be an object")
+        raise CommandError("machine must be an object")
     label = machine.get("label")
-    if isinstance(label, str) and _LABEL_RE.fullmatch(label):
+    if is_valid_peer_label(label):
         return label
     if label is not None and (not isinstance(label, str) or label.strip() != ""):
-        raise _CommandError(
+        raise CommandError(
             f"machine.label {label!r} is not a valid peer label; "
             "run `scripts/ccdm peer label <label>` first"
         )
-    raise _CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+    raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
 
 
 def _validate_peer_pair(registry: Dict[str, Any], raw: str, *, for_accept: bool = False) -> Tuple[str, str]:
     pair = _parse_peer_pair(raw)
     if pair is None:
-        raise _CommandError(f"malformed peer project {raw!r}: expected <label>:<project>")
+        raise CommandError(f"malformed peer project {raw!r}: expected <label>:<project>")
     label, project = pair
     own = _check_own_label_for_peer(registry)
     if own is not None and label == own:
         hint = "local projects do not use accept" if for_accept else "omit the label for a local project"
-        raise _CommandError(f"peer label {label!r} is this machine's own label; {hint}")
+        raise CommandError(f"peer label {label!r} is this machine's own label; {hint}")
     peers = registry.get("peers")
     if not isinstance(peers, dict) or label not in peers:
-        raise _CommandError(f"unknown peer: {label}")
+        raise CommandError(f"unknown peer: {label}")
     return label, project
 
 
@@ -174,28 +143,28 @@ def _allow(args: argparse.Namespace) -> int:
         nonlocal guest_count, peer_label, peer_project, machine_label
         projects = registry.get("projects")
         if not isinstance(projects, dict):
-            raise _CommandError("registry.json has no projects object")
+            raise CommandError("registry.json has no projects object")
         from_entry = projects.get(source)
         if not isinstance(from_entry, dict):
-            raise _CommandError(f"unknown project: {source}")
+            raise CommandError(f"unknown project: {source}")
         if _is_remote(from_entry):
-            raise _CommandError(f"remote project cannot send Agent Requests: {source}")
+            raise CommandError(f"remote project cannot send Agent Requests: {source}")
         if ":" in target:
             peer_label, peer_project = _validate_peer_pair(registry, target)
             machine_label = _own_label(registry)
         else:
             to_entry = projects.get(target)
             if not isinstance(to_entry, dict):
-                raise _CommandError(f"unknown project: {target}")
+                raise CommandError(f"unknown project: {target}")
             if _is_remote(to_entry):
-                raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
+                raise CommandError(f"remote project cannot receive Agent Requests: {target}")
         guest_count = _guest_count(from_entry)
         targets = _targets_list(source, from_entry)
         if target in targets:
-            raise _NoChange()
+            raise NoChange()
         from_entry["agent_message_targets"] = [*targets, target]
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if guest_count > 0:
         noun = "guest" if guest_count == 1 else "guests"
         print(
@@ -227,19 +196,19 @@ def _accept(args: argparse.Namespace) -> int:
         nonlocal peer_label
         projects = registry.get("projects")
         if not isinstance(projects, dict):
-            raise _CommandError("registry.json has no projects object")
+            raise CommandError("registry.json has no projects object")
         to_entry = projects.get(target)
         if not isinstance(to_entry, dict):
-            raise _CommandError(f"unknown project: {target}")
+            raise CommandError(f"unknown project: {target}")
         if _is_remote(to_entry):
-            raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
+            raise CommandError(f"remote project cannot receive Agent Requests: {target}")
         peer_label, _ = _validate_peer_pair(registry, source, for_accept=True)
         accepts = _accepts_list(target, to_entry)
         if source in accepts:
-            raise _NoChange()
+            raise NoChange()
         to_entry["agent_message_accepts"] = [*accepts, source]
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if changed:
         print(f"Accepted Agent Requests: {source} => {target}")
     else:
@@ -263,20 +232,20 @@ def _revoke(args: argparse.Namespace) -> int:
         def apply_accept(registry: Dict[str, Any]) -> None:
             projects = registry.get("projects")
             if not isinstance(projects, dict):
-                raise _CommandError("registry.json has no projects object")
+                raise CommandError("registry.json has no projects object")
             to_entry = projects.get(target)
             if not isinstance(to_entry, dict):
-                raise _CommandError(f"unknown project: {target}")
+                raise CommandError(f"unknown project: {target}")
             accepts = _accepts_list(target, to_entry)
             remaining = [item for item in accepts if item != source]
             if len(remaining) == len(accepts):
-                raise _NoChange()
+                raise NoChange()
             if remaining:
                 to_entry["agent_message_accepts"] = remaining
             else:
                 to_entry.pop("agent_message_accepts", None)
 
-        changed = _locked_update(apply_accept)
+        changed = locked_update(apply_accept)
         if changed:
             print(f"Revoked Agent Message Accept: {source} => {target}")
         else:
@@ -286,20 +255,20 @@ def _revoke(args: argparse.Namespace) -> int:
     def apply_grant(registry: Dict[str, Any]) -> None:
         projects = registry.get("projects")
         if not isinstance(projects, dict):
-            raise _CommandError("registry.json has no projects object")
+            raise CommandError("registry.json has no projects object")
         from_entry = projects.get(source)
         if not isinstance(from_entry, dict):
-            raise _CommandError(f"unknown project: {source}")
+            raise CommandError(f"unknown project: {source}")
         targets = _targets_list(source, from_entry)
         remaining = [item for item in targets if item != target]
         if len(remaining) == len(targets):
-            raise _NoChange()
+            raise NoChange()
         if remaining:
             from_entry["agent_message_targets"] = remaining
         else:
             from_entry.pop("agent_message_targets", None)
 
-    changed = _locked_update(apply_grant)
+    changed = locked_update(apply_grant)
     if changed:
         print(f"Revoked Agent Requests: {source} -> {target}")
     else:
@@ -308,14 +277,7 @@ def _revoke(args: argparse.Namespace) -> int:
 
 
 def _read_registry_data() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    try:
-        data = json.loads(_read_registry())
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except OSError as error:
-        fail(str(error))
+    data = read_registry_json()
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         fail("registry.json has no projects object")
@@ -342,7 +304,7 @@ def _list(args: argparse.Namespace) -> int:
             continue
         try:
             targets = _targets_list(source, entry)
-        except _CommandError as error:
+        except CommandError as error:
             fail(str(error))
         for target in dict.fromkeys(targets):
             if only is not None and source != only and target != only:
@@ -358,7 +320,7 @@ def _list(args: argparse.Namespace) -> int:
             continue
         try:
             accepts = _accepts_list(project_name, entry)
-        except _CommandError as error:
+        except CommandError as error:
             fail(str(error))
         for peer_source in dict.fromkeys(accepts):
             if only is not None and project_name != only and peer_source != only:

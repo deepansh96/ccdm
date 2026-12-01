@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from ..platform import atomic, exe, private_fs
+from ._registry import PEER_LABEL_RE
 
 WIN32 = sys.platform == "win32"
 ROOT = Path(__file__).resolve().parents[3]
@@ -51,7 +52,6 @@ _GUEST_MODES = ("member-overwrites", "none")
 _DEFAULT_GUEST_MODE = "member-overwrites"
 _DEFAULT_MACHINE_ID = "win"
 _DEFAULT_MACHINE_LABEL = "win"
-_MACHINE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _YES = ("y", "yes")
 
 _VALIDATE_REGISTRY = (
@@ -212,10 +212,10 @@ def _ask_registry() -> Dict[str, Any]:
     category = _ask_id("the category ID", "Category ID for this machine's project channels: ")
     print()
     machine_id = _ask_default("Machine id", _DEFAULT_MACHINE_ID)
-    if not _MACHINE_ID.fullmatch(machine_id):
+    if not PEER_LABEL_RE.fullmatch(machine_id):
         raise SetupError("Error: the machine id is 1 to 32 lower-case letters, digits or hyphens, starting with a letter or digit.")
     label = _ask_default("Machine label", _DEFAULT_MACHINE_LABEL)
-    if not _MACHINE_ID.fullmatch(label):
+    if not PEER_LABEL_RE.fullmatch(label):
         raise SetupError("Error: the machine label is 1 to 32 lower-case letters, digits or hyphens, starting with a letter or digit.")
     print()
     print("Guest mode: how people you invite are let into one project channel.")
