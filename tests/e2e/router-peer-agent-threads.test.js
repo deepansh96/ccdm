@@ -1,171 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { injectDiscordMessage } from "./support/bridge.js";
 import {
-  OWNER_ID,
-  createPeerWorkspace,
-  createRouterWorkspace,
-  rawRouterSocket,
-  runRouterCli,
+  MAC_BOT_ID,
+  MAC_TOKEN,
+  PEER_CHANNEL_ID,
+  WIN_BOT_ID,
+  WIN_TOKEN,
+  connectAgentProject,
+  connectAgentThread,
+  createMacAndWinWorkspaces,
+  ensureWebhooks,
+  fenceOwnerMessage,
+  parsePeerPart1,
+} from "./support/peer.js";
+import {
   seedThreads,
   startRouter,
   waitFor,
   writeProjectKey,
-  writeThreadKey,
 } from "./support/router.js";
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
-
-const PEER_CHANNEL_ID = "peer-channel-1";
-const MAC_TOKEN = "mac-bot-token";
-const WIN_TOKEN = "win-bot-token";
-const MAC_BOT_ID = "111222333444555666";
-const WIN_BOT_ID = "999888777666555444";
-
-function createMacAndWinWorkspaces({
-  macProjects = {},
-  winProjects = {},
-  macExtra = {},
-  winExtra = {},
-  macTargets = ["win:beta-win"],
-  macAccepts = undefined,
-  winTargets = undefined,
-  winAccepts = ["mac:alpha"],
-  alphaType = "claude",
-  betaWinType = "codex",
-} = {}) {
-  const workspaceA = createRouterWorkspace({
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "mac" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { win: { bot_user_id: WIN_BOT_ID } },
-    projects: {
-      alpha: {
-        channel_id: "alpha-channel",
-        type: alphaType,
-        transport: "router",
-        ...(macTargets ? { agent_message_targets: macTargets } : {}),
-        ...(macAccepts ? { agent_message_accepts: macAccepts } : {}),
-      },
-      ...macProjects,
-    },
-    ...macExtra,
-  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
-
-  const workspaceB = createPeerWorkspace(workspaceA, {
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "win" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { mac: { bot_user_id: MAC_BOT_ID } },
-    projects: {
-      "beta-win": {
-        channel_id: "beta-win-channel",
-        type: betaWinType,
-        transport: "router",
-        ...(winTargets ? { agent_message_targets: winTargets } : {}),
-        ...(winAccepts ? { agent_message_accepts: winAccepts } : {}),
-      },
-      ...winProjects,
-    },
-    ...winExtra,
-  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
-
-  return { workspaceA, workspaceB };
-}
-
-async function ensureWebhooks(workspace, projects) {
-  for (const project of projects) {
-    const result = await runRouterCli(workspace, ["ensure-webhook", project]);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  }
-}
-
-async function rawClient(workspace, hello) {
-  const socket = await rawRouterSocket(workspace);
-  socket.send({ type: "hello", v: 1, ...hello });
-  const answer = await waitFor(
-    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
-    () => `${hello.role} hello: ${JSON.stringify(socket.frames)}`,
-  );
-  let requests = 0;
-  return {
-    ...socket,
-    hello: answer,
-    get events() {
-      return socket.frames.filter((frame) => frame.type === "event");
-    },
-    async request(op, args = {}, timeoutMs = 5000) {
-      const id = `request-${++requests}`;
-      socket.send({ type: "request", id, op, args });
-      return waitFor(
-        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
-        () => `${op} response: ${JSON.stringify(socket.frames)}`,
-        timeoutMs,
-      );
-    },
-  };
-}
-
-function connectAgentProject(workspace, project, key, { capabilities = ["agent_messages"] } = {}) {
-  return rawClient(workspace, {
-    role: "project",
-    project,
-    key,
-    ...(capabilities ? { capabilities } : {}),
-  });
-}
-
-async function connectAgentThread(workspace, {
-  project,
-  threadId,
-  provider = "claude",
-  key,
-  capabilities = ["agent_messages"],
-  listener,
-} = {}) {
-  if (key === undefined) {
-    key = `${threadId}-key`;
-    writeThreadKey(workspace, threadId, key);
-  }
-  return rawClient(workspace, {
-    role: "thread",
-    project,
-    thread_id: threadId,
-    provider,
-    key,
-    ...(capabilities ? { capabilities } : {}),
-    ...(listener === undefined ? {} : { listener }),
-  });
-}
-
-async function fenceOwnerMessage(workspace, client, channelId, id) {
-  injectDiscordMessage(workspace, {
-    id,
-    channelId,
-    content: `fence ${id}`,
-    author: { id: OWNER_ID, username: "Owner" },
-  });
-  await waitFor(
-    () => client.events.some((event) => event.event === "message" && event.message_id === id),
-    () => `fence ${id}: ${JSON.stringify(client.events)}`,
-  );
-}
-
-function parsePeerPart1(content) {
-  const firstNl = content.indexOf("\n");
-  const secondNl = content.indexOf("\n", firstNl + 1);
-  return {
-    header: content.slice(0, firstNl),
-    envelope: JSON.parse(content.slice(firstNl + 1, secondNl)),
-    body: content.slice(secondNl + 1),
-  };
-}
 
 test("a thread session on A sends to win:beta-win, B names alpha-claude › fix-login @ mac, and the reply returns to that thread", async () => {
   const { workspaceA, workspaceB } = createMacAndWinWorkspaces({ alphaType: "codex" });

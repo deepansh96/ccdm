@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import test from "node:test";
 
 import { injectDiscordMessage } from "./support/bridge.js";
 import {
+  MAC_BOT_ID,
+  MAC_TOKEN,
+  PEER_CHANNEL_ID,
+  WIN_BOT_ID,
+  WIN_TOKEN,
+  connectAgentProject,
+  createMacAndWinWorkspaces,
+  ensureWebhooks,
+  parsePeerPart1,
+  reactionsByTokenOn,
+  sha256,
+} from "./support/peer.js";
+import {
   OWNER_ID,
-  createPeerWorkspace,
-  createRouterWorkspace,
-  rawRouterSocket,
   runRouterCli,
   startRouter,
   waitFor,
@@ -18,117 +27,6 @@ import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
-
-const PEER_CHANNEL_ID = "peer-channel-1";
-const MAC_TOKEN = "mac-bot-token";
-const WIN_TOKEN = "win-bot-token";
-const MAC_BOT_ID = "111222333444555666";
-const WIN_BOT_ID = "999888777666555444";
-
-function createMacAndWinWorkspaces({
-  macProjects = {},
-  winProjects = {},
-  macExtra = {},
-  winExtra = {},
-  macTargets = ["win:beta-win"],
-  macAccepts = undefined,
-  winTargets = undefined,
-  winAccepts = ["mac:alpha"],
-} = {}) {
-  const workspaceA = createRouterWorkspace({
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "mac" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { win: { bot_user_id: WIN_BOT_ID } },
-    projects: {
-      alpha: {
-        channel_id: "alpha-channel",
-        type: "claude",
-        transport: "router",
-        ...(macTargets ? { agent_message_targets: macTargets } : {}),
-        ...(macAccepts ? { agent_message_accepts: macAccepts } : {}),
-      },
-      ...macProjects,
-    },
-    ...macExtra,
-  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
-
-  const workspaceB = createPeerWorkspace(workspaceA, {
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "win" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { mac: { bot_user_id: MAC_BOT_ID } },
-    projects: {
-      "beta-win": {
-        channel_id: "beta-win-channel",
-        type: "codex",
-        transport: "router",
-        ...(winTargets ? { agent_message_targets: winTargets } : {}),
-        ...(winAccepts ? { agent_message_accepts: winAccepts } : {}),
-      },
-      ...winProjects,
-    },
-    ...winExtra,
-  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
-
-  return { workspaceA, workspaceB };
-}
-
-async function ensureWebhooks(workspace, projects) {
-  for (const project of projects) {
-    const result = await runRouterCli(workspace, ["ensure-webhook", project]);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  }
-}
-
-async function connectAgentProject(workspace, project, key, { capabilities = ["agent_messages"] } = {}) {
-  const socket = await rawRouterSocket(workspace);
-  socket.send({
-    type: "hello",
-    v: 1,
-    role: "project",
-    project,
-    key,
-    ...(capabilities ? { capabilities } : {}),
-  });
-  const hello = await waitFor(
-    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
-    () => `${project} hello: ${JSON.stringify(socket.frames)}`,
-  );
-  let requests = 0;
-  return {
-    ...socket,
-    hello,
-    get events() {
-      return socket.frames.filter((frame) => frame.type === "event");
-    },
-    async request(op, args = {}, timeoutMs = 5000) {
-      const id = `request-${++requests}`;
-      socket.send({ type: "request", id, op, args });
-      return waitFor(
-        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
-        () => `${op} response: ${JSON.stringify(socket.frames)}`,
-        timeoutMs,
-      );
-    },
-  };
-}
-
-function sha256(text) {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function parsePeerPart1(content) {
-  const firstNl = content.indexOf("\n");
-  const secondNl = content.indexOf("\n", firstNl + 1);
-  return {
-    header: content.slice(0, firstNl),
-    envelope: JSON.parse(content.slice(firstNl + 1, secondNl)),
-    body: content.slice(secondNl + 1),
-  };
-}
 
 test("Agent Reply crosses from B to A, links both conversations with ✅, marks 📥, delivers to A, and uses empty allowed_mentions", async () => {
   const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
@@ -304,12 +202,6 @@ test("Agent Reply crosses from B to A, links both conversations with ✅, marks 
     }
   }
 });
-
-function reactionsByTokenOn(discord, channelId, messageId, token) {
-  return (discord.reactions ?? [])
-    .filter((r) => r.channelId === channelId && r.messageId === messageId && r.authorization === `Bot ${token}`)
-    .map((r) => decodeURIComponent(r.emoji));
-}
 
 test("multi-part Agent Reply crosses in several parts, delivers exact literal text once, and supports same-launch redelivery + ack", async () => {
   const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
