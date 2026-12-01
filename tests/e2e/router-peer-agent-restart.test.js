@@ -1,146 +1,34 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 
-import { injectDiscordMessage } from "./support/bridge.js";
+import {
+  MAC_BOT_ID,
+  MAC_TOKEN,
+  PEER_CHANNEL_ID,
+  WIN_BOT_ID,
+  WIN_TOKEN,
+  connectAgentProject,
+  createMacAndWinWorkspaces,
+  ensureWebhooks,
+  fenceOwnerMessage,
+  holdGatewayDown,
+  reactionsByTokenOn,
+  wakeGateway,
+} from "./support/peer.js";
 import { replaceFile } from "./support/platform.js";
 import {
-  OWNER_ID,
-  createPeerWorkspace,
-  createRouterWorkspace,
   killRouter,
-  routerSocketPath,
   runRouterCli,
   startRouter,
   waitFor,
   writeProjectKey,
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
-import { cleanup, registerTeardownCallback } from "./support/teardown.js";
+import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
-
-const PEER_CHANNEL_ID = "peer-channel-1";
-const MAC_TOKEN = "mac-bot-token";
-const WIN_TOKEN = "win-bot-token";
-const MAC_BOT_ID = "111222333444555666";
-const WIN_BOT_ID = "999888777666555444";
-
-function createMacAndWinWorkspaces({
-  macProjects = {},
-  winProjects = {},
-  macExtra = {},
-  winExtra = {},
-  macTargets = ["win:beta-win"],
-  winAccepts = ["mac:alpha"],
-} = {}) {
-  const workspaceA = createRouterWorkspace({
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "mac" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { win: { bot_user_id: WIN_BOT_ID } },
-    projects: {
-      alpha: {
-        channel_id: "alpha-channel",
-        type: "claude",
-        transport: "router",
-        agent_message_targets: macTargets,
-      },
-      ...macProjects,
-    },
-    ...macExtra,
-  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
-
-  const workspaceB = createPeerWorkspace(workspaceA, {
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "win" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { mac: { bot_user_id: MAC_BOT_ID } },
-    projects: {
-      "beta-win": {
-        channel_id: "beta-win-channel",
-        type: "codex",
-        transport: "router",
-        agent_message_accepts: winAccepts,
-      },
-      ...winProjects,
-    },
-    ...winExtra,
-  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
-
-  return { workspaceA, workspaceB };
-}
-
-async function ensureWebhooks(workspace, projects) {
-  for (const project of projects) {
-    const result = await runRouterCli(workspace, ["ensure-webhook", project]);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  }
-}
-
-async function rawClient(workspace, hello) {
-  const socket = net.connect(routerSocketPath(workspace));
-  registerTeardownCallback(() => socket.destroy());
-  await new Promise((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
-  const frames = [];
-  let buffer = "";
-  socket.setEncoding("utf8");
-  socket.on("data", (chunk) => {
-    buffer += chunk;
-    let newline;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline);
-      buffer = buffer.slice(newline + 1);
-      if (line.trim()) frames.push(JSON.parse(line));
-    }
-  });
-  const closed = new Promise((resolve) => socket.once("close", resolve));
-  const send = (frame) => socket.write(typeof frame === "string" ? frame : `${JSON.stringify(frame)}\n`);
-  send({ type: "hello", v: 1, ...hello });
-  const answer = await waitFor(
-    () => frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
-    () => `${hello.role} hello: ${JSON.stringify(frames)}`,
-  );
-  let requests = 0;
-  return {
-    frames,
-    closed,
-    send,
-    close() {
-      socket.destroy();
-      return closed;
-    },
-    hello: answer,
-    get events() {
-      return frames.filter((frame) => frame.type === "event");
-    },
-    async request(op, args = {}, timeoutMs = 5000) {
-      const id = `request-${++requests}`;
-      send({ type: "request", id, op, args });
-      return waitFor(
-        () => frames.find((frame) => frame.type === "response" && frame.id === id),
-        () => `${op} response: ${JSON.stringify(frames)}`,
-        timeoutMs,
-      );
-    },
-  };
-}
-
-function connectAgentProject(workspace, project, key, { capabilities = ["agent_messages"] } = {}) {
-  return rawClient(workspace, {
-    role: "project",
-    project,
-    key,
-    ...(capabilities ? { capabilities } : {}),
-  });
-}
 
 function discordState(workspace) {
   return readState(workspace.discordStateDir ?? workspace.stateDir).fixtures.discord;
@@ -190,65 +78,6 @@ async function assertLedgerOk(workspace) {
   assert.equal(status.agent_messages?.ledger?.ok, true, JSON.stringify(status.agent_messages));
   assert.equal(status.agent_messages?.ledger?.error, null, JSON.stringify(status.agent_messages));
   return status;
-}
-
-function reactionsByTokenOn(discord, channelId, messageId, token) {
-  return (discord.reactions ?? [])
-    .filter((r) => r.channelId === channelId && r.messageId === messageId && r.authorization === `Bot ${token}`)
-    .map((r) => decodeURIComponent(r.emoji));
-}
-
-function holdGatewayDown(workspace, botUserId) {
-  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
-    state.fixtures.discord.gatewayDown ||= {};
-    state.fixtures.discord.gatewayDown[botUserId] = true;
-  });
-}
-
-function wakeGateway(workspace, botUserId, event = "shardResume") {
-  let deliveredCountBefore = 0;
-  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
-    const discord = state.fixtures.discord;
-    deliveredCountBefore = (discord.deliveredGatewayEvents ?? [])
-      .filter((entry) => entry.clientUserId === botUserId && entry.event === event).length;
-    if (discord.gatewayDown) delete discord.gatewayDown[botUserId];
-    const currentSeq = Number(discord.eventSeq) || 0;
-    discord.clientCursors ||= {};
-    discord.clientCursors[botUserId] = {
-      injectedSinceSeq: currentSeq,
-      botSinceSeq: currentSeq,
-    };
-    const nextSeq = currentSeq + 1;
-    discord.eventSeq = nextSeq;
-    discord.injectedGatewayEvents ||= [];
-    discord.injectedGatewayEvents.push({
-      event,
-      targetUserId: botUserId,
-      deliveredTo: [],
-      seq: nextSeq,
-    });
-  });
-  return waitFor(
-    () => {
-      const delivered = (readState(workspace.discordStateDir ?? workspace.stateDir).fixtures.discord.deliveredGatewayEvents ?? [])
-        .filter((entry) => entry.clientUserId === botUserId && entry.event === event);
-      return delivered.length > deliveredCountBefore;
-    },
-    () => `gateway ${event} delivered to ${botUserId}`,
-  );
-}
-
-async function fenceOwnerMessage(workspace, client, channelId, id) {
-  injectDiscordMessage(workspace, {
-    id,
-    channelId,
-    content: `fence ${id}`,
-    author: { id: OWNER_ID, username: "Owner" },
-  });
-  await waitFor(
-    () => client.events.some((event) => event.event === "message" && event.message_id === id),
-    () => `fence ${id}: ${JSON.stringify(client.events)}`,
-  );
 }
 
 test("A killed after accepting a peer send and before posting the sender-side record recovers with one record, one Peer Channel set, and one delivery on B", async () => {
