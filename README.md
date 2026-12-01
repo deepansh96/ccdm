@@ -19,8 +19,15 @@ Router (local daemon, holds the root token)
   └── website session    ← Session Scope: #website only
 ```
 
+## Walkthrough video
+
+[![CCDM walkthrough: set up once from your terminal, then run everything from Discord (3:06)](docs/media/ccdm-walkthrough-poster.png)](docs/media/ccdm-walkthrough.mp4)
+
+A 3-minute captioned walkthrough for a first setup: create the root bot once on the Developer Portal, let Claude Code or Codex run the setup once, then register projects and use threads, Agent Messages, guests, auto-start on reboot and the optional usage report, all by messaging root in Discord. Click the image to open the video ([mp4](docs/media/ccdm-walkthrough.mp4)). It uses made-up names and data.
+
 ## Contents
 
+- **Start here:** [Walkthrough video](#walkthrough-video)
 - **Setup:** [Prerequisites](#prerequisites) · [Creating the root bot](#creating-the-root-bot) · [Quick Start](#quick-start) · [Manual Setup](#manual-setup) · [Registering a New Project](#registering-a-new-project)
 - **Concepts:** [How It Works](#how-it-works) · [The Router](#the-router) · [Session Scope](#session-scope) · [Project sessions](#project-sessions) · [Thread Conversations](#thread-conversations) · [Agent Messages](#agent-messages) · [Accounts and homes](#accounts-and-homes) · [Project Guests](#project-guests) · [Project Conversation state](#project-conversation-state) · [Usage Report](#usage-report)
 - **Operations:** [Commands](#commands) · [Resuming a conversation](#resuming-a-conversation) · [Router operations](#router-operations) · [Cutover and retirement](#cutover-and-retirement) · [Scheduled Usage Stats Poster](#scheduled-usage-stats-poster) · [Auto-Start on Reboot](#auto-start-on-reboot-macos) · [Preventing Sleep](#preventing-sleep) · [Running on Windows](#running-on-windows)
@@ -1218,7 +1225,7 @@ ccdm/
   setup.sh                   # Interactive first-run setup
   restart-root-agent.sh      # Start or restart root Claude as a Router client
   restart-root-codex-agent.sh # Start or restart root Codex as a Router client
-  docs/                      # thread-supervisor.md, conversation-reminders.md, ADRs
+  docs/                      # thread-supervisor.md, conversation-reminders.md, ADRs, media/ (walkthrough video)
   scripts/
     router.js                # The Router daemon and its CLI (serve, status, preflight, webhooks, probe)
     router/                  # Router modules: socket server, client library, ops, webhooks, agent-messages, emergency fallback
