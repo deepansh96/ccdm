@@ -363,6 +363,58 @@ function createPeerChannel({ context, getTable = null, log }) {
     };
   }
 
+  const inboundKinds = Object.assign(Object.create(null), {
+    request: {
+      isValidEnvelope: isValidRequestEnvelope,
+      isKnown: info => handlers.isKnownRequest?.(info),
+      buildSinglePart: ({ channelId, senderPeerLabel, envelope, messageId, part1TimestampMs, stripped, fromStartupCatchUp }) => ({
+        peerChannelId: channelId,
+        fromMachine: senderPeerLabel,
+        toMachine: envelope.to_machine,
+        requestId: envelope.id,
+        part1MessageId: messageId,
+        part1TimestampMs,
+        part1Timestamp: new Date(part1TimestampMs).toISOString(),
+        partMessageIds: [messageId],
+        from: envelope.from,
+        target: envelope.target,
+        depth: envelope.depth,
+        timeoutMinutes: envelope.timeout_minutes,
+        chars: envelope.chars,
+        sha256: stripped.ok ? envelope.sha256 : null,
+        senderPost: envelope.sender_post ?? null,
+        text: stripped.body,
+        fromStartupCatchUp: Boolean(fromStartupCatchUp),
+      }),
+      buildAssembled: buildAssembledRequest,
+      deliver: assembled => handlers.onRequest?.(assembled),
+    },
+    reply: {
+      isValidEnvelope: isValidReplyEnvelope,
+      isKnown: info => handlers.isKnownReply?.(info),
+      buildSinglePart: ({ channelId, senderPeerLabel, envelope, messageId, part1TimestampMs, stripped }) => ({
+        peerChannelId: channelId,
+        fromMachine: senderPeerLabel,
+        toMachine: envelope.to_machine,
+        requestId: envelope.id,
+        part1MessageId: messageId,
+        part1TimestampMs,
+        part1Timestamp: new Date(part1TimestampMs).toISOString(),
+        lastPartTimestampMs: part1TimestampMs,
+        lastPartTimestamp: new Date(part1TimestampMs).toISOString(),
+        partMessageIds: [messageId],
+        from: envelope.from,
+        chars: envelope.chars,
+        sha256: stripped.ok ? envelope.sha256 : null,
+        requestPost: envelope.request_post ?? null,
+        replyPost: envelope.reply_post ?? null,
+        text: stripped.body,
+      }),
+      buildAssembled: buildAssembledReply,
+      deliver: assembled => handlers.onReply?.(assembled),
+    },
+  });
+
   async function processInboundMessage(message, { onlyReplyForRequestId = null, fromStartupCatchUp = false } = {}) {
     if (closed || !message) return;
     const table = getTable?.() ?? null;
@@ -399,43 +451,37 @@ function createPeerChannel({ context, getTable = null, log }) {
 
     if (!parsed.continuation) {
       const { envelope, body } = parsed;
-      if (envelope.kind === "request") {
-        if (!isValidRequestEnvelope(envelope)) return;
-        if (envelope.from_machine !== senderPeerLabel) return;
-        if (envelope.to_machine !== table.machineLabel) return;
+      const kind = envelope.kind;
+      const spec = inboundKinds[kind];
+      if (!spec) return;
+      if (!spec.isValidEnvelope(envelope)) return;
+      if (envelope.from_machine !== senderPeerLabel) return;
+      if (envelope.to_machine !== table.machineLabel) return;
 
-        const part1TimestampMs = extractTimestampMs(message);
-        if (!Number.isFinite(part1TimestampMs)) return;
-        observeMessageTimestamp(part1TimestampMs, now);
+      const part1TimestampMs = extractTimestampMs(message);
+      if (!Number.isFinite(part1TimestampMs)) return;
+      observeMessageTimestamp(part1TimestampMs, now);
 
-        if (handlers.isKnownRequest?.({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
-          return;
-        }
+      if (spec.isKnown({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
+        return;
+      }
 
-        const strippedPart1 = stripPartEnd(body, envelope.part_end);
-        if (envelope.parts === 1) {
-          await handlers.onRequest?.({
-            peerChannelId: channelId,
-            fromMachine: senderPeerLabel,
-            toMachine: envelope.to_machine,
-            requestId: envelope.id,
-            part1MessageId: messageId,
-            part1TimestampMs,
-            part1Timestamp: new Date(part1TimestampMs).toISOString(),
-            partMessageIds: [messageId],
-            from: envelope.from,
-            target: envelope.target,
-            depth: envelope.depth,
-            timeoutMinutes: envelope.timeout_minutes,
-            chars: envelope.chars,
-            sha256: strippedPart1.ok ? envelope.sha256 : null,
-            senderPost: envelope.sender_post ?? null,
-            text: strippedPart1.body,
-            fromStartupCatchUp: Boolean(fromStartupCatchUp),
-          });
-          return;
-        }
+      const stripped = stripPartEnd(body, envelope.part_end);
+      if (envelope.parts === 1) {
+        await spec.deliver(spec.buildSinglePart({
+          channelId,
+          senderPeerLabel,
+          envelope,
+          messageId,
+          part1TimestampMs,
+          stripped,
+          fromStartupCatchUp,
+        }));
+        return;
+      }
 
+      const key = `${senderPeerLabel}:${kind}:${envelope.id}`;
+      if (kind === "request") {
         const earlyHandled = await handlers.onRequestPart1?.({
           peerChannelId: channelId,
           fromMachine: senderPeerLabel,
@@ -450,127 +496,68 @@ function createPeerChannel({ context, getTable = null, log }) {
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
           parts: envelope.parts,
-          bodyLength: strippedPart1.ok
-            ? strippedPart1.body.length
+          bodyLength: stripped.ok
+            ? stripped.body.length
             : (typeof envelope.chars === "number" ? envelope.chars + 1 : body.length),
           fromStartupCatchUp: Boolean(fromStartupCatchUp),
         });
-        const key = `${senderPeerLabel}:request:${envelope.id}`;
         if (earlyHandled) {
           assemblies.delete(key);
           return;
         }
-
-        let entry = assemblies.get(key);
-        if (!entry) {
-          entry = {
-            createdAtMs: now,
-            expiresAtMs: null,
-            envelope: null,
-            part1MessageId: null,
-            extraPart1MessageIds: new Set(),
-            part1TimestampMs: null,
-            fromStartupCatchUp: Boolean(fromStartupCatchUp),
-            parts: new Map(),
-          };
-          assemblies.set(key, entry);
-        } else if (fromStartupCatchUp) {
-          entry.fromStartupCatchUp = true;
-        }
-        if (!entry.envelope) {
-          const cappedTimeout = Math.min(envelope.timeout_minutes, MAX_TIMEOUT_MINUTES);
-          entry.envelope = envelope;
-          entry.part1MessageId = messageId;
-          entry.part1TimestampMs = part1TimestampMs;
-          entry.expiresAtMs = part1TimestampMs + cappedTimeout * minuteMs();
-          entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
-          // Drop any waiting continuation parts whose total disagrees with part 1.
-          for (const [partNum, piece] of [...entry.parts.entries()]) {
-            if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
-          }
-        } else if (
-          messageId !== entry.part1MessageId
-          && envelope.parts === entry.envelope.parts
-          && envelope.chars === entry.envelope.chars
-          && envelope.sha256 === entry.envelope.sha256
-          && body === entry.parts.get(1)?.body
-        ) {
-          entry.extraPart1MessageIds ||= new Set();
-          entry.extraPart1MessageIds.add(messageId);
-        }
-        const assembled = buildAssembledRequest(entry, senderPeerLabel, channelId);
-        if (assembled) {
-          assemblies.delete(key);
-          await handlers.onRequest?.(assembled);
-        }
-        return;
       }
 
-      if (envelope.kind === "reply") {
-        if (!isValidReplyEnvelope(envelope)) return;
-        if (envelope.from_machine !== senderPeerLabel) return;
-        if (envelope.to_machine !== table.machineLabel) return;
-
-        const part1TimestampMs = extractTimestampMs(message);
-        if (!Number.isFinite(part1TimestampMs)) return;
-        observeMessageTimestamp(part1TimestampMs, now);
-
-        if (handlers.isKnownReply?.({ fromMachine: senderPeerLabel, requestId: envelope.id, messageId })) {
-          return;
+      let entry = assemblies.get(key);
+      if (!entry) {
+        entry = {
+          createdAtMs: now,
+          expiresAtMs: null,
+          envelope: null,
+          part1MessageId: null,
+          extraPart1MessageIds: new Set(),
+          part1TimestampMs: null,
+          fromStartupCatchUp: Boolean(fromStartupCatchUp),
+          parts: new Map(),
+        };
+        assemblies.set(key, entry);
+      } else if (kind === "request" && fromStartupCatchUp) {
+        entry.fromStartupCatchUp = true;
+      }
+      if (!entry.envelope) {
+        entry.envelope = envelope;
+        entry.part1MessageId = messageId;
+        entry.part1TimestampMs = part1TimestampMs;
+        if (kind === "request") {
+          const cappedTimeout = Math.min(envelope.timeout_minutes, MAX_TIMEOUT_MINUTES);
+          entry.expiresAtMs = part1TimestampMs + cappedTimeout * minuteMs();
         }
-
-        if (envelope.parts === 1) {
-          const strippedReply = stripPartEnd(body, envelope.part_end);
-          await handlers.onReply?.({
-            peerChannelId: channelId,
-            fromMachine: senderPeerLabel,
-            toMachine: envelope.to_machine,
-            requestId: envelope.id,
-            part1MessageId: messageId,
-            part1TimestampMs,
-            part1Timestamp: new Date(part1TimestampMs).toISOString(),
-            lastPartTimestampMs: part1TimestampMs,
-            lastPartTimestamp: new Date(part1TimestampMs).toISOString(),
-            partMessageIds: [messageId],
-            from: envelope.from,
-            chars: envelope.chars,
-            sha256: strippedReply.ok ? envelope.sha256 : null,
-            requestPost: envelope.request_post ?? null,
-            replyPost: envelope.reply_post ?? null,
-            text: strippedReply.body,
-          });
-          return;
+        entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
+        // Drop any waiting continuation parts whose total disagrees with part 1.
+        for (const [partNum, piece] of [...entry.parts.entries()]) {
+          if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
         }
-
-        const key = `${senderPeerLabel}:reply:${envelope.id}`;
-        let entry = assemblies.get(key);
-        if (!entry) {
-          entry = { createdAtMs: now, expiresAtMs: null, envelope: null, part1MessageId: null, part1TimestampMs: null, parts: new Map() };
-          assemblies.set(key, entry);
-        }
-        if (!entry.envelope) {
-          entry.envelope = envelope;
-          entry.part1MessageId = messageId;
-          entry.part1TimestampMs = part1TimestampMs;
-          entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
-          for (const [partNum, piece] of [...entry.parts.entries()]) {
-            if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
-          }
-        }
-        const assembled = buildAssembledReply(entry, senderPeerLabel, channelId);
-        if (assembled) {
-          assemblies.delete(key);
-          await handlers.onReply?.(assembled);
-        }
+      } else if (
+        kind === "request"
+        && messageId !== entry.part1MessageId
+        && envelope.parts === entry.envelope.parts
+        && envelope.chars === entry.envelope.chars
+        && envelope.sha256 === entry.envelope.sha256
+        && body === entry.parts.get(1)?.body
+      ) {
+        entry.extraPart1MessageIds ||= new Set();
+        entry.extraPart1MessageIds.add(messageId);
+      }
+      const assembled = spec.buildAssembled(entry, senderPeerLabel, channelId);
+      if (assembled) {
+        assemblies.delete(key);
+        await spec.deliver(assembled);
       }
       return;
     }
 
-    if (parsed.kind !== "request" && parsed.kind !== "reply") return;
-    const isKnown = parsed.kind === "request"
-      ? handlers.isKnownRequest?.({ fromMachine: senderPeerLabel, requestId: parsed.id, messageId })
-      : handlers.isKnownReply?.({ fromMachine: senderPeerLabel, requestId: parsed.id, messageId });
-    if (isKnown) return;
+    const spec = inboundKinds[parsed.kind];
+    if (!spec) return;
+    if (spec.isKnown({ fromMachine: senderPeerLabel, requestId: parsed.id, messageId })) return;
 
     const partTimestampMs = extractTimestampMs(message);
     if (parsed.kind === "reply" && !Number.isFinite(partTimestampMs)) return;
@@ -583,6 +570,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         expiresAtMs: null,
         envelope: null,
         part1MessageId: null,
+        extraPart1MessageIds: new Set(),
         part1TimestampMs: null,
         fromStartupCatchUp: Boolean(fromStartupCatchUp),
         parts: new Map(),
@@ -601,18 +589,10 @@ function createPeerChannel({ context, getTable = null, log }) {
       });
     }
     if (entry.envelope) {
-      if (parsed.kind === "request") {
-        const assembled = buildAssembledRequest(entry, senderPeerLabel, channelId);
-        if (assembled) {
-          assemblies.delete(key);
-          await handlers.onRequest?.(assembled);
-        }
-      } else {
-        const assembled = buildAssembledReply(entry, senderPeerLabel, channelId);
-        if (assembled) {
-          assemblies.delete(key);
-          await handlers.onReply?.(assembled);
-        }
+      const assembled = spec.buildAssembled(entry, senderPeerLabel, channelId);
+      if (assembled) {
+        assemblies.delete(key);
+        await spec.deliver(assembled);
       }
     }
   }
