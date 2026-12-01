@@ -1090,3 +1090,123 @@ test("peer log ignores 📥 from owner, third bot, own bot, and continuation par
   assertOk(winLogJson);
   assert.equal(JSON.parse(winLogJson.stdout)[0].peer_state, "not seen");
 });
+
+test("log rejects explicit null on peer optional ledger fields and missing delivered_to_live_session on peer reply in parity with JS ledger", async () => {
+  const workspace = createRouterWorkspace(routerRegistry());
+  fs.mkdirSync(workspace.routerStateDir, { recursive: true, mode: 0o700 });
+  const now = "2026-12-01T12:00:00.000Z";
+  const expires = "2026-12-01T12:30:00.000Z";
+  const baseRequest = {
+    v: 1,
+    at: now,
+    type: "request",
+    request_id: "req-f30000000001",
+    from: { project: "alpha", provider: "claude", conversation_id: "alpha-channel", machine: "mac" },
+    to: { project: "beta-win", provider: "codex", conversation_id: "beta-win-channel" },
+    to_launch: "launch-beta",
+    text: "hello",
+    depth: 1,
+    expires_at: expires,
+    idempotency_key: "peer:mac:req-f30000000001",
+  };
+  const baseRefusal = {
+    v: 1,
+    at: now,
+    type: "refusal",
+    refusal_id: "ref-f30000000001",
+    op: "agent_request",
+    from: { project: "alpha", provider: "claude", conversation_id: "alpha-channel", machine: "mac" },
+    code: "not_accepted",
+    message: "not accepted",
+    idempotency_key: "peer:mac:req-f30000000002",
+  };
+  const baseExpired = {
+    v: 1,
+    at: now,
+    type: "expired",
+    request_id: "req-f30000000001",
+  };
+  const basePeerReply = {
+    v: 1,
+    at: now,
+    type: "reply",
+    request_id: "req-f30000000001",
+    from: { project: "beta-win", provider: "codex", conversation_id: "beta-win-channel" },
+    from_launch: "launch-beta",
+    to: { project: "alpha", machine: "mac" },
+    text: "answer",
+    idempotency_key: "rep-f3-1",
+    delivered_to_live_session: null,
+  };
+
+  const invalidCases = [
+    {
+      name: "request peer_extra_part1_ids: null",
+      record: { ...baseRequest, peer_extra_part1_ids: null },
+      pattern: /invalid agent message ledger line 1: request invalid peer_extra_part1_ids/,
+    },
+    {
+      name: "refusal peer_extra_part1_ids: null",
+      record: { ...baseRefusal, peer_extra_part1_ids: null },
+      pattern: /invalid agent message ledger line 1: refusal invalid peer_extra_part1_ids/,
+    },
+    {
+      name: "refusal peer_part_message_ids: null",
+      record: { ...baseRefusal, peer_part_message_ids: null },
+      pattern: /invalid agent message ledger line 1: refusal invalid peer_part_message_ids/,
+    },
+    {
+      name: "expired reason: null",
+      record: { ...baseExpired, reason: null },
+      pattern: /invalid agent message ledger line 1: expired invalid reason/,
+    },
+    {
+      name: "expired reason: empty string",
+      record: { ...baseExpired, reason: "   " },
+      pattern: /invalid agent message ledger line 1: expired invalid reason/,
+    },
+    {
+      name: "peer reply missing delivered_to_live_session",
+      record: (() => {
+        const copy = { ...basePeerReply };
+        delete copy.delivered_to_live_session;
+        return copy;
+      })(),
+      pattern: /invalid agent message ledger line 1: reply missing delivered_to_live_session/,
+    },
+  ];
+
+  for (const { name, record, pattern } of invalidCases) {
+    fs.writeFileSync(ledgerFile(workspace), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    const textResult = await runLog(workspace);
+    assertFailed(textResult, pattern);
+    const jsonResult = await runLog(workspace, ["--json"]);
+    assertFailed(jsonResult, pattern);
+    assert.ok(name);
+  }
+
+  // Omitted optional fields, empty arrays, valid expired.reason, null delivered_to_live_session on peer reply,
+  // and null discord_timestamp on peer_post_part remain accepted in both validators.
+  const validLines = [
+    baseRequest,
+    { ...baseRequest, request_id: "req-f30000000003", idempotency_key: "peer:mac:req-f30000000003", peer_extra_part1_ids: [] },
+    baseRefusal,
+    { ...baseRefusal, refusal_id: "ref-f30000000002", idempotency_key: "peer:mac:req-f30000000004", peer_extra_part1_ids: [], peer_part_message_ids: [] },
+    { ...baseExpired, reason: "peer_channel_not_found" },
+    basePeerReply,
+    {
+      v: 1,
+      at: now,
+      type: "peer_post_part",
+      request_id: "req-f30000000001",
+      kind: "request",
+      channel_id: "peer-channel",
+      part_index: 0,
+      part_count: 1,
+      message_id: "msg-1",
+      discord_timestamp: null,
+    },
+  ];
+  fs.writeFileSync(ledgerFile(workspace), `${validLines.map(r => JSON.stringify(r)).join("\n")}\n`, { mode: 0o600 });
+  assertOk(await runLog(workspace, ["--json"]));
+});

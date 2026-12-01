@@ -352,6 +352,10 @@ def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ""
 
 
+def _is_non_empty_str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(_is_non_empty_str(item) for item in value)
+
+
 def _is_valid_iso(value: Any) -> bool:
     if not isinstance(value, str) or not value:
         return False
@@ -416,10 +420,7 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "request invalid expires_at"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "request missing idempotency_key"
-        extra_part1s = record.get("peer_extra_part1_ids")
-        if extra_part1s is not None and (
-            not isinstance(extra_part1s, list) or not all(_is_non_empty_str(item) for item in extra_part1s)
-        ):
+        if "peer_extra_part1_ids" in record and not _is_non_empty_str_list(record["peer_extra_part1_ids"]):
             return "request invalid peer_extra_part1_ids"
         return None
     if rec_type == "refusal":
@@ -435,15 +436,9 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "refusal missing key"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "refusal missing key"
-        extra_part1s = record.get("peer_extra_part1_ids")
-        if extra_part1s is not None and (
-            not isinstance(extra_part1s, list) or not all(_is_non_empty_str(item) for item in extra_part1s)
-        ):
+        if "peer_extra_part1_ids" in record and not _is_non_empty_str_list(record["peer_extra_part1_ids"]):
             return "refusal invalid peer_extra_part1_ids"
-        part_ids = record.get("peer_part_message_ids")
-        if part_ids is not None and (
-            not isinstance(part_ids, list) or not all(_is_non_empty_str(item) for item in part_ids)
-        ):
+        if "peer_part_message_ids" in record and not _is_non_empty_str_list(record["peer_part_message_ids"]):
             return "refusal invalid peer_part_message_ids"
         return None
     if rec_type == "post":
@@ -500,14 +495,22 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "reply missing idempotency_key"
         delivered = record.get("delivered_to_live_session")
         if record["to"].get("machine"):
-            if delivered is not None and not isinstance(delivered, bool):
+            if "delivered_to_live_session" not in record or (
+                delivered is not None and not isinstance(delivered, bool)
+            ):
                 return "reply missing delivered_to_live_session"
         elif not isinstance(delivered, bool):
             return "reply missing delivered_to_live_session"
         return None
-    if rec_type in ("expired", "failed"):
+    if rec_type == "expired":
         if not _is_non_empty_str(record.get("request_id")):
-            return f"{rec_type} missing request_id"
+            return "expired missing request_id"
+        if "reason" in record and not _is_non_empty_str(record["reason"]):
+            return "expired invalid reason"
+        return None
+    if rec_type == "failed":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "failed missing request_id"
         return None
     if rec_type == "mark":
         if not _is_non_empty_str(record.get("request_id")):
