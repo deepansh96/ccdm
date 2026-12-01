@@ -612,8 +612,9 @@ function createPeerChannel({ context, getTable = null, log }) {
     const seenIds = new Set(initialSeenIds);
     const chronological = [];
     let cursor = String(after);
+    let truncated = false;
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
-      if (closed) return chronological;
+      if (closed) return { messages: chronological, truncated: false };
       const page = await discordRequest("GET", `/channels/${channelId}/messages`, {
         token: context.token,
         query: { after: cursor, limit: HISTORY_PAGE_LIMIT },
@@ -631,6 +632,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       const newestId = page[0]?.id ? String(page[0].id) : "";
       if (!newestId || newestId === cursor || page.length < HISTORY_PAGE_LIMIT) break;
       cursor = newestId;
+      if (pageIndex + 1 === maxPages) truncated = true;
     }
     chronological.sort((a, b) => {
       const ta = extractTimestampMs(a);
@@ -638,7 +640,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
       return 0;
     });
-    return chronological;
+    return { messages: chronological, truncated };
   }
 
   async function readPeerMarksOnMessage({
@@ -743,12 +745,18 @@ function createPeerChannel({ context, getTable = null, log }) {
     let historyError = null;
     let chronological = [];
     try {
-      chronological = await fetchPeerHistoryAfter({
+      const historyResult = await fetchPeerHistoryAfter({
         channelId,
         after: String(part1MessageId),
         maxPages: MAX_PRE_EXPIRY_PAGES,
         initialSeenIds: new Set([String(part1MessageId)]),
       });
+      chronological = historyResult.messages;
+      if (historyResult.truncated) {
+        historyOk = false;
+        historyError = `Peer Channel pre-expiry history reached ${MAX_PRE_EXPIRY_PAGES}-page cap`;
+        log?.(`peer_pre_expiry_history_capped id=${requestId} channel=${channelId} pages=${MAX_PRE_EXPIRY_PAGES}`);
+      }
     } catch (error) {
       if (error instanceof DiscordError && error.status === 404) {
         return { ok: true, conclusive: true, reason: "Peer Channel not found (404)" };
@@ -838,12 +846,12 @@ function createPeerChannel({ context, getTable = null, log }) {
 
       let chronological;
       try {
-        chronological = await withDeadline(null, () => fetchPeerHistoryAfter({
+        ({ messages: chronological } = await withDeadline(null, () => fetchPeerHistoryAfter({
           channelId: peerChannelId,
           after: afterCursor,
           maxPages: MAX_CATCH_UP_PAGES,
           initialSeenIds,
-        }));
+        })));
       } catch (error) {
         log?.(`peer_catch_up_history_failed trigger=${trigger} channel=${peerChannelId} error=${error.message}`);
         return false;
