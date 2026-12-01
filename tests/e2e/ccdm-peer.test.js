@@ -469,3 +469,26 @@ test("on a registry with no machine object, peer channel refuses naming peer lab
   assert.deepEqual(readRegistry(workspace).machine, { label: "mac" });
   assert.equal(readRegistry(workspace).peer_channel_id, "2345678901");
 });
+
+test("peer list and peer list --json refuse machine: null with machine must be an object while succeeding without a machine key", async () => {
+  const withNull = cliWorkspace({ machine: null });
+  assert.equal("machine" in readRegistry(withNull.workspace), true);
+  assert.equal(readRegistry(withNull.workspace).machine, null);
+  const textNull = await withNull.ccdm(["peer", "list"]);
+  assertFailed(textNull, /machine must be an object/);
+  const jsonNull = await withNull.ccdm(["peer", "list", "--json"]);
+  assertFailed(jsonNull, /machine must be an object/);
+
+  const withoutKey = cliWorkspace();
+  assert.equal("machine" in readRegistry(withoutKey.workspace), false);
+  const textMissing = await withoutKey.ccdm(["peer", "list"]);
+  assertOk(textMissing);
+  assert.match(textMissing.stdout, /^label: none$/m);
+  const jsonMissing = await withoutKey.ccdm(["peer", "list", "--json"]);
+  assertOk(jsonMissing);
+  assert.deepEqual(JSON.parse(jsonMissing.stdout), {
+    label: null,
+    channel_id: null,
+    peers: [],
+  });
+});
