@@ -18,6 +18,7 @@ const VALID_DELIVERY_KINDS = new Set(["request", "reply", "notice"]);
 const VALID_PEER_MARK_DIRECTIONS = new Set(["placed", "received"]);
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
+const isNonEmptyStringArray = value => Array.isArray(value) && value.every(isNonEmptyString);
 const isPlainObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const isValidIso = value => typeof value === "string" && Number.isFinite(Date.parse(value));
 
@@ -55,6 +56,7 @@ function validateRecord(record) {
       if (!isValidIso(record.expires_at)) return "request invalid expires_at";
       if (!isNonEmptyString(record.idempotency_key)) return "request missing idempotency_key";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "request invalid delivery_id";
+      if (record.peer_extra_part1_ids !== undefined && !isNonEmptyStringArray(record.peer_extra_part1_ids)) return "request invalid peer_extra_part1_ids";
       return null;
     case "refusal":
       if (!isNonEmptyString(record.refusal_id)) return "refusal missing refusal_id";
@@ -63,6 +65,8 @@ function validateRecord(record) {
       if (!isNonEmptyString(record.code) || typeof record.message !== "string") return "refusal missing code or message";
       if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "refusal missing key";
       if (!isNonEmptyString(record.idempotency_key)) return "refusal missing key";
+      if (record.peer_extra_part1_ids !== undefined && !isNonEmptyStringArray(record.peer_extra_part1_ids)) return "refusal invalid peer_extra_part1_ids";
+      if (record.peer_part_message_ids !== undefined && !isNonEmptyStringArray(record.peer_part_message_ids)) return "refusal invalid peer_part_message_ids";
       return null;
     case "post":
       if (!isNonEmptyString(record.request_id)) return "post missing request_id";

@@ -1880,5 +1880,312 @@ test("a duplicate part 1 arriving after B already expired the request gets ⚠�
   );
 });
 
+test("multi-part request duplicate part 1 survives B restart before 📥 or refusal mark, finishes every missing mark once, and receives a later ⚠️ on both copies", async () => {
+  const peerPostPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages`;
+  const twoPartText = `${"m".repeat(1900)}--second-part-boundary--${"n".repeat(400)}`;
+
+  // Scenario 1: Taken 2-part request with duplicate part 1 past nonce dedupe;
+  // hold B's 📥 on copy 2, kill B after copy 1 gets 📥, restart B ->
+  // copy 2 gets 📥 once, A sees received, later failure on B puts ⚠️ on both copies;
+  // no second record or delivery.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restAcceptedFailures = [
+        { path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, status: 502 },
+      ];
+      state.fixtures.discord.rateLimits = [
+        { method: "POST", path: peerPostPath, skip: 1, count: null, retryAfter: 10 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    let routerA = await startRouter(workspaceA);
+    let routerB = await startRouter(workspaceB);
+
+    const alpha1 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    const betaWin1 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    const sent = await alpha1.request("agent_request", {
+      target: "win:beta-win",
+      text: twoPartText,
+      idempotency_key: "f2-multipart-taken-dup",
+    });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    const { request_id: requestId } = sent.result;
+
+    // Copy 1 (part 1 of 2) landed on Discord and reached B's assembly; A's retry is held.
+    const copy1 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const msg = (discord.messages ?? []).find(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      );
+      const held = (discord.rateLimitHits ?? []).some((h) => h.path === peerPostPath);
+      return msg && held ? msg : null;
+    }, () => `copy 1 and retry hold for ${requestId}`);
+
+    // Stop A, advance past Discord's 3-minute nonce dedupe window, and restart A while holding part 2
+    // long enough to learn copy 2's message ID and hold B's 📥 reaction on copy 2.
+    killRouter(routerA);
+    await routerA.closed;
+    await alpha1.closed;
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.clockOffsetMs = 4 * 60000;
+      state.fixtures.discord.rateLimits = [
+        { method: "POST", path: peerPostPath, skip: 1, count: null, retryAfter: 0.2 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    routerA = await startRouter(workspaceA);
+    const alpha2 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+
+    const copy2 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const part1s = (discord.messages ?? []).filter(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      );
+      const part2Held = (discord.rateLimitHits ?? []).some((h) => h.path === peerPostPath);
+      return part1s.length === 2 && part2Held ? part1s[1] : null;
+    }, () => `copy 2 and part 2 hold for ${requestId}`);
+    assert.notEqual(copy2.id, copy1.id);
+
+    // Hold B's 📥 on copy 2, then release A's part 2 so B assembles [copy1, part2] with extraPart1=[copy2].
+    const copy2TakenPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages/${copy2.id}/reactions/${encodeURIComponent("📥")}/@me`;
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.rateLimits = [
+        { method: "PUT", path: copy2TakenPath, count: null, retryAfter: 10 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    // Wait for B to mark copy 1 with 📥 and hit the hold on copy 2's 📥.
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const copy1Marked = reactionsByWinOn(discord, copy1.id).includes("📥");
+      const copy2Held = (discord.rateLimitHits ?? []).some((h) => h.path === copy2TakenPath);
+      return copy1Marked && copy2Held;
+    }, () => `copy 1 📥 and copy 2 📥 hold: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.rateLimitHits)}`);
+
+    // Stop B after copy 1 is marked 📥 and before copy 2 is marked 📥.
+    killRouter(routerB);
+    await routerB.closed;
+    await betaWin1.closed;
+
+    assert.deepEqual(reactionsByWinOn(readState(workspaceA.stateDir).fixtures.discord, copy1.id), ["📥"]);
+    assert.deepEqual(reactionsByWinOn(readState(workspaceA.stateDir).fixtures.discord, copy2.id), []);
+
+    // Release holds and restart B.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.rateLimits = [];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+    routerB = await startRouter(workspaceB);
+    const betaWin2 = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+    // Copy 2 must get 📥 exactly once, A must see peer_state="received", and beta-win must get the request once.
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      return reactionsByWinOn(discord, copy2.id).includes("📥");
+    }, () => `copy 2 📥 after B restart: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+    await waitFor(async () => {
+      const statusA = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+      const open = statusA.agent_messages.open_requests.find((r) => r.request_id === requestId);
+      return open?.peer_state === "received";
+    }, () => `A peer_state=received on copy 2 after B restart`);
+
+    const delivered = await waitFor(
+      () => [...betaWin1.events, ...betaWin2.events].find(
+        (e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId,
+      ),
+      () => `beta-win delivery for ${requestId}`,
+    );
+    assert.equal(delivered.text, twoPartText);
+    assert.equal((await betaWin2.request("agent_message_ack", { delivery_id: delivered.delivery_id })).ok, true);
+
+    // Check exact reaction counts (no duplicate 📥 on copy 1 or copy 2) and single record/delivery.
+    const discordAfterRestart = readState(workspaceA.stateDir).fixtures.discord;
+    assert.deepEqual(reactionsByWinOn(discordAfterRestart, copy1.id), ["📥"]);
+    assert.deepEqual(reactionsByWinOn(discordAfterRestart, copy2.id), ["📥"]);
+    assert.equal(
+      (discordAfterRestart.messages ?? []).filter(
+        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      ).length,
+      1,
+    );
+    assert.equal(
+      [...betaWin1.events, ...betaWin2.events].filter(
+        (e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId,
+      ).length,
+      1,
+    );
+
+    // A later failure on B must place ⚠️ on BOTH copy 1 and copy 2 so A fails immediately.
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restFailures = [
+        { method: "POST", path: peerPostPath, status: 403, body: { code: 50013, message: "Missing Permissions" } },
+      ];
+    });
+    const failedReply = await betaWin2.request("agent_reply", {
+      request_id: requestId,
+      text: "Reply fails permanently after B restart",
+      idempotency_key: "f2-multipart-taken-dup-reply",
+    });
+    assert.equal(failedReply.ok, false, JSON.stringify(failedReply));
+    assert.equal(failedReply.error.code, "request_failed");
+
+    const failedNotice = await waitFor(
+      () => alpha2.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+      () => `alpha2 failed notice after later B failure: ${JSON.stringify(alpha2.events)}`,
+    );
+    assert.equal(failedNotice.outcome, "failed");
+    assert.equal(failedNotice.code, "request_failed");
+
+    const discordFinal = readState(workspaceA.stateDir).fixtures.discord;
+    assert.deepEqual(reactionsByWinOn(discordFinal, copy1.id), ["📥", "⚠️"]);
+    assert.deepEqual(reactionsByWinOn(discordFinal, copy2.id), ["📥", "⚠️"]);
+    assert.equal(
+      (discordFinal.messages ?? []).filter(
+        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      ).length,
+      1,
+    );
+
+    const statusB = JSON.parse((await runRouterCli(workspaceB, ["status", "--json"])).stdout);
+    assert.equal(statusB.agent_messages.ledger.ok, true);
+    const logResB = await runScript(workspaceB, "scripts/ccdm", {
+      args: ["agent-messages", "log", "--json"],
+      env: { CCDM_ROUTER_STATE_DIR: workspaceB.routerStateDir },
+    });
+    assert.equal(logResB.exitCode, 0, logResB.stderr || logResB.stdout);
+    assert.equal(logResB.stderr, "", `unexpected stderr: ${logResB.stderr}`);
+    const logEntriesB = JSON.parse(logResB.stdout);
+    assert.ok(logEntriesB.some((e) => e.kind === "exchange" && e.request_id === requestId && e.outcome === "failed"));
+    await routerA.stop();
+    await routerB.stop();
+  }
+
+  // Scenario 2: Refused 2-part request (target_offline 💤) with duplicate part 1 past nonce dedupe;
+  // hold B's 💤 on copy 2, kill B after copy 1 gets 💤, restart B ->
+  // copy 2 gets 💤 exactly once and A receives target_offline.
+  {
+    const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+    writeProjectKey(workspaceA, "alpha", "alpha-key");
+    writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+    await ensureWebhooks(workspaceA, ["alpha"]);
+    await ensureWebhooks(workspaceB, ["beta-win"]);
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.restAcceptedFailures = [
+        { path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, status: 502 },
+      ];
+      state.fixtures.discord.rateLimits = [
+        { method: "POST", path: peerPostPath, skip: 1, count: null, retryAfter: 10 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    let routerA = await startRouter(workspaceA);
+    let routerB = await startRouter(workspaceB);
+
+    const alpha1 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+    // Leave beta-win offline so B refuses with 💤 target_offline.
+
+    const sent = await alpha1.request("agent_request", {
+      target: "win:beta-win",
+      text: twoPartText,
+      idempotency_key: "f2-multipart-refused-dup",
+    });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    const { request_id: requestId } = sent.result;
+
+    const copy1 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const msg = (discord.messages ?? []).find(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      );
+      const held = (discord.rateLimitHits ?? []).some((h) => h.path === peerPostPath);
+      return msg && held ? msg : null;
+    }, () => `refused copy 1 and retry hold for ${requestId}`);
+
+    killRouter(routerA);
+    await routerA.closed;
+    await alpha1.closed;
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.clockOffsetMs = 4 * 60000;
+      state.fixtures.discord.rateLimits = [
+        { method: "POST", path: peerPostPath, skip: 1, count: null, retryAfter: 0.2 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    routerA = await startRouter(workspaceA);
+    const alpha2 = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+
+    const copy2 = await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const part1s = (discord.messages ?? []).filter(
+        (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+      );
+      const part2Held = (discord.rateLimitHits ?? []).some((h) => h.path === peerPostPath);
+      return part1s.length === 2 && part2Held ? part1s[1] : null;
+    }, () => `refused copy 2 and part 2 hold for ${requestId}`);
+
+    const copy2RefusePath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages/${copy2.id}/reactions/${encodeURIComponent("💤")}/@me`;
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.rateLimits = [
+        { method: "PUT", path: copy2RefusePath, count: null, retryAfter: 10 },
+      ];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    await waitFor(() => {
+      const discord = readState(workspaceA.stateDir).fixtures.discord;
+      const copy1Marked = reactionsByWinOn(discord, copy1.id).includes("💤");
+      const copy2Held = (discord.rateLimitHits ?? []).some((h) => h.path === copy2RefusePath);
+      return copy1Marked && copy2Held;
+    }, () => `refused copy 1 💤 and copy 2 💤 hold`);
+
+    killRouter(routerB);
+    await routerB.closed;
+
+    updateState(workspaceA.stateDir, (state) => {
+      state.fixtures.discord.rateLimits = [];
+      state.fixtures.discord.rateLimitHits = [];
+    });
+
+    routerB = await startRouter(workspaceB);
+    const refusedNotice = await waitFor(
+      () => alpha2.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+      () => `alpha2 target_offline notice after B restart: ${JSON.stringify(alpha2.events)}`,
+    );
+    assert.equal(refusedNotice.outcome, "failed");
+    assert.equal(refusedNotice.code, "target_offline");
+
+    const discordFinal = readState(workspaceA.stateDir).fixtures.discord;
+    assert.deepEqual(reactionsByWinOn(discordFinal, copy1.id), ["💤"]);
+    assert.deepEqual(reactionsByWinOn(discordFinal, copy2.id), ["💤"]);
+    assert.equal((discordFinal.messages ?? []).filter((m) => m.channelId === "beta-win-channel").length, 0);
+    const logResB = await runScript(workspaceB, "scripts/ccdm", {
+      args: ["agent-messages", "log", "--json"],
+      env: { CCDM_ROUTER_STATE_DIR: workspaceB.routerStateDir },
+    });
+    assert.equal(logResB.exitCode, 0, logResB.stderr || logResB.stdout);
+    assert.equal(logResB.stderr, "", `unexpected stderr: ${logResB.stderr}`);
+    const logEntriesB = JSON.parse(logResB.stdout);
+    assert.ok(logEntriesB.some((e) => e.kind === "refusal" && e.request_id === requestId && e.code === "target_offline"));
+    await routerA.stop();
+    await routerB.stop();
+  }
+});
+
 
 

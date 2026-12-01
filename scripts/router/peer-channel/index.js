@@ -495,6 +495,8 @@ function createPeerChannel({ context, getTable = null, log }) {
           depth: envelope.depth,
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
+          sha256: stripped.ok ? envelope.sha256 : null,
+          bodyPrefix: stripped.ok ? stripped.body : null,
           parts: envelope.parts,
           bodyLength: stripped.ok
             ? stripped.body.length
@@ -899,6 +901,7 @@ function createPeerChannel({ context, getTable = null, log }) {
             if (closed) return;
             await processInboundMessage(msg, { fromStartupCatchUp: isStartup });
           }
+          pruneAssemblies(Date.now(), discordNowMs());
         });
       }
       if (closed) return false;

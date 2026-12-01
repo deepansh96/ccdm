@@ -688,7 +688,7 @@ function createAgentMessages({
 
   async function recordRefusal({
     op, from, to, target, requestId, code, message, fromLaunch = null, idempotencyKey,
-    peerChannelId = null, peerMessageId = null,
+    peerChannelId = null, peerMessageId = null, peerExtraPart1Ids = null, peerPartMessageIds = null,
   }) {
     const record = await ledger.append({
       type: "refusal",
@@ -704,6 +704,8 @@ function createAgentMessages({
       idempotency_key: idempotencyKey,
       ...(peerChannelId ? { peer_channel_id: peerChannelId } : {}),
       ...(peerMessageId ? { peer_message_id: peerMessageId } : {}),
+      ...(Array.isArray(peerExtraPart1Ids) && peerExtraPart1Ids.length > 0 ? { peer_extra_part1_ids: peerExtraPart1Ids } : {}),
+      ...(Array.isArray(peerPartMessageIds) && peerPartMessageIds.length > 1 ? { peer_part_message_ids: peerPartMessageIds } : {}),
     });
     pushRecentRefusal(record);
     return record;
@@ -2237,6 +2239,9 @@ function createAgentMessages({
               ?? (record.to.thread_id
                 ? (table?.projects.get(record.to.project)?.channel_id ?? null)
                 : record.to.conversation_id));
+          const extraPart1Ids = Array.isArray(record.peer_extra_part1_ids)
+            ? record.peer_extra_part1_ids.filter((id) => isNonEmptyString(id) && id !== record.peer_message_id)
+            : [];
           exchanges.set(record.request_id, newExchange({
             request_id: record.request_id,
             request_delivery_id: record.delivery_id ?? null,
@@ -2251,6 +2256,7 @@ function createAgentMessages({
             to_machine: record.from?.machine ? (table?.machineLabel ?? null) : null,
             peer_channel_id: record.peer_channel_id ?? null,
             peer_message_id: record.peer_message_id ?? null,
+            peer_extra_part1_ids: new Set(extraPart1Ids),
             peer_part1_timestamp: record.peer_part1_timestamp ?? null,
             sender_post_ref: record.sender_post ?? null,
             target_thread: record.target_thread ?? record.to?.thread ?? null,
@@ -2265,12 +2271,13 @@ function createAgentMessages({
             postReady: Promise.resolve(),
           }));
           if (record.from?.machine) {
+            const basePartIds = Array.isArray(record.peer_part_message_ids)
+              ? record.peer_part_message_ids
+              : (record.peer_message_id ? [record.peer_message_id] : []);
             peerExchanges.recordSeenPeer({
               fromMachine: record.from.machine,
               requestId: record.request_id,
-              messageIds: Array.isArray(record.peer_part_message_ids)
-                ? record.peer_part_message_ids
-                : (record.peer_message_id ? [record.peer_message_id] : []),
+              messageIds: [...basePartIds, ...extraPart1Ids],
               outcome: "taken",
             });
           } else {
@@ -2468,21 +2475,29 @@ function createAgentMessages({
         case "refusal": {
           if (atMs >= retentionCutoff) pushRecentRefusal(record);
           if (record.from?.machine) {
+            const extraPart1Ids = Array.isArray(record.peer_extra_part1_ids)
+              ? record.peer_extra_part1_ids.filter((id) => isNonEmptyString(id) && id !== record.peer_message_id)
+              : [];
+            const partIds = Array.isArray(record.peer_part_message_ids)
+              ? record.peer_part_message_ids.filter(isNonEmptyString)
+              : (record.peer_message_id ? [record.peer_message_id] : []);
             peerExchanges.recordSeenPeer({
               fromMachine: record.from.machine,
               requestId: record.request_id,
-              messageIds: record.peer_message_id ? [record.peer_message_id] : [],
+              messageIds: [...partIds, ...extraPart1Ids],
               ...(atMs >= retentionCutoff && record.request_id && !exchanges.has(record.request_id)
                 ? { outcome: "refused", code: record.code }
                 : {}),
             });
             if (atMs >= retentionCutoff && record.peer_channel_id && record.peer_message_id) {
-              inboundPeerRefusals.push({
-                requestId: record.request_id ?? null,
-                channelId: record.peer_channel_id,
-                messageId: record.peer_message_id,
-                code: record.code,
-              });
+              for (const messageId of [record.peer_message_id, ...extraPart1Ids]) {
+                inboundPeerRefusals.push({
+                  requestId: record.request_id ?? null,
+                  channelId: record.peer_channel_id,
+                  messageId,
+                  code: record.code,
+                });
+              }
             }
             break;
           }
@@ -2616,13 +2631,7 @@ function createAgentMessages({
           || (Boolean(exchange.sender_post) && !exchange.sender_post_linked_url)
         ),
       );
-      const needsInboundPeerMark = Boolean(
-        isPeerInbound(exchange)
-        && exchange.state === "open"
-        && exchange.peer_channel_id
-        && exchange.peer_message_id
-        && !exchange.marks.has(`peer:${PEER_MARK_TAKEN}`),
-      );
+      const needsInboundPeerMark = peerExchanges.needsInboundPeerTakenMark(exchange);
       const needsOutboundPeerReplyRecovery = Boolean(
         exchange.state === "replied"
         && isPeerInbound(exchange)
