@@ -1713,3 +1713,110 @@ test("a same-key agent_reply retry after B restarts returns the original result 
     await assertLedgerOk(workspaceB);
   }
 });
+
+test("B stopped after journalling a peer reply failure and before placing ⚠️ on A's part 1 places ⚠️ once on restart and A fails immediately without waiting for expiry", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  let routerB = await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // Default 30-minute timeout so A cannot expire during the test.
+  const { requestId, peerReqPart1, senderReqMsg, receiverReqMsg } = await sendAndDeliverPeerRequest(
+    workspaceA,
+    workspaceB,
+    alpha,
+    betaWin,
+    { idempotencyKey: "k1-restart-fail-req" },
+  );
+
+  // Refuse B's Peer Channel reply POST with a permanent 403 and hold B's peer ⚠️ reaction
+  // on A's part 1 so B stops after journalling `failed` (and marking B's own records) but
+  // strictly before placing ⚠️ on A's part 1.
+  const peerWarnPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages/${peerReqPart1.id}/reactions/${encodeURIComponent("⚠️")}/@me`;
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.restFailures = [
+      {
+        method: "POST",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages`,
+        status: 403,
+        body: { code: 50013, message: "Missing Permissions" },
+      },
+    ];
+  });
+  holdDiscordPath(workspaceB, { method: "PUT", apiPath: peerWarnPath });
+
+  betaWin.send({
+    type: "request",
+    id: "k1-restart-reply",
+    op: "agent_reply",
+    args: {
+      request_id: requestId,
+      text: "Reply whose Peer Channel post fails before B stops",
+      idempotency_key: "k1-restart-fail-rep",
+    },
+  });
+  await waitForHoldHit(workspaceB, peerWarnPath);
+
+  // Confirm ⚠️ has not been placed on A's part 1 yet, then kill B.
+  assert.equal(
+    reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peerReqPart1.id, WIN_TOKEN).includes("⚠️"),
+    false,
+  );
+  await betaWin.close();
+  routerB = await crashAndRestartRouter(workspaceB, routerB);
+
+  // After restart, B must recover B's missing ⚠️ marks AND place ⚠️ on A's part 1.
+  await waitFor(() => {
+    const discord = discordState(workspaceA);
+    const replyRecOnB = (discord.messages ?? []).find(
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+    );
+    return (
+      replyRecOnB
+      && reactionsByTokenOn(discord, "beta-win-channel", receiverReqMsg.id, WIN_TOKEN).includes("⚠️")
+      && reactionsByTokenOn(discord, "beta-win-channel", replyRecOnB.id, WIN_TOKEN).includes("⚠️")
+      && reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReqPart1.id, WIN_TOKEN).includes("⚠️")
+    );
+  }, () => `recovered B ⚠️ marks: ${JSON.stringify(discordState(workspaceA).reactions)}`);
+
+  // A must immediately fail the request and notify alpha with outcome=failed, code=request_failed.
+  const failedNotice = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+    () => `alpha failed notice after B restart: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(failedNotice.outcome, "failed");
+  assert.equal(failedNotice.code, "request_failed");
+  assert.match(failedNotice.text, /\bwin\b/);
+  assert.match(failedNotice.text, /request_failed/);
+  assert.equal((await alpha.request("agent_message_ack", { delivery_id: failedNotice.delivery_id })).ok, true);
+
+  await waitFor(
+    () => reactionsByTokenOn(discordState(workspaceA), "alpha-channel", senderReqMsg.id, MAC_TOKEN).includes("⚠️"),
+    () => `A sender record ⚠️ mark: ${JSON.stringify(discordState(workspaceA).reactions)}`,
+  );
+
+  // Restart B a second time and fence A to verify ⚠️ is placed exactly once and no second notice arrives.
+  routerB = await crashAndRestartRouter(workspaceB, routerB);
+  await fenceOwnerMessage(workspaceA, alpha, "alpha-channel", "fence-k1-restart-a");
+
+  const peerMarks = reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peerReqPart1.id, WIN_TOKEN);
+  assert.equal(peerMarks.filter((emoji) => emoji === "⚠️").length, 1, JSON.stringify(peerMarks));
+  assert.equal(
+    alpha.events.filter((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId).length,
+    1,
+  );
+
+  await alpha.close();
+  const statusA = await assertLedgerOk(workspaceA);
+  const statusB = await assertLedgerOk(workspaceB);
+  assert.deepEqual(statusA.agent_messages.open_requests, []);
+  assert.deepEqual(statusB.agent_messages.open_requests, []);
+});
+

@@ -1268,3 +1268,112 @@ test("a framed Peer Channel request missing its trailing part_end sentinel fails
   );
 });
 
+
+test("when B's Peer Channel reply post fails with a non-late error, B places ⚠️ on A's part 1 and A fails the request immediately without waiting for expiry", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // Default 30-minute timeout so expiry cannot happen during the test.
+  const sent = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Question whose reply post will be refused by Discord",
+    idempotency_key: "k1-live-reply-fail-req",
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const { request_id: requestId } = sent.result;
+
+  const deliveredOnB = await waitFor(
+    () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `beta-win request delivery: ${JSON.stringify(betaWin.events)}`,
+  );
+  assert.equal((await betaWin.request("agent_message_ack", { delivery_id: deliveredOnB.delivery_id })).ok, true);
+
+  const settledTake = await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const msgs = discord.messages ?? [];
+    const peerReqPart1 = msgs.find(
+      (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && m.content.includes('"kind":"request"'),
+    );
+    const senderReqMsg = msgs.find(
+      (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+    );
+    const receiverReqMsg = msgs.find(
+      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+    );
+    if (
+      peerReqPart1 && senderReqMsg && receiverReqMsg
+      && reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReqPart1.id, WIN_TOKEN).includes("📥")
+    ) {
+      return { peerReqPart1, senderReqMsg, receiverReqMsg };
+    }
+    return null;
+  }, () => `taken peer request ${requestId}`);
+
+  // Refuse B's Peer Channel reply POST with a permanent 403 (non-late failure).
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.restFailures = [
+      {
+        method: "POST",
+        path: `/api/v10/channels/${PEER_CHANNEL_ID}/messages`,
+        status: 403,
+        body: { code: 50013, message: "Missing Permissions" },
+      },
+    ];
+  });
+
+  const replyRes = await betaWin.request("agent_reply", {
+    request_id: requestId,
+    text: "Answer that cannot post to the Peer Channel",
+    idempotency_key: "k1-live-reply-fail-rep",
+  });
+  assert.equal(replyRes.ok, false, JSON.stringify(replyRes));
+  assert.equal(replyRes.error.code, "request_failed");
+
+  // B must place ⚠️ on A's Peer Channel part 1 as well as on B's own request and reply records.
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const replyRecOnB = (discord.messages ?? []).find(
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+    );
+    return (
+      replyRecOnB
+      && reactionsByTokenOn(discord, "beta-win-channel", settledTake.receiverReqMsg.id, WIN_TOKEN).includes("⚠️")
+      && reactionsByTokenOn(discord, "beta-win-channel", replyRecOnB.id, WIN_TOKEN).includes("⚠️")
+      && reactionsByTokenOn(discord, PEER_CHANNEL_ID, settledTake.peerReqPart1.id, WIN_TOKEN).includes("⚠️")
+    );
+  }, () => `B ⚠️ marks after reply failure: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  // A must immediately fail the request (not wait for the 30-min expiry), mark A's record ⚠️, and deliver a failed notice.
+  const failedNotice = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+    () => `alpha failed notice: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(failedNotice.outcome, "failed");
+  assert.equal(failedNotice.code, "request_failed");
+  assert.match(failedNotice.text, /\bwin\b/);
+  assert.match(failedNotice.text, /request_failed/);
+
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return reactionsByTokenOn(discord, "alpha-channel", settledTake.senderReqMsg.id, MAC_TOKEN).includes("⚠️");
+  }, () => `A sender record ⚠️ mark: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  const peerMarks = reactionsByTokenOn(readState(workspaceA.stateDir).fixtures.discord, PEER_CHANNEL_ID, settledTake.peerReqPart1.id, WIN_TOKEN);
+  assert.equal(peerMarks.filter((emoji) => emoji === "⚠️").length, 1, JSON.stringify(peerMarks));
+
+  const statusA = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+  const statusB = JSON.parse((await runRouterCli(workspaceB, ["status", "--json"])).stdout);
+  assert.deepEqual(statusA.agent_messages.open_requests, []);
+  assert.deepEqual(statusB.agent_messages.open_requests, []);
+  assert.equal(statusA.agent_messages.ledger.ok, true);
+  assert.equal(statusB.agent_messages.ledger.ok, true);
+});
