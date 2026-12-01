@@ -336,10 +336,18 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     peers: [],
     last_catch_up_at: null,
   });
-  assert.match(unsetText, /\npeer: label=none channel=none peers=0\n/);
+  assert.doesNotMatch(unsetText, /^peer:/m);
+
+  // Label-only peer setting prints the peer: line even before channel or peers are set.
+  const base = routerRegistry();
+  await afterReload(router, () => replaceRegistry(workspace, {
+    ...base,
+    machine: { label: "mac" },
+  }));
+  const labelOnlyText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.match(labelOnlyText, /\npeer: label=mac channel=none peers=0\n/);
 
   // Valid PRD settings plus extra keys inside `machine` and a peer entry.
-  const base = routerRegistry();
   await afterReload(router, () => replaceRegistry(workspace, {
     ...base,
     machine: { label: "mac", id: "machine-uuid-1", category_ids: ["cat-1"] },
@@ -409,9 +417,10 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     /\npeer: label=mac-studio channel=2345678902 peers=2\n  win bot_user_id=1234567890\n  selfpeer bot_user_id=9000000001 ignored \(own bot\)\n/,
   );
 
-  // Removing peer settings hot-reloads back to empty peer block, still one Router start.
+  // Removing peer settings hot-reloads back to empty peer block, omitting the peer: text line, still one Router start.
   await afterReload(router, () => replaceRegistry(workspace, base));
   const clearedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const clearedText = (await runRouterCli(workspace, ["status"])).stdout;
   assert.deepEqual(clearedJson.peer, {
     label: null,
     channel_id: null,
@@ -421,6 +430,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     peers: [],
     last_catch_up_at: null,
   });
+  assert.doesNotMatch(clearedText, /^peer:/m);
   assert.equal(router.stdout.split("router ready").length - 1, 1);
 });
 

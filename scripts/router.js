@@ -321,26 +321,28 @@ async function status(json = false) {
     }
   }
   if (result.peer) {
-    const label = result.peer.label ?? "none";
-    const channel = result.peer.channel_id ?? "none";
     const peers = result.peer.peers ?? [];
-    const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
-    console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
-    if (result.peer.legacy_label) {
-      console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
-    }
-    for (const peer of peers) {
-      const ignored = peer.ignored ? " ignored (own bot)" : "";
-      console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
-    }
-    if (result.peer.channel_id && result.peer.channel_exists === false) {
-      console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
-    }
-    if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
-      console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
-    }
-    if (result.peer.channel_id && result.peer.everyone_can_view === true) {
-      console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+    if (result.peer.label || result.peer.legacy_label || result.peer.channel_id || peers.length) {
+      const label = result.peer.label ?? "none";
+      const channel = result.peer.channel_id ?? "none";
+      const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
+      console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
+      if (result.peer.legacy_label) {
+        console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
+      }
+      for (const peer of peers) {
+        const ignored = peer.ignored ? " ignored (own bot)" : "";
+        console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      if (result.peer.channel_id && result.peer.channel_exists === false) {
+        console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
+      }
+      if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
+        console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
+      }
+      if (result.peer.channel_id && result.peer.everyone_can_view === true) {
+        console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+      }
     }
   }
 }

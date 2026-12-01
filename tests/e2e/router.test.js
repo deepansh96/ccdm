@@ -420,7 +420,7 @@ test("router status reports a healthy Peer Channel with no warning, and reports 
     peers: [],
     last_catch_up_at: null,
   });
-  assert.match(unsetTextRes.stdout, /\npeer: label=none channel=none peers=0\n/);
+  assert.doesNotMatch(unsetTextRes.stdout, /^peer:/m);
   assert.doesNotMatch(unsetTextRes.stdout, /warning:/i);
 
   // With a healthy Peer Channel setup: present, no missing permissions, not visible to @everyone, no warning.
