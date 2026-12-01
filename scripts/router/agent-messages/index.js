@@ -4,11 +4,11 @@
 // Requests and Agent Replies between capable sessions through the Router, posts
 // visible linked records in both conversations, and appends every state change
 // to the private ledger before it takes effect.
-const crypto = require("node:crypto");
 const { envMs } = require("../deadlines.js");
 const { DiscordError, withDeadline } = require("../discord-rest.js");
 const { OpError } = require("../ops/errors.js");
 const { parsePeerPair } = require("../registry.js");
+const { channelName, isId, mintId } = require("./helpers.js");
 const { createAgentMessageLedger } = require("./ledger.js");
 const {
   formatConversationLabel,
@@ -59,10 +59,8 @@ const isNonEmptyString = value => typeof value === "string" && value.trim().leng
 const isValidPeerThreadSpec = value => isNonEmptyString(value)
   && [...value].length <= MAX_DISCORD_THREAD_NAME_LENGTH
   && !CONTROL_CHAR_RE.test(value);
-const isId = value => typeof value === "string" && /^[\w-]+$/.test(value);
 const isArchivedThreadError = error => error instanceof DiscordError && error.body?.code === ARCHIVED_THREAD_CODE;
 const isSettledMarkError = error => error instanceof DiscordError && (error.status === 404 || error.body?.code === ARCHIVED_THREAD_CODE);
-const mintId = prefix => `${prefix}-${crypto.randomBytes(6).toString("hex")}`;
 
 function isProjectPublicThread(channel, projectRoute) {
   return Boolean(
@@ -119,10 +117,6 @@ function statusConversation(conversation) {
       ? { thread_id: conversation.thread_id, thread_name: conversation.thread_name ?? null }
       : (conversation.thread ? { thread: conversation.thread } : {})),
   };
-}
-
-function channelName(channel) {
-  return typeof channel?.name === "string" && channel.name.length > 0 ? channel.name : null;
 }
 
 function sameConversation(a, b) {
@@ -1519,6 +1513,10 @@ function createAgentMessages({
     listThreadListeners,
     log,
     isClosed: () => closed,
+    trackTimeout,
+    clearTrackedTimeout,
+    fetchChannel,
+    appendBestEffort,
     defaults: {
       DEFAULT_LIMITS,
       DEFAULT_TIMEOUT_MINUTES,

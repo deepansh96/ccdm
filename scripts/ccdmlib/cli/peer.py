@@ -248,7 +248,7 @@ def _read_registry_object() -> Dict[str, Any]:
 def _list(args: argparse.Namespace) -> int:
     data = _read_registry_object()
     machine = data.get("machine")
-    if machine is not None and not isinstance(machine, dict):
+    if "machine" in data and not isinstance(machine, dict):
         fail("machine must be an object")
     raw_label = machine.get("label") if isinstance(machine, dict) else None
     label = raw_label if is_valid_peer_label(raw_label) else None

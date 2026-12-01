@@ -3,10 +3,10 @@
 // Peer exchange handlers for Agent Messages (ADR 0010): inbound Peer Channel
 // requests, replies, reactions, startup settle delay, outbound peer request
 // and reply posting, and peer mark/deduplication state.
-const crypto = require("node:crypto");
 const { envMs } = require("../deadlines.js");
 const { withDeadline } = require("../discord-rest.js");
 const { sha256Hex } = require("../peer-channel/envelope.js");
+const { channelName, isId, mintId } = require("./helpers.js");
 const {
   PEER_MARK_AMBIGUOUS_TARGET,
   PEER_MARK_DEPTH_EXCEEDED,
@@ -33,9 +33,6 @@ const {
 const DEFAULT_PEER_EXPIRY_GUARD_MS = 5000;
 const DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_PEER_SETTLE_DELAY_MS = 45000;
-
-const isId = value => typeof value === "string" && /^[\w-]+$/.test(value);
-const mintId = prefix => `${prefix}-${crypto.randomBytes(6).toString("hex")}`;
 
 const isPeerOutbound = exchange => Boolean(exchange?.to?.machine);
 const isPeerInbound = exchange => Boolean(exchange?.from?.machine);
@@ -130,10 +127,6 @@ function isSameInboundPeerRequestPart1(existing, {
     && existing.text.startsWith(bodyPrefix);
 }
 
-function channelName(channel) {
-  return typeof channel?.name === "string" && channel.name.length > 0 ? channel.name : null;
-}
-
 function createPeerExchanges({
   context,
   getTable,
@@ -144,6 +137,10 @@ function createPeerExchanges({
   listThreadListeners,
   log,
   isClosed,
+  trackTimeout,
+  clearTrackedTimeout,
+  fetchChannel,
+  appendBestEffort,
   defaults,
   lifecycle,
   records,
@@ -163,7 +160,6 @@ function createPeerExchanges({
   const seenPeerReplies = new Set();
   // Peer Channel marks already placed by this Router: `${channelId}:${messageId}:${normalizedEmoji}`.
   const placedPeerMarks = new Set();
-  const pendingTimers = new Set();
   // Startup settle window for inbound peer requests discovered by startup catch-up.
   // part1MessageId -> { inbound, expiresAtMs, settleDeadlineMs, timer }
   const pendingSettleRequests = new Map();
@@ -174,38 +170,6 @@ function createPeerExchanges({
         startupSettleDeadlineMs = Date.now() + peerSettleDelayMs();
       }
     });
-  }
-
-  function trackTimeout(fn, delayMs) {
-    const timer = setTimeout(() => {
-      pendingTimers.delete(timer);
-      fn();
-    }, delayMs);
-    pendingTimers.add(timer);
-    return timer;
-  }
-
-  function clearTrackedTimeout(timer) {
-    if (!timer) return;
-    pendingTimers.delete(timer);
-    clearTimeout(timer);
-  }
-
-  async function fetchChannel(channelId) {
-    try {
-      return await context.discord?.client?.channels.fetch(channelId) ?? null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function appendBestEffort(fields) {
-    try {
-      return await ledger.append(fields);
-    } catch (error) {
-      log?.(`agent_message_ledger_failed type=${fields.type} error=${error.message}`);
-      return null;
-    }
   }
 
   function clearPendingSettle(part1MessageId) {
@@ -1624,8 +1588,6 @@ function createPeerExchanges({
   }
 
   function close() {
-    for (const timer of pendingTimers) clearTimeout(timer);
-    pendingTimers.clear();
     for (const entry of pendingSettleRequests.values()) {
       if (entry.timer) clearTimeout(entry.timer);
     }
@@ -1670,10 +1632,6 @@ module.exports = {
   createPeerExchanges,
   isPeerInbound,
   isPeerOutbound,
-  peerConversation,
   peerExpiryGuardMs,
-  peerExpiryRetryWindowMs,
-  peerPart1MessageIds,
   peerReplyResult,
-  peerSettleDelayMs,
 };
