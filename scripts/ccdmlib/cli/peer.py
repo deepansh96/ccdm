@@ -56,7 +56,7 @@ def _label(args: argparse.Namespace) -> int:
         if isinstance(peers, dict) and label in peers:
             raise CommandError(f"machine label {label!r} is already used by a peer")
         machine = registry.get("machine")
-        if machine is not None and not isinstance(machine, dict):
+        if "machine" in registry and not isinstance(machine, dict):
             raise CommandError("machine must be an object")
         if isinstance(machine, dict) and machine.get("label") == label:
             raise NoChange()
@@ -81,19 +81,20 @@ def _channel(args: argparse.Namespace) -> int:
     def apply(registry: Dict[str, Any]) -> None:
         if not isinstance(registry, dict):
             raise CommandError("registry.json top level must be a JSON object")
-        machine = registry.get("machine")
-        if machine is not None:
-            if not isinstance(machine, dict):
-                raise CommandError("machine must be an object")
-            own_label = machine.get("label")
-            if not is_valid_peer_label(own_label):
-                legacy = _legacy_label(own_label)
-                if legacy is not None:
-                    raise CommandError(
-                        f"machine.label {legacy!r} is not a valid peer label; "
-                        "run `scripts/ccdm peer label <label>` first"
-                    )
-                raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+        if "machine" not in registry:
+            raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+        machine = registry["machine"]
+        if not isinstance(machine, dict):
+            raise CommandError("machine must be an object")
+        own_label = machine.get("label")
+        if not is_valid_peer_label(own_label):
+            legacy = _legacy_label(own_label)
+            if legacy is not None:
+                raise CommandError(
+                    f"machine.label {legacy!r} is not a valid peer label; "
+                    "run `scripts/ccdm peer label <label>` first"
+                )
+            raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         root_channels = registry.get("root_channels")
         if isinstance(root_channels, list):
             for entry in root_channels:
@@ -130,7 +131,7 @@ def _add(args: argparse.Namespace) -> int:
         if not isinstance(registry, dict):
             raise CommandError("registry.json top level must be a JSON object")
         machine = registry.get("machine")
-        if machine is not None and not isinstance(machine, dict):
+        if "machine" in registry and not isinstance(machine, dict):
             raise CommandError("machine must be an object")
         own_label = machine.get("label") if isinstance(machine, dict) else None
         has_label = is_valid_peer_label(own_label)
