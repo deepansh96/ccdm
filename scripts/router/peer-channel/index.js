@@ -10,6 +10,7 @@ const {
   isValidReplyEnvelope,
   isValidRequestEnvelope,
   parsePeerMessage,
+  stripPartEnd,
 } = require("./envelope.js");
 
 const ALLOWED_MENTIONS = Object.freeze({ parse: [] });
@@ -264,10 +265,13 @@ function createPeerChannel({ context, getTable = null, log }) {
     const total = envelope.parts;
     const bodies = [];
     const partMessageIds = [];
+    let partEndValid = true;
     for (let part = 1; part <= total; part += 1) {
       const piece = entry.parts.get(part);
       if (!piece) return null;
-      bodies.push(piece.body);
+      const stripped = stripPartEnd(piece.body, envelope.part_end);
+      if (!stripped.ok) partEndValid = false;
+      bodies.push(stripped.body);
       partMessageIds.push(piece.messageId);
     }
     return {
@@ -284,7 +288,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       depth: envelope.depth,
       timeoutMinutes: envelope.timeout_minutes,
       chars: envelope.chars,
-      sha256: envelope.sha256,
+      sha256: partEndValid ? envelope.sha256 : null,
       senderPost: envelope.sender_post ?? null,
       text: bodies.join(""),
       fromStartupCatchUp: Boolean(entry.fromStartupCatchUp),
@@ -297,10 +301,13 @@ function createPeerChannel({ context, getTable = null, log }) {
     const bodies = [];
     const partMessageIds = [];
     let lastPartTimestampMs = NaN;
+    let partEndValid = true;
     for (let part = 1; part <= total; part += 1) {
       const piece = entry.parts.get(part);
       if (!piece) return null;
-      bodies.push(piece.body);
+      const stripped = stripPartEnd(piece.body, envelope.part_end);
+      if (!stripped.ok) partEndValid = false;
+      bodies.push(stripped.body);
       partMessageIds.push(piece.messageId);
       if (part === total) lastPartTimestampMs = piece.timestampMs;
     }
@@ -318,7 +325,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       partMessageIds,
       from: envelope.from,
       chars: envelope.chars,
-      sha256: envelope.sha256,
+      sha256: partEndValid ? envelope.sha256 : null,
       requestPost: envelope.request_post ?? null,
       replyPost: envelope.reply_post ?? null,
       text: bodies.join(""),
@@ -374,6 +381,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           return;
         }
 
+        const strippedPart1 = stripPartEnd(body, envelope.part_end);
         if (envelope.parts === 1) {
           await handlers.onRequest?.({
             peerChannelId: channelId,
@@ -389,9 +397,9 @@ function createPeerChannel({ context, getTable = null, log }) {
             depth: envelope.depth,
             timeoutMinutes: envelope.timeout_minutes,
             chars: envelope.chars,
-            sha256: envelope.sha256,
+            sha256: strippedPart1.ok ? envelope.sha256 : null,
             senderPost: envelope.sender_post ?? null,
-            text: body,
+            text: strippedPart1.body,
             fromStartupCatchUp: Boolean(fromStartupCatchUp),
           });
           return;
@@ -411,7 +419,9 @@ function createPeerChannel({ context, getTable = null, log }) {
           timeoutMinutes: envelope.timeout_minutes,
           chars: envelope.chars,
           parts: envelope.parts,
-          bodyLength: body.length,
+          bodyLength: strippedPart1.ok
+            ? strippedPart1.body.length
+            : (typeof envelope.chars === "number" ? envelope.chars + 1 : body.length),
           fromStartupCatchUp: Boolean(fromStartupCatchUp),
         });
         const key = `${senderPeerLabel}:request:${envelope.id}`;
@@ -469,6 +479,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         }
 
         if (envelope.parts === 1) {
+          const strippedReply = stripPartEnd(body, envelope.part_end);
           await handlers.onReply?.({
             peerChannelId: channelId,
             fromMachine: senderPeerLabel,
@@ -482,10 +493,10 @@ function createPeerChannel({ context, getTable = null, log }) {
             partMessageIds: [messageId],
             from: envelope.from,
             chars: envelope.chars,
-            sha256: envelope.sha256,
+            sha256: strippedReply.ok ? envelope.sha256 : null,
             requestPost: envelope.request_post ?? null,
             replyPost: envelope.reply_post ?? null,
-            text: body,
+            text: strippedReply.body,
           });
           return;
         }

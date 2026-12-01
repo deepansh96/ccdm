@@ -1065,3 +1065,206 @@ test("when the asking launch has been replaced, A still posts the reply record, 
   );
 });
 
+test("long runs of whitespace and edge-case whitespace patterns survive Discord trimming across Peer Channel requests and replies", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macExtra: { agent_message_limits: { max_characters: 6000 } },
+    winExtra: { agent_message_limits: { max_characters: 6000 } },
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // 1) Exact K3 reproduction: 5,000 spaces between two characters, as BOTH request and reply.
+  const reproRequestText = `a${" ".repeat(5000)}b`;
+  const reproReplyText = `c${" ".repeat(5000)}d`;
+
+  const cases = [
+    {
+      key: "k3-repro-5000",
+      reqInput: reproRequestText,
+      reqExpected: reproRequestText,
+      repInput: reproReplyText,
+      repExpected: reproReplyText,
+      expectFramed: true,
+    },
+    {
+      key: "k3-default-4000-spaces",
+      reqInput: `x${" ".repeat(3998)}y`,
+      reqExpected: `x${" ".repeat(3998)}y`,
+      repInput: `p${"\n".repeat(2500)}q`,
+      repExpected: `p${"\n".repeat(2500)}q`,
+      expectFramed: true,
+    },
+    {
+      key: "k3-mixed-whitespace-and-sentinel",
+      reqInput: `a|${"😀".repeat(200)}${"\t\r\n \u00a0".repeat(500)}b|`,
+      reqExpected: `a|${"😀".repeat(200)}${"\t\r\n \u00a0".repeat(500)}b|`,
+      repInput: `|${" ".repeat(2200)}${"😀".repeat(200)}|`,
+      repExpected: `|${" ".repeat(2200)}${"😀".repeat(200)}|`,
+      expectFramed: true,
+    },
+    {
+      key: "k3-outer-whitespace-trimmed-plain",
+      reqInput: "  \n\touter-trimmed request body\n\n  ",
+      reqExpected: "outer-trimmed request body",
+      repInput: "\r\n  outer-trimmed reply body\t\n ",
+      repExpected: "outer-trimmed reply body",
+      expectFramed: false,
+    },
+    {
+      key: "k3-short-boundary-spaces-plain",
+      reqInput: `${"a".repeat(1500)}${" ".repeat(60)}${"b".repeat(1500)}`,
+      reqExpected: `${"a".repeat(1500)}${" ".repeat(60)}${"b".repeat(1500)}`,
+      repInput: `${"m".repeat(1500)}${" \n\t".repeat(20)}${"n".repeat(1500)}`,
+      repExpected: `${"m".repeat(1500)}${" \n\t".repeat(20)}${"n".repeat(1500)}`,
+      expectFramed: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const sendRes = await alpha.request("agent_request", {
+      target: "win:beta-win",
+      text: tc.reqInput,
+      idempotency_key: `${tc.key}-req`,
+    });
+    assert.equal(sendRes.ok, true, `${tc.key} request send: ${JSON.stringify(sendRes)}`);
+    const reqId = sendRes.result.request_id;
+
+    const deliveredReq = await waitFor(
+      () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === reqId),
+      () => `${tc.key} request on B`,
+    );
+    assert.equal(deliveredReq.text, tc.reqExpected, `${tc.key} request text mismatch`);
+
+    const replyRes = await betaWin.request("agent_reply", {
+      request_id: reqId,
+      text: tc.repInput,
+      idempotency_key: `${tc.key}-rep`,
+    });
+    assert.equal(replyRes.ok, true, `${tc.key} reply send: ${JSON.stringify(replyRes)}`);
+
+    const deliveredRep = await waitFor(
+      () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqId),
+      () => `${tc.key} reply on A`,
+    );
+    assert.equal(deliveredRep.text, tc.repExpected, `${tc.key} reply text mismatch`);
+
+    // Verify wire properties of every Peer Channel part for this exchange.
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const peerParts = (discord.messages ?? []).filter(
+      (m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(reqId),
+    );
+    assert.ok(peerParts.length >= 2, `${tc.key} expected request and reply Peer Channel parts`);
+    for (const part of peerParts) {
+      assert.ok(part.content.length <= 2000, `${tc.key} part exceeds 2000 chars: ${part.content.length}`);
+      assert.equal(part.content.trim(), part.content, `${tc.key} part was not trim-invariant`);
+    }
+    const reqPart1 = peerParts.find((m) => m.authorId === MAC_BOT_ID && !m.content.includes(" · part "));
+    const reqEnvelope = JSON.parse(reqPart1.content.split("\n")[1]);
+    if (tc.expectFramed) {
+      assert.equal(reqEnvelope.part_end, "|", `${tc.key} should use part_end sentinel`);
+    } else {
+      assert.equal(reqEnvelope.part_end, undefined, `${tc.key} should keep plain v1 envelope without part_end`);
+    }
+  }
+});
+
+test("a framed Peer Channel request missing its trailing part_end sentinel fails integrity with ⚠️ and delivers nothing", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  const reqId = "req-k3-bad-sentinel";
+  const body = "corrupt framed body without sentinel";
+  const env = JSON.stringify({
+    v: 1,
+    kind: "request",
+    id: reqId,
+    from_machine: "mac",
+    to_machine: "win",
+    from: { project: "alpha", provider: "claude", conversation_id: "alpha-channel" },
+    target: { project: "beta-win" },
+    depth: 1,
+    timeout_minutes: 30,
+    parts: 1,
+    chars: body.length,
+    sha256: sha256(body),
+    part_end: "|",
+    sender_post: { channel_id: "alpha-channel", message_id: "sender-bad-sentinel" },
+  });
+  injectDiscordMessage(workspaceB, {
+    id: "peer-bad-sentinel-1",
+    channelId: PEER_CHANNEL_ID,
+    author: { id: MAC_BOT_ID, username: "mac-bot", bot: true },
+    content: `-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · ${reqId}\n${env}\n${body}`,
+  });
+
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return reactionsByTokenOn(discord, PEER_CHANNEL_ID, "peer-bad-sentinel-1", WIN_TOKEN).includes("⚠️");
+  }, () => "B should mark ⚠️ on framed message missing trailing sentinel");
+
+  assert.equal(
+    betaWin.events.some((e) => e.event === "agent_message" && e.request_id === reqId),
+    false,
+    "corrupt framed message must not be delivered",
+  );
+
+  // Also verify a multi-part framed request whose continuation part lacks the trailing sentinel fails with ⚠️.
+  const multiReqId = "req-k3-bad-sentinel-multi";
+  const fullBody = "part1part2";
+  const multiEnv = JSON.stringify({
+    v: 1,
+    kind: "request",
+    id: multiReqId,
+    from_machine: "mac",
+    to_machine: "win",
+    from: { project: "alpha", provider: "claude", conversation_id: "alpha-channel" },
+    target: { project: "beta-win" },
+    depth: 1,
+    timeout_minutes: 30,
+    parts: 2,
+    chars: fullBody.length,
+    sha256: sha256(fullBody),
+    part_end: "|",
+    sender_post: { channel_id: "alpha-channel", message_id: "sender-bad-sentinel-multi" },
+  });
+  injectDiscordMessage(workspaceB, {
+    id: "peer-bad-sentinel-multi-1",
+    channelId: PEER_CHANNEL_ID,
+    author: { id: MAC_BOT_ID, username: "mac-bot", bot: true },
+    content: `-# ⇄ Agent Request from **alpha-claude @ mac** to **beta-win @ win** · ${multiReqId}\n${multiEnv}\npart1|`,
+  });
+  injectDiscordMessage(workspaceB, {
+    id: "peer-bad-sentinel-multi-2",
+    channelId: PEER_CHANNEL_ID,
+    author: { id: MAC_BOT_ID, username: "mac-bot", bot: true },
+    content: `-# ⇄ Agent Request · ${multiReqId} · part 2/2\npart2`,
+  });
+
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    return reactionsByTokenOn(discord, PEER_CHANNEL_ID, "peer-bad-sentinel-multi-1", WIN_TOKEN).includes("⚠️");
+  }, () => "B should mark ⚠️ when continuation part lacks trailing sentinel");
+
+  assert.equal(
+    betaWin.events.some((e) => e.event === "agent_message" && e.request_id === multiReqId),
+    false,
+    "corrupt multi-part framed message must not be delivered",
+  );
+});
+
