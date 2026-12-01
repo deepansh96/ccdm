@@ -170,23 +170,21 @@ async function deleteOverwrite(token, channelId, overwriteId) {
   await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, { method: "DELETE", allow404: true });
 }
 
-async function managedChannelIds(registry, token) {
+async function deniedChannelIds(registry, targetProject, token) {
   const channels = await discordApi(token, `/guilds/${registry.guild_id}/channels`);
+  const liveChannelIds = new Set(channels.map((channel) => String(channel.id)));
   const managedParents = new Set([...(registry.category_ids || []), ...(registry.guest_deny_channel_ids || [])]);
-  return channels
+  const managedChannels = channels
     .filter((channel) => managedParents.has(channel.id) || managedParents.has(channel.parent_id))
     .map((channel) => channel.id);
-}
-
-async function deniedChannelIds(registry, targetProject, token) {
   return unique([
     ...(registry.category_ids || []),
     ...(registry.guest_deny_channel_ids || []),
-    ...(await managedChannelIds(registry, token)),
+    ...managedChannels,
     ...Object.values(registry.projects || {})
       .map((project) => project.channel_id)
       .filter((channelId) => channelId && channelId !== targetProject.channel_id),
-  ]).filter((channelId) => channelId !== targetProject.channel_id);
+  ]).filter((channelId) => channelId !== targetProject.channel_id && liveChannelIds.has(String(channelId)));
 }
 
 // Denies the guests every other managed location and allows them the project

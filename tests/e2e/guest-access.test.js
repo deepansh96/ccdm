@@ -84,6 +84,7 @@ test("guest invite configures role-gated channel access before returning the lin
     { id: "category-a", type: 4, name: "AF" },
     { id: "unregistered-child", type: 0, name: "quiz", parent_id: "category-a" },
     { id: "channel-alpha", type: 0, name: "alpha", parent_id: "category-a" },
+    { id: "channel-beta", type: 0, name: "beta", parent_id: "category-a" },
   ];
   seededState.fixtures.discord.roles = [{ id: "stale-role", name: "ccdm-guest-alpha-channel-alpha" }];
   writeState(seededState, workspace.stateDir);
@@ -196,6 +197,19 @@ test("guest invite configures role-gated channel access before returning the lin
     { authorization: "Bot root-token", code: "fake-invite-1" },
   ]);
   assert.equal(JSON.stringify(discord).includes("project-bot-role-id"), false);
+});
+
+test("guest invite skips permission writes for registered channels Discord no longer has", async () => {
+  const workspace = guestWorkspace();
+  const state = readState(workspace.stateDir);
+  state.fixtures.discord.channels = state.fixtures.discord.channels.filter(channel => channel.id !== "channel-beta");
+  writeState(state, workspace.stateDir);
+
+  const result = await guestAccess(workspace, "invite", "alpha", GUEST_ID);
+
+  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+  assert.equal(discordCalls(workspace).some(call => call.includes("/channels/channel-beta/")), false);
+  assert.deepEqual(readRegistry(workspace).projects.alpha.guest_user_ids, [GUEST_ID]);
 });
 
 test("guest revoke removes the user from config and their project role", async () => {
