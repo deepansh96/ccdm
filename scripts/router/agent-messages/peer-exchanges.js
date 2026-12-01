@@ -124,6 +124,8 @@ function isSameInboundPeerRequestPart1(existing, {
     && typeof sha256 === "string"
     && sha256Hex(existing.text) === sha256
     && typeof bodyPrefix === "string"
+    && bodyPrefix.length > 0
+    && bodyPrefix.length < chars
     && existing.text.startsWith(bodyPrefix);
 }
 
