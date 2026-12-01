@@ -2766,10 +2766,7 @@ function createAgentMessages({
       if (exchange.state !== "failed") {
         await transitionToFailed(exchange, reason, { bestEffort: true });
       }
-      await withDeadline(null, async () => {
-        await markRequestSide(exchange, "receiver", MARK_FAILED);
-        await markReplySide(exchange, "sender", MARK_FAILED);
-      });
+      await withDeadline(null, () => notifyFailed(exchange, reason));
       const message = `request ${exchange.request_id} failed: ${reason}`;
       if (cacheKey) {
         storeIdempotency(cacheKey, {
@@ -2889,8 +2886,11 @@ function createAgentMessages({
   async function runRecoveredFailedNotice(exchange, { deliverNotice }) {
     if (closed || exchange.state !== "failed") return;
     await withDeadline(null, async () => {
-      if (deliverNotice) await notifyFailed(exchange, exchange.fail_reason ?? "request failed");
-      else await markExpiredPosts(exchange);
+      if (deliverNotice || exchange.from?.machine) {
+        await notifyFailed(exchange, exchange.fail_reason ?? "request failed");
+      } else {
+        await markExpiredPosts(exchange);
+      }
     });
   }
 
