@@ -2010,3 +2010,201 @@ test("restarting Router A during the pre-expiry retry window does not restart th
     "no further Peer Channel reads may happen after post-restart retry-window expiry",
   );
 });
+
+function buildFillerHistory(prefix, count, startMs) {
+  // Newest-first, as Discord stores channel history.
+  const messages = [];
+  for (let i = count; i >= 1; i -= 1) {
+    messages.push({
+      id: `${prefix}-${i}`,
+      channel_id: PEER_CHANNEL_ID,
+      type: 0,
+      author: { id: OWNER_ID, username: "Owner", bot: false },
+      timestamp: new Date(startMs + i).toISOString(),
+      edited_timestamp: null,
+      content: `filler ${i}`,
+    });
+  }
+  return messages;
+}
+
+test("pre-expiry Peer Channel read hitting the 10-page cap with a full last page retries inside the window and expires once when elapsed", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: ["win:beta-win", "gamma"],
+    macProjects: {
+      gamma: {
+        channel_id: "gamma-channel",
+        type: "codex",
+        transport: "router",
+      },
+    },
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceA, "gamma", "gamma-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha", "gamma"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.requestLog = [];
+  });
+
+  const env = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "1500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "60000",
+  };
+  const routerA = await startRouter(workspaceA, { env });
+  await startRouter(workspaceB, { env });
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const gamma = await connectAgentProject(workspaceA, "gamma", "gamma-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  const sendRes = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Pre-expiry read hits 10-page cap",
+    timeout_minutes: 1,
+    idempotency_key: "k6-cap-hit-req",
+  });
+  assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+  const requestId = sendRes.result.request_id;
+
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `B delivered request ${requestId}`,
+  );
+
+  const part1 = readState(workspaceA.stateDir).fixtures.discord.messages
+    .find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+  assert.ok(part1, "expected Peer Channel part 1");
+  const part1Ms = Date.parse(part1.timestamp);
+
+  // Seed 1,000 filler messages after part 1 (10 full pages of 100) so the
+  // pre-expiry read hits MAX_PRE_EXPIRY_PAGES with a full last page.
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.history ||= {};
+    state.fixtures.discord.history[PEER_CHANNEL_ID] = buildFillerHistory("k6-full", 1000, part1Ms);
+    state.fixtures.discord.clockOffsetMs = 2000;
+  });
+
+  // Wait for at least two capped pre-expiry read attempts (>= 20 history page fetches),
+  // proving the capped read returned inconclusive and triggered the bounded retry.
+  await waitFor(() => {
+    const fetches = (readState(workspaceA.stateDir).fixtures.discord.historyFetches ?? [])
+      .filter((f) => f.channelId === PEER_CHANNEL_ID && f.authorization === `Bot ${MAC_TOKEN}`);
+    return fetches.length >= 20 ? fetches : null;
+  }, () => `expected retry after 10-page cap; stdout:\n${routerA.stdout}`, 6000);
+
+  // Still inside the 60 s retry window: must remain open with no expiry notice.
+  assert.equal(
+    alpha.events.filter((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId).length,
+    0,
+    `must not expire inside retry window when 10-page cap was hit: ${JSON.stringify(alpha.events)}`,
+  );
+  const statusWhileRetrying = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+  assert.equal(
+    statusWhileRetrying.agent_messages.open_requests.some((r) => r.request_id === requestId),
+    true,
+    `request should still be open inside retry window: ${JSON.stringify(statusWhileRetrying.agent_messages)}`,
+  );
+
+  // Advance past the 60 s retry window -> expires once with ⚠️, notice, reason, and stops reading.
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockOffsetMs = 65_000;
+  });
+
+  const expNotice = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+    () => `alpha expiry notice after retry window elapsed: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
+    5000,
+  );
+  assert.equal(expNotice.outcome, "expired");
+
+  await waitFor(() => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
+  }, () => `A sender record marked ⚠️ after capped retry window elapsed`);
+
+  assert.match(
+    routerA.stdout,
+    new RegExp(`agent_request_expired id=${requestId} reason=.*10-page cap`),
+    `expected expiry reason to name the 10-page cap:\n${routerA.stdout}`,
+  );
+
+  const logTextRes = await runScript(workspaceA, "scripts/ccdm", {
+    args: ["agent-messages", "log", "--request", requestId],
+    env: { CCDM_ROUTER_STATE_DIR: workspaceA.routerStateDir },
+  });
+  assert.equal(logTextRes.exitCode, 0, logTextRes.stderr || logTextRes.stdout);
+  assert.match(logTextRes.stdout, /reason=.*10-page cap/);
+
+  const statusAfter = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+  assert.deepEqual(statusAfter.agent_messages.open_requests, []);
+
+  const readsAtExpiry = countPeerReadsByMac(workspaceA.stateDir);
+  await runLocalExpiryFence(alpha, gamma, "k6-cap-hit-fence");
+  assert.equal(
+    countPeerReadsByMac(workspaceA.stateDir),
+    readsAtExpiry,
+    "no further Peer Channel reads may happen after capped retry-window expiry",
+  );
+});
+
+test("pre-expiry Peer Channel read with 999 messages after part 1 (partial 10th page) is conclusive and expires immediately", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  const env = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "1500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "60000",
+  };
+  const routerA = await startRouter(workspaceA, { env });
+  await startRouter(workspaceB, { env });
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  const sendRes = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Pre-expiry read sees partial 10th page",
+    timeout_minutes: 1,
+    idempotency_key: "k6-partial-last-page-req",
+  });
+  assert.equal(sendRes.ok, true, JSON.stringify(sendRes));
+  const requestId = sendRes.result.request_id;
+
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `B delivered request ${requestId}`,
+  );
+
+  const part1 = readState(workspaceA.stateDir).fixtures.discord.messages
+    .find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+  assert.ok(part1, "expected Peer Channel part 1");
+  const part1Ms = Date.parse(part1.timestamp);
+
+  // 999 filler messages = 9 full pages of 100 + 10th page of 99 (not full -> conclusive).
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.history ||= {};
+    state.fixtures.discord.history[PEER_CHANNEL_ID] = buildFillerHistory("k6-partial", 999, part1Ms);
+    state.fixtures.discord.clockOffsetMs = 2000;
+  });
+
+  // Still well inside the 60 s retry window, yet expires immediately because the 10th page was partial.
+  const expNotice = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+    () => `alpha immediate expiry on partial 10th page: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
+    5000,
+  );
+  assert.equal(expNotice.outcome, "expired");
+
+  const fetches = (readState(workspaceA.stateDir).fixtures.discord.historyFetches ?? [])
+    .filter((f) => f.channelId === PEER_CHANNEL_ID && f.authorization === `Bot ${MAC_TOKEN}`);
+  assert.equal(fetches.length, 10, `expected exactly 10 pages (9 full + 1 partial), got ${fetches.length}`);
+});

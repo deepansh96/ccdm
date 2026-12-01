@@ -1042,8 +1042,10 @@ function routeDiscordApi(url, init = {}) {
       });
     }
     const hasEmbeds = Array.isArray(parsedBody.embeds) && parsedBody.embeds.length > 0;
-    const contentLength = [...(parsedBody.content ?? "")].length;
-    if ((!parsedBody.content && !hasEmbeds) || contentLength > 2000) {
+    const rawContent = parsedBody.content ?? "";
+    const trimmedContent = rawContent.trim();
+    const contentLength = [...rawContent].length;
+    if ((!trimmedContent && !hasEmbeds) || contentLength > 2000) {
       const reason = contentLength > 2000 ? "Must be 2000 or fewer in length." : "Cannot send an empty message";
       updateState((state) => {
         state.fixtures.discord.malformedRequests ||= [];
@@ -1091,7 +1093,7 @@ function routeDiscordApi(url, init = {}) {
         authorUsername: botUser.username,
         authorization,
         channelId: createMessageMatch[1],
-        content: parsedBody.content ?? "",
+        content: trimmedContent,
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
         messageReference: parsedBody.message_reference,
         timestamp: messageTimestamp,

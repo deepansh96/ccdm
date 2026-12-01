@@ -14,6 +14,10 @@ const {
 } = require("../agent-messages/record-format.js");
 
 const ENVELOPE_VERSION = 1;
+// Single non-whitespace trailing sentinel appended to every part body only when
+// a long whitespace run cannot be split on a non-whitespace boundary without
+// Discord's content trimming removing part of the body.
+const PART_END_SENTINEL = "|";
 const CONTINUATION_HEADER_RE = /^-# ⇄ Agent (Request|Reply) · ([^\s·]+) · part (\d+)\/(\d+)$/;
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
@@ -32,19 +36,29 @@ function isLowSurrogate(code) {
 }
 
 // Splits `remaining` at most `limit` UTF-16 code units without breaking a
-// surrogate pair and without ending a non-final part on whitespace (which
-// Discord trims from the end of a message).
-function splitPart(remaining, limit) {
+// surrogate pair.
+function splitRawPart(remaining, limit) {
   if (remaining.length <= limit) return remaining.length;
   let splitAt = limit;
   if (splitAt > 1 && isHighSurrogate(remaining.charCodeAt(splitAt - 1)) && isLowSurrogate(remaining.charCodeAt(splitAt))) {
     splitAt -= 1;
   }
+  return splitAt;
+}
+
+// Splits `remaining` at most `limit` UTF-16 code units without breaking a
+// surrogate pair and without ending any part on whitespace (which Discord
+// trims from the end of a message). Returns 0 when no safe split point exists.
+function splitSafePart(remaining, limit) {
+  if (remaining.length <= limit) {
+    return remaining.length > 0 && !/\s/.test(remaining[remaining.length - 1]) ? remaining.length : 0;
+  }
+  const splitAt = splitRawPart(remaining, limit);
   let nonSpace = splitAt;
   while (nonSpace > 0 && /\s/.test(remaining[nonSpace - 1])) {
     nonSpace -= 1;
   }
-  return nonSpace > 0 ? nonSpace : splitAt;
+  return nonSpace;
 }
 
 function buildRequestHeader({ fromMachine, toMachine, from, target, requestId }) {
@@ -64,24 +78,28 @@ function buildReplyHeader({ fromMachine, toMachine, from, to, requestId }) {
   return `${RECORD_PREFIX}Reply from **${fromLabel}** to **${toLabel}** · ${requestId}`;
 }
 
-function formatPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText }) {
+function buildPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText, partEnd = null }) {
+  const sentinel = partEnd ?? "";
+  const sentinelLen = sentinel.length;
+  const envelopeTemplate = partEnd ? { ...baseEnvelope, part_end: partEnd } : baseEnvelope;
   let assumedParts = 1;
   let bodyParts = [];
-  let envelope = baseEnvelope;
+  let envelope = envelopeTemplate;
   let envelopeLine = "";
 
   for (let pass = 0; pass < 6; pass += 1) {
-    envelope = { ...baseEnvelope, parts: assumedParts };
+    envelope = { ...envelopeTemplate, parts: assumedParts };
     envelopeLine = JSON.stringify(envelope);
-    const firstLimit = Math.max(1, MESSAGE_LIMIT - header.length - 1 - envelopeLine.length - 1);
+    const firstLimit = Math.max(1, MESSAGE_LIMIT - header.length - 1 - envelopeLine.length - 1 - sentinelLen);
     bodyParts = [];
     let remaining = trimmedText;
     while (remaining.length > 0) {
       const index = bodyParts.length;
       const limit = index === 0
         ? firstLimit
-        : Math.max(1, MESSAGE_LIMIT - formatContinuationHeader(kindWord, requestId, index + 1, assumedParts).length - 1);
-      const splitAt = splitPart(remaining, limit);
+        : Math.max(1, MESSAGE_LIMIT - formatContinuationHeader(kindWord, requestId, index + 1, assumedParts).length - 1 - sentinelLen);
+      const splitAt = partEnd ? splitRawPart(remaining, limit) : splitSafePart(remaining, limit);
+      if (splitAt <= 0) return null;
       bodyParts.push(remaining.slice(0, splitAt));
       remaining = remaining.slice(splitAt);
     }
@@ -90,14 +108,26 @@ function formatPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedTex
   }
 
   const total = bodyParts.length;
-  envelope = { ...baseEnvelope, parts: total };
+  envelope = { ...envelopeTemplate, parts: total };
   envelopeLine = JSON.stringify(envelope);
 
   const messages = bodyParts.map((body, index) => (index === 0
-    ? `${header}\n${envelopeLine}\n${body}`
-    : `${formatContinuationHeader(kindWord, requestId, index + 1, total)}\n${body}`));
+    ? `${header}\n${envelopeLine}\n${body}${sentinel}`
+    : `${formatContinuationHeader(kindWord, requestId, index + 1, total)}\n${body}${sentinel}`));
 
   return { trimmedText, envelope, messages };
+}
+
+function formatPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText }) {
+  const plain = buildPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText, partEnd: null });
+  if (plain && plain.messages.every(msg => msg.trim() === msg)) return plain;
+  return buildPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText, partEnd: PART_END_SENTINEL });
+}
+
+function stripPartEnd(body, partEnd) {
+  if (partEnd === undefined) return { ok: true, body };
+  if (typeof body !== "string" || !body.endsWith(partEnd)) return { ok: false, body: "" };
+  return { ok: true, body: body.slice(0, -partEnd.length) };
 }
 
 function formatPeerRequestParts({
@@ -257,6 +287,7 @@ function isValidRequestEnvelope(envelope) {
   if (!Number.isInteger(envelope.depth) || envelope.depth < 1) return false;
   if (!Number.isInteger(envelope.timeout_minutes) || envelope.timeout_minutes < 1) return false;
   if (!Number.isInteger(envelope.parts) || envelope.parts < 1) return false;
+  if (envelope.part_end !== undefined && envelope.part_end !== PART_END_SENTINEL) return false;
   if (!isValidPostRef(envelope.sender_post)) return false;
   return true;
 }
@@ -277,6 +308,7 @@ function isValidReplyEnvelope(envelope) {
     return false;
   }
   if (!Number.isInteger(envelope.parts) || envelope.parts < 1) return false;
+  if (envelope.part_end !== undefined && envelope.part_end !== PART_END_SENTINEL) return false;
   if (!isValidPostRef(envelope.request_post)) return false;
   if (!isValidPostRef(envelope.reply_post)) return false;
   return true;
@@ -284,10 +316,12 @@ function isValidReplyEnvelope(envelope) {
 
 module.exports = {
   ENVELOPE_VERSION,
+  PART_END_SENTINEL,
   formatPeerReplyParts,
   formatPeerRequestParts,
   isValidReplyEnvelope,
   isValidRequestEnvelope,
   parsePeerMessage,
   sha256Hex,
+  stripPartEnd,
 };
