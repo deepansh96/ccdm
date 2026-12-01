@@ -1771,5 +1771,114 @@ test("a duplicate part 1 that gets past nonce deduplication receives B's outcome
   }
 });
 
+test("a duplicate part 1 arriving after B already expired the request gets ⚠️ (not 📥) so A closes without waiting for a second full timeout", async () => {
+  const peerPostPath = `/api/v10/channels/${PEER_CHANNEL_ID}/messages`;
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces();
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.restAcceptedFailures = [
+      { path: peerPostPath, authorization: `Bot ${MAC_TOKEN}`, status: 502 },
+    ];
+    state.fixtures.discord.rateLimits = [
+      { method: "POST", path: peerPostPath, skip: 1, count: null, retryAfter: 0.2 },
+    ];
+    state.fixtures.discord.rateLimitHits = [];
+  });
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // 1-minute timeout (real 60s minuteMs): waiting for a second full timeout would take 60s+ and fail waitFor.
+  const sent = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Duplicate part 1 created after B already expired copy 1",
+    timeout_minutes: 1,
+    idempotency_key: "f3-expired-dup-req",
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const { request_id: requestId } = sent.result;
+
+  // B takes copy 1 and delivers to beta-win; beta-win acks and leaves it unanswered.
+  const deliveredOnB = await waitFor(
+    () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `beta-win delivery for ${requestId}: ${JSON.stringify(betaWin.events)}`,
+  );
+  assert.equal((await betaWin.request("agent_message_ack", { delivery_id: deliveredOnB.delivery_id })).ok, true);
+
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.rateLimitHits ?? []).some((h) => h.path === peerPostPath),
+    () => `rateLimitHit on ${peerPostPath}`,
+  );
+
+  // Move Discord's clock +4 minutes ahead of A's local clock: past B's 1-minute expiry AND Discord's 3-minute
+  // nonce dedupe window, while A's local clock is still well within its 1-minute retry window.
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.clockOffsetMs = 4 * 60000;
+  });
+
+  // Trigger a Discord REST call on B so B observes the new Discord clock and expires copy 1 immediately.
+  assert.equal((await betaWin.request("fetch_messages", { channel_id: "beta-win-channel", limit: 1 })).ok, true);
+  await waitFor(async () => {
+    const discord = readState(workspaceA.stateDir).fixtures.discord;
+    const bRecord = (discord.messages ?? []).find(
+      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+    );
+    const hasWarnOnB = bRecord && reactionsByTokenOn(discord, "beta-win-channel", bRecord.id, WIN_TOKEN).includes("⚠️");
+    if (!hasWarnOnB) return false;
+    const statusB = JSON.parse((await runRouterCli(workspaceB, ["status", "--json"])).stdout);
+    return statusB.agent_messages.open_requests.length === 0;
+  }, () => `B expiry for ${requestId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
+
+  // Release A's retry: A posts copy 2 stamped T + 4m (moving A's expiry to T + 5m, 60s ahead).
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.rateLimits = [];
+    state.fixtures.discord.rateLimitHits = [];
+  });
+
+  // B must mark copy 2 with ⚠️ (not 📥) so A closes the request right away without waiting 60s.
+  const notice = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
+    () => `alpha closed notice for expired duplicate ${requestId}: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(notice.outcome, "failed", JSON.stringify(notice));
+  assert.equal(notice.code, "request_failed", JSON.stringify(notice));
+  assert.match(notice.text, /\bwin\b/);
+  assert.match(notice.text, /request_failed/);
+
+  const statusA = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
+  assert.deepEqual(statusA.agent_messages.open_requests, []);
+
+  const discord = readState(workspaceA.stateDir).fixtures.discord;
+  const copies = (discord.messages ?? []).filter(
+    (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+  );
+  assert.equal(copies.length, 2, `expected 2 Peer Channel copies, got ${copies.length}`);
+  assert.deepEqual(reactionsByWinOn(discord, copies[0].id), ["📥"]);
+  assert.deepEqual(reactionsByWinOn(discord, copies[1].id), ["⚠️"]);
+
+  const senderRecord = (discord.messages ?? []).find(
+    (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+  );
+  assert.ok(senderRecord);
+  assert.ok(reactionsByTokenOn(discord, "alpha-channel", senderRecord.id, MAC_TOKEN).includes("⚠️"));
+
+  // No second record or delivery on B.
+  assert.equal(
+    (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId)).length,
+    1,
+  );
+  assert.equal(
+    betaWin.events.filter((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId).length,
+    1,
+  );
+});
+
 
 

@@ -816,7 +816,23 @@ function createPeerExchanges({
             messageIds: [...partMessageIds, ...extraPart1MessageIds],
             outcome: "taken",
           });
+          const alreadyExpired = existingExchange.state === "expired"
+            || (
+              existingExchange.state === "open"
+              && Number.isFinite(existingExchange.expires_at_ms)
+              && inbound.part1TimestampMs > existingExchange.expires_at_ms
+            );
           for (const messageId of duplicatePart1Ids) {
+            if (alreadyExpired) {
+              await markPeerPart1({
+                channelId: peerChannelId,
+                messageId,
+                emoji: PEER_MARK_FAILED,
+                requestId,
+                code: "request_failed",
+              });
+              continue;
+            }
             if (messageId && messageId !== existingExchange.peer_message_id) {
               existingExchange.peer_extra_part1_ids?.add(messageId);
             }
@@ -1503,10 +1519,11 @@ function createPeerExchanges({
           && record.channel_id === exchange.peer_channel_id
           && record.message_id
           && record.message_id !== exchange.peer_message_id
-          && normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)
         ) {
-          exchange.peer_extra_part1_ids?.add(record.message_id);
           seenPeerMessageIds.add(record.message_id);
+          if (normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)) {
+            exchange.peer_extra_part1_ids?.add(record.message_id);
+          }
         }
       }
     } else if (record.direction === "received" && exchange) {
