@@ -99,10 +99,12 @@ def _own_label(registry: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _check_own_label_for_peer(registry: Dict[str, Any]) -> Optional[str]:
-    machine = registry.get("machine")
-    if machine is None:
+def _check_own_label_for_peer(registry: Dict[str, Any], *, require_label: bool = False) -> Optional[str]:
+    if "machine" not in registry:
+        if require_label:
+            raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         return None
+    machine = registry["machine"]
     if not isinstance(machine, dict):
         raise CommandError("machine must be an object")
     label = machine.get("label")
@@ -121,7 +123,7 @@ def _validate_peer_pair(registry: Dict[str, Any], raw: str, *, for_accept: bool 
     if pair is None:
         raise CommandError(f"malformed peer project {raw!r}: expected <label>:<project>")
     label, project = pair
-    own = _check_own_label_for_peer(registry)
+    own = _check_own_label_for_peer(registry, require_label=for_accept)
     if own is not None and label == own:
         hint = "local projects do not use accept" if for_accept else "omit the label for a local project"
         raise CommandError(f"peer label {label!r} is this machine's own label; {hint}")

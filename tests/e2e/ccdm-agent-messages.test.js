@@ -1021,3 +1021,46 @@ test("on a legacy Windows label, peer accept and peer allow refuse naming script
   assertOk(listed);
   assert.match(listed.stdout, /^alpha -> beta$/m);
 });
+
+test("on a registry with no machine object, accept refuses naming peer label and succeeds after peer label while peer allow matches the Router", async () => {
+  // Fresh registry with no machine object and no peers: accept refuses naming peer label, file unchanged.
+  const fresh = cliWorkspace();
+  assert.equal("machine" in readRegistry(fresh.workspace), false);
+  const rawFresh = fs.readFileSync(registryPath(fresh.workspace), "utf8");
+  assertFailed(
+    await fresh.ccdm(["agent-messages", "accept", "win:beta-win", "alpha"]),
+    /machine label is not set; run `scripts\/ccdm peer label <label>` first/,
+  );
+  assert.equal(fs.readFileSync(registryPath(fresh.workspace), "utf8"), rawFresh);
+
+  // Registry with no machine object but a recorded peer: accept still refuses naming peer label and changes nothing,
+  // then succeeds once peer label is set.
+  const withPeer = cliWorkspace();
+  seedRegistry(withPeer.workspace, {
+    ...readRegistry(withPeer.workspace),
+    peer_channel_id: "2345678901",
+    peers: { win: { bot_user_id: "1234567890" } },
+  });
+  assert.equal("machine" in readRegistry(withPeer.workspace), false);
+  const rawWithPeer = fs.readFileSync(registryPath(withPeer.workspace), "utf8");
+
+  assertFailed(
+    await withPeer.ccdm(["agent-messages", "accept", "win:beta-win", "alpha"]),
+    /machine label is not set; run `scripts\/ccdm peer label <label>` first/,
+  );
+  assert.equal(fs.readFileSync(registryPath(withPeer.workspace), "utf8"), rawWithPeer);
+
+  assertOk(await withPeer.ccdm(["peer", "label", "mac"]));
+  assertOk(await withPeer.ccdm(["agent-messages", "accept", "win:beta-win", "alpha"]));
+  assert.deepEqual(readRegistry(withPeer.workspace).machine, { label: "mac" });
+  assert.deepEqual(readRegistry(withPeer.workspace).projects.alpha.agent_message_accepts, ["win:beta-win"]);
+
+  // agent_message_targets is not a peer setting in Router's hasPeerSettings, so peer allow is not made stricter when machine is absent.
+  const allowNoMachine = cliWorkspace();
+  seedRegistry(allowNoMachine.workspace, {
+    ...readRegistry(allowNoMachine.workspace),
+    peers: { win: { bot_user_id: "1234567890" } },
+  });
+  assertOk(await allowNoMachine.ccdm(["agent-messages", "allow", "alpha", "win:beta-win"]));
+  assert.deepEqual(readRegistry(allowNoMachine.workspace).projects.alpha.agent_message_targets, ["win:beta-win"]);
+});

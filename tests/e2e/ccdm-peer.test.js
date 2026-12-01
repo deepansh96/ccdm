@@ -454,3 +454,18 @@ test("on a legacy Windows label, peer add and peer channel refuse naming scripts
     assert.deepEqual(readRegistry(workspace).peers, { mac: { bot_user_id: "1234567890" } });
   }
 });
+
+test("on a registry with no machine object, peer channel refuses naming peer label and succeeds after peer label", async () => {
+  const { workspace, ccdm } = cliWorkspace();
+  assert.equal("machine" in readRegistry(workspace), false);
+  const rawBefore = fs.readFileSync(registryPath(workspace), "utf8");
+
+  const channelRefused = await ccdm(["peer", "channel", "2345678901"]);
+  assertFailed(channelRefused, /machine label is not set; run `scripts\/ccdm peer label <label>` first/);
+  assert.equal(fs.readFileSync(registryPath(workspace), "utf8"), rawBefore);
+
+  assertOk(await ccdm(["peer", "label", "mac"]));
+  assertOk(await ccdm(["peer", "channel", "2345678901"]));
+  assert.deepEqual(readRegistry(workspace).machine, { label: "mac" });
+  assert.equal(readRegistry(workspace).peer_channel_id, "2345678901");
+});
