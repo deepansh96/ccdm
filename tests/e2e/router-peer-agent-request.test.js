@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { injectDiscordMessage } from "./support/bridge.js";
+import {
+  PEER_CHANNEL_ID,
+  WIN_BOT_ID,
+  connectAgentProject,
+  ensureWebhooks,
+  fenceOwnerMessage,
+  parsePeerPart1,
+} from "./support/peer.js";
 import {
   OWNER_ID,
   createRouterWorkspace,
-  rawRouterSocket,
   runRouterCli,
   startRouter,
   waitFor,
@@ -16,9 +22,6 @@ import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
-
-const PEER_CHANNEL_ID = "peer-channel-1";
-const WIN_BOT_ID = "999888777666555444";
 
 function peerRegistry(overrides = {}) {
   const { projects: projectOverrides, ...topOverrides } = overrides;
@@ -41,57 +44,6 @@ function peerRegistry(overrides = {}) {
     },
     ...topOverrides,
   };
-}
-
-async function ensureWebhooks(workspace, projects) {
-  for (const project of projects) {
-    const result = await runRouterCli(workspace, ["ensure-webhook", project]);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  }
-}
-
-async function connectAgentProject(workspace, project, key) {
-  const socket = await rawRouterSocket(workspace);
-  socket.send({
-    type: "hello",
-    v: 1,
-    role: "project",
-    project,
-    key,
-    capabilities: ["agent_messages"],
-  });
-  const hello = await waitFor(
-    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
-    () => `${project} hello: ${JSON.stringify(socket.frames)}`,
-  );
-  let requests = 0;
-  return {
-    ...socket,
-    hello,
-    get events() {
-      return socket.frames.filter((frame) => frame.type === "event");
-    },
-    async request(op, args = {}, timeoutMs = 5000) {
-      const id = `request-${++requests}`;
-      socket.send({ type: "request", id, op, args });
-      return waitFor(
-        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
-        () => `${op} response: ${JSON.stringify(socket.frames)}`,
-        timeoutMs,
-      );
-    },
-  };
-}
-
-function parsePeerPart1(content) {
-  const firstNl = content.indexOf("\n");
-  assert.ok(firstNl > 0, `expected header line in part 1: ${JSON.stringify(content)}`);
-  const secondNl = content.indexOf("\n", firstNl + 1);
-  assert.ok(secondNl > firstNl, `expected JSON envelope line in part 1: ${JSON.stringify(content)}`);
-  const header = content.slice(0, firstNl);
-  const envelopeLine = content.slice(firstNl + 1, secondNl);
-  const body = content.slice(secondNl + 1);
-  return { header, envelopeLine, envelope: JSON.parse(envelopeLine), body };
 }
 
 test("granted peer agent_request returns at once, posts linked sender record and Peer Channel envelope, and caps timeout_minutes at 120", async () => {
@@ -282,19 +234,6 @@ test("4000-character text with tabs, CRLF, and outer whitespace splits across Pe
     assert.deepEqual(JSON.parse(entry.body).allowed_mentions, { parse: [] }, `${entry.method} ${entry.path}`);
   }
 });
-
-async function fenceOwnerMessage(workspace, client, channelId, id) {
-  injectDiscordMessage(workspace, {
-    id,
-    channelId,
-    content: `fence ${id}`,
-    author: { id: OWNER_ID, username: "Owner" },
-  });
-  await waitFor(
-    () => client.events.some((event) => event.event === "message" && event.message_id === id),
-    () => `fence ${id}: ${JSON.stringify(client.events)}`,
-  );
-}
 
 test("not_granted refuses missing entry, unknown label, own label, and remote: sender without posting anywhere", async () => {
   const workspace = createRouterWorkspace(peerRegistry({

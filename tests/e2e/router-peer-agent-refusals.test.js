@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
 import { injectDiscordMessage, injectDiscordReaction } from "./support/bridge.js";
 import {
+  MAC_BOT_ID,
+  MAC_TOKEN,
+  PEER_CHANNEL_ID,
+  WIN_BOT_ID,
+  WIN_TOKEN,
+  connectAgentProject,
+  createMacAndWinWorkspaces,
+  ensureWebhooks,
+  reactionsByTokenOn,
+  sha256,
+} from "./support/peer.js";
+import {
   OWNER_ID,
-  createPeerWorkspace,
-  createRouterWorkspace,
-  rawRouterSocket,
   runRouterCli,
   startRouter,
   waitFor,
@@ -19,115 +27,6 @@ import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
-
-const PEER_CHANNEL_ID = "peer-channel-1";
-const MAC_TOKEN = "mac-bot-token";
-const WIN_TOKEN = "win-bot-token";
-const MAC_BOT_ID = "111222333444555666";
-const WIN_BOT_ID = "999888777666555444";
-
-function createMacAndWinWorkspaces({
-  macProjects = {},
-  winProjects = {},
-  macExtra = {},
-  winExtra = {},
-  macTargets = ["win:beta-win"],
-  macAccepts = undefined,
-  winTargets = undefined,
-  winAccepts = ["mac:alpha"],
-  extraMacPeers = {},
-  extraWinPeers = {},
-} = {}) {
-  const workspaceA = createRouterWorkspace({
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "mac" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { win: { bot_user_id: WIN_BOT_ID }, ...extraMacPeers },
-    projects: {
-      alpha: {
-        channel_id: "alpha-channel",
-        type: "claude",
-        transport: "router",
-        ...(macTargets ? { agent_message_targets: macTargets } : {}),
-        ...(macAccepts ? { agent_message_accepts: macAccepts } : {}),
-      },
-      ...macProjects,
-    },
-    ...macExtra,
-  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
-
-  const workspaceB = createPeerWorkspace(workspaceA, {
-    discord_user_id: OWNER_ID,
-    guild_id: "guild-id",
-    machine: { label: "win" },
-    peer_channel_id: PEER_CHANNEL_ID,
-    peers: { mac: { bot_user_id: MAC_BOT_ID }, ...extraWinPeers },
-    projects: {
-      "beta-win": {
-        channel_id: "beta-win-channel",
-        type: "codex",
-        transport: "router",
-        ...(winTargets ? { agent_message_targets: winTargets } : {}),
-        ...(winAccepts ? { agent_message_accepts: winAccepts } : {}),
-      },
-      ...winProjects,
-    },
-    ...winExtra,
-  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
-
-  return { workspaceA, workspaceB };
-}
-
-async function ensureWebhooks(workspace, projects) {
-  for (const project of projects) {
-    const result = await runRouterCli(workspace, ["ensure-webhook", project]);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  }
-}
-
-async function connectAgentProject(workspace, project, key, { capabilities = ["agent_messages"] } = {}) {
-  const socket = await rawRouterSocket(workspace);
-  socket.send({
-    type: "hello",
-    v: 1,
-    role: "project",
-    project,
-    key,
-    ...(capabilities ? { capabilities } : {}),
-  });
-  const hello = await waitFor(
-    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
-    () => `${project} hello: ${JSON.stringify(socket.frames)}`,
-  );
-  let requests = 0;
-  return {
-    ...socket,
-    hello,
-    get events() {
-      return socket.frames.filter((frame) => frame.type === "event");
-    },
-    async request(op, args = {}, timeoutMs = 5000) {
-      const id = `request-${++requests}`;
-      socket.send({ type: "request", id, op, args });
-      return waitFor(
-        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
-        () => `${op} response: ${JSON.stringify(socket.frames)}`,
-        timeoutMs,
-      );
-    },
-  };
-}
-
-function sha256(text) {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function reactionsByTokenOn(discord, token, messageId) {
-  return (discord.reactions ?? [])
-    .filter((r) => r.messageId === messageId && r.authorization === `Bot ${token}`)
-    .map((r) => decodeURIComponent(r.emoji));
-}
 
 function buildPeerReplyPart1({ requestId, fromMachine = "win", toMachine = "mac", project = "beta-win", text }) {
   const trimmed = text.trim();
@@ -203,7 +102,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
     const senderRecord = (discord.messages ?? []).find(
       (m) => m.channelId === "alpha-channel" && m.content.includes(req1Id),
     );
-    return senderRecord && reactionsByTokenOn(discord, MAC_TOKEN, senderRecord.id).includes("⚠️");
+    return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
   }, () => `⚠️ on A sender record for ${req1Id}`);
 
   // 2. With Accept but no live session on B -> 💤 -> A gets failed notice with code target_offline and ⚠️ on sender record.
@@ -230,7 +129,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
     const senderRecord = (discord.messages ?? []).find(
       (m) => m.channelId === "alpha-channel" && m.content.includes(req2Id),
     );
-    return senderRecord && reactionsByTokenOn(discord, MAC_TOKEN, senderRecord.id).includes("⚠️");
+    return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
   }, () => `⚠️ on A sender record for ${req2Id}`);
 
   // 3. After refusal the exchange is closed on A:
@@ -368,7 +267,7 @@ test("every refusal mark in the wire table placed by the recorded peer bot on pa
       const senderRecord = (discord.messages ?? []).find(
         (m) => m.channelId === "alpha-channel" && m.content.includes(requestId),
       );
-      return senderRecord && reactionsByTokenOn(discord, MAC_TOKEN, senderRecord.id).includes("⚠️");
+      return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
     }, () => `⚠️ on A sender record for ${requestId} (${emoji})`);
   }
 });
@@ -517,7 +416,7 @@ test("A ignores refusal marks from owner, third bot, other peer bot, own bot, co
     (m) => m.channelId === "alpha-channel" && m.content.includes(reqId),
   );
   assert.ok(senderRecord);
-  const senderMarks = reactionsByTokenOn(discord, MAC_TOKEN, senderRecord.id);
+  const senderMarks = reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN);
   assert.ok(senderMarks.includes("✅"), JSON.stringify(senderMarks));
   assert.ok(!senderMarks.includes("⚠️"), JSON.stringify(senderMarks));
 });
@@ -609,10 +508,10 @@ test("B refuses over-long requests with 📏 from part 1 alone, over-depth reque
   });
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    return reactionsByTokenOn(discord, WIN_TOKEN, "overlong-part1-only").includes("📏");
+    return reactionsByTokenOn(discord, null, "overlong-part1-only", WIN_TOKEN).includes("📏");
   }, () => `📏 on part 1 alone: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
   assert.deepEqual(
-    reactionsByTokenOn(readState(workspaceA.stateDir).fixtures.discord, WIN_TOKEN, "overlong-part1-only"),
+    reactionsByTokenOn(readState(workspaceA.stateDir).fixtures.discord, null, "overlong-part1-only", WIN_TOKEN),
     ["📏"],
   );
 
@@ -632,10 +531,10 @@ test("B refuses over-long requests with 📏 from part 1 alone, over-depth reque
   });
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    return reactionsByTokenOn(discord, WIN_TOKEN, "not-accepted-and-overlong-part1").includes("🚫");
+    return reactionsByTokenOn(discord, null, "not-accepted-and-overlong-part1", WIN_TOKEN).includes("🚫");
   }, () => `🚫 on not-accepted+overlong part 1: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
   assert.deepEqual(
-    reactionsByTokenOn(readState(workspaceA.stateDir).fixtures.discord, WIN_TOKEN, "not-accepted-and-overlong-part1"),
+    reactionsByTokenOn(readState(workspaceA.stateDir).fixtures.discord, null, "not-accepted-and-overlong-part1", WIN_TOKEN),
     ["🚫"],
   );
 
@@ -774,7 +673,7 @@ test("a second request with a known request ID and a different sender or text ge
   });
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    return reactionsByTokenOn(discord, WIN_TOKEN, "collide-diff-sender-msg").includes("⚠️");
+    return reactionsByTokenOn(discord, null, "collide-diff-sender-msg", WIN_TOKEN).includes("⚠️");
   }, () => `⚠️ on different-sender collision: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
 
   // 3. Third request with the SAME request ID, SAME sender (mac:alpha), and DIFFERENT text.
@@ -791,7 +690,7 @@ test("a second request with a known request ID and a different sender or text ge
   });
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    return reactionsByTokenOn(discord, WIN_TOKEN, "collide-diff-text-msg").includes("⚠️");
+    return reactionsByTokenOn(discord, null, "collide-diff-text-msg", WIN_TOKEN).includes("⚠️");
   }, () => `⚠️ on different-text collision: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.reactions)}`);
 
   // The first exchange is unchanged: only one request delivery and one request record on B,
@@ -880,7 +779,7 @@ test("when B takes a request and its record post fails, or its target project mo
     (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(postFailId),
   );
   assert.ok(postFailPeerMsg);
-  const postFailPeerMarks = reactionsByTokenOn(discordAfterPostFail, WIN_TOKEN, postFailPeerMsg.id);
+  const postFailPeerMarks = reactionsByTokenOn(discordAfterPostFail, null, postFailPeerMsg.id, WIN_TOKEN);
   assert.ok(postFailPeerMarks.includes("📥"), JSON.stringify(postFailPeerMarks));
   assert.ok(postFailPeerMarks.includes("⚠️"), JSON.stringify(postFailPeerMarks));
 
@@ -958,7 +857,7 @@ test("when B takes a request and its record post fails, or its target project mo
       (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(id),
     );
     assert.ok(peerMsg, `peer message for ${id}`);
-    const marks = reactionsByTokenOn(discordAfterReload, WIN_TOKEN, peerMsg.id);
+    const marks = reactionsByTokenOn(discordAfterReload, null, peerMsg.id, WIN_TOKEN);
     assert.ok(marks.includes("⚠️"), `expected ⚠️ on Peer Channel message for ${id}, got ${JSON.stringify(marks)}`);
   }
 
