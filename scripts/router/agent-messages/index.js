@@ -5,6 +5,7 @@
 // visible linked records in both conversations, and appends every state change
 // to the private ledger before it takes effect.
 const crypto = require("node:crypto");
+const { envMs } = require("../deadlines.js");
 const { DiscordError, withDeadline } = require("../discord-rest.js");
 const { OpError } = require("../ops/errors.js");
 const { parsePeerPair } = require("../registry.js");
@@ -28,6 +29,7 @@ const {
   PEER_MARK_TARGET_OFFLINE,
   PEER_MARK_TEXT_TOO_LONG,
   PEER_MARK_UNKNOWN_TARGET,
+  minuteMs,
   normalizeEmoji,
   peerMarkForRefusalCode,
   refusalCodeForPeerMark,
@@ -36,7 +38,6 @@ const {
 const CAPABILITY = "agent_messages";
 const DEFAULT_TIMEOUT_MINUTES = 30;
 const MAX_TIMEOUT_MINUTES = 120;
-const DEFAULT_MINUTE_MS = 60000;
 const DEFAULT_PEER_EXPIRY_GUARD_MS = 5000;
 const DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_PEER_SETTLE_DELAY_MS = 45000;
@@ -86,12 +87,6 @@ function isGrantedProject(senderRoute, targetProjectRoute) {
   );
 }
 
-function minuteMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_MINUTE_MS;
-}
-
 function retentionMs(env = process.env) {
   return LEDGER_RETENTION_MINUTES * minuteMs(env);
 }
@@ -101,44 +96,30 @@ function expiryRetryDelayMs(env = process.env) {
 }
 
 function peerExpiryGuardMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS;
-  const value = Number(raw);
-  if (raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0) return value;
-  return Math.min(DEFAULT_PEER_EXPIRY_GUARD_MS, Math.round(minuteMs(env) / 12));
+  const configured = envMs("CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS", null, { env, allowZero: true });
+  return configured !== null ? configured : Math.min(DEFAULT_PEER_EXPIRY_GUARD_MS, Math.round(minuteMs(env) / 12));
 }
 
 function peerExpiryRetryWindowMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0
-    ? value
-    : DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS", DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS, {
+    env,
+    allowZero: true,
+  });
 }
 
 function peerSettleDelayMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_SETTLE_DELAY_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0
-    ? value
-    : DEFAULT_PEER_SETTLE_DELAY_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_SETTLE_DELAY_MS", DEFAULT_PEER_SETTLE_DELAY_MS, { env, allowZero: true });
 }
 
 function recoveryReadyWaitMs(env = process.env) {
-  const own = env.CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS;
-  const ownValue = Number(own);
-  if (own !== undefined && own !== "" && Number.isFinite(ownValue) && ownValue >= 0) return ownValue;
-  const hello = env.CCDM_ROUTER_HELLO_READY_WAIT_MS;
-  const helloValue = Number(hello);
-  if (hello !== undefined && hello !== "" && Number.isFinite(helloValue) && helloValue >= 0) {
-    return Math.min(helloValue, DEFAULT_RECOVERY_READY_WAIT_MS);
-  }
-  return DEFAULT_RECOVERY_READY_WAIT_MS;
+  const own = envMs("CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS", null, { env, allowZero: true });
+  if (own !== null) return own;
+  const hello = envMs("CCDM_ROUTER_HELLO_READY_WAIT_MS", null, { env, allowZero: true });
+  return hello !== null ? Math.min(hello, DEFAULT_RECOVERY_READY_WAIT_MS) : DEFAULT_RECOVERY_READY_WAIT_MS;
 }
 
 function rateWindowMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_RATE_WINDOW_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS", DEFAULT_RATE_WINDOW_MS, { env });
 }
 
 function conversationOf(route, threadName = undefined) {

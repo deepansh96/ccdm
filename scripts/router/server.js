@@ -11,6 +11,7 @@ const net = require("node:net");
 const path = require("node:path");
 const { createIpcListener, publishPipe, serverProof, unpublishPipe } = require("../platform/ipc.js");
 const { ensurePrivateDir } = require("../platform/privacy.js");
+const { envMs } = require("./deadlines.js");
 const { withDeadline } = require("./discord-rest.js");
 const { createAgentMessages } = require("./agent-messages/index.js");
 const { createPeerChannel } = require("./peer-channel/index.js");
@@ -37,8 +38,7 @@ const DEFAULT_HELLO_READY_WAIT_MS = 60000;
 const CHANNEL_GONE = new Set([403, 404]);
 
 function helloReadyWaitMs(env = process.env) {
-  const value = Number(env.CCDM_ROUTER_HELLO_READY_WAIT_MS);
-  return env.CCDM_ROUTER_HELLO_READY_WAIT_MS && Number.isFinite(value) && value >= 0 ? value : DEFAULT_HELLO_READY_WAIT_MS;
+  return envMs("CCDM_ROUTER_HELLO_READY_WAIT_MS", DEFAULT_HELLO_READY_WAIT_MS, { env, allowZero: true });
 }
 
 function send(socket, frame) {

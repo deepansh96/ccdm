@@ -28,6 +28,7 @@ const { rm } = require("node:fs/promises");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { writeFileAtomic } = require("../platform/atomic.js");
 const { processAlive, processIdentity } = require("../platform/process.js");
+const { envMs } = require("./deadlines.js");
 const { discordRequest } = require("./discord-rest.js");
 const { classifyMessage } = require("./inbound.js");
 const { OpError } = require("./ops/errors.js");
@@ -75,8 +76,7 @@ async function directRequester() {
 
 // The threshold, overridable by environment so tests can shorten it.
 function fallbackThresholdMs(env = process.env) {
-  const number = Number(env.CCDM_ROOT_FALLBACK_AFTER_MS);
-  return env.CCDM_ROOT_FALLBACK_AFTER_MS && Number.isFinite(number) && number > 0 ? number : DEFAULT_FALLBACK_AFTER_MS;
+  return envMs("CCDM_ROOT_FALLBACK_AFTER_MS", DEFAULT_FALLBACK_AFTER_MS, { env });
 }
 
 function createEmergencyGateway({ onMessage, primaryChannelId = null, markerFile = null, log = () => {}, env = process.env }) {

@@ -3,6 +3,7 @@
 // Peer Channel owner (ADR 0010): posts and receives Agent Requests (and later
 // replies, marks, and catch-up) in the shared Discord Peer Channel.
 const crypto = require("node:crypto");
+const { envMs } = require("../deadlines.js");
 const { DiscordError, discordRequest, onDiscordResponse, withDeadline } = require("../discord-rest.js");
 const { peerLabelForBot } = require("../registry.js");
 const {
@@ -70,10 +71,8 @@ function peerMarkForRefusalCode(code) {
   return PEER_MARK_FOR_REFUSAL_CODE.get(code) ?? null;
 }
 
-function readMinuteMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_MINUTE_MS;
+function minuteMs(env = process.env) {
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS", DEFAULT_MINUTE_MS, { env });
 }
 
 // Discord 4xx (except 408 Request Timeout and 429 Too Many Requests) is a
@@ -231,7 +230,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   }
 
   function pruneAssemblies(localNow, discordNow) {
-    const maxAgeMs = MAX_TIMEOUT_MINUTES * readMinuteMs();
+    const maxAgeMs = MAX_TIMEOUT_MINUTES * minuteMs();
     for (const [key, entry] of assemblies) {
       if (entry.expiresAtMs !== null && discordNow >= entry.expiresAtMs) {
         assemblies.delete(key);
@@ -459,7 +458,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           entry.envelope = envelope;
           entry.part1MessageId = messageId;
           entry.part1TimestampMs = part1TimestampMs;
-          entry.expiresAtMs = part1TimestampMs + cappedTimeout * readMinuteMs();
+          entry.expiresAtMs = part1TimestampMs + cappedTimeout * minuteMs();
           entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
           // Drop any waiting continuation parts whose total disagrees with part 1.
           for (const [partNum, piece] of [...entry.parts.entries()]) {
@@ -856,7 +855,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         }
       }
 
-      const cutoffMs = discordNowMs() - MAX_TIMEOUT_MINUTES * readMinuteMs();
+      const cutoffMs = discordNowMs() - MAX_TIMEOUT_MINUTES * minuteMs();
       let afterCursor;
       let windowStartMs;
       let initialSeenIds;
@@ -967,7 +966,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   }) {
     const messageIds = messages.map((_, index) => existingParts[index]?.message_id ?? null);
     const timestamps = messages.map((_, index) => existingParts[index]?.timestamp ?? null);
-    const minute = readMinuteMs();
+    const minute = minuteMs();
     const baseRetryMs = Math.max(MIN_RETRY_MS, Math.min(INITIAL_RETRY_CAP_MS, Math.round(minute / 4)));
     const maxRetryMs = Math.max(baseRetryMs, Math.min(MAX_RETRY_CAP_MS, minute));
     const currentNowMs = () => (exchange.from?.machine || exchange.peer_expiry_fixed ? discordNowMs() : Date.now());
@@ -1157,6 +1156,7 @@ module.exports = {
   PEER_MARK_UNKNOWN_TARGET,
   createPeerChannel,
   isPermanentDiscordFailure,
+  minuteMs,
   normalizeEmoji,
   peerMarkForRefusalCode,
   refusalCodeForPeerMark,
