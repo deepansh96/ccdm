@@ -57,7 +57,7 @@ const DISCORD_LINK = /^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/cha
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
 const isValidPeerThreadSpec = value => isNonEmptyString(value)
-  && value.length <= MAX_DISCORD_THREAD_NAME_LENGTH
+  && [...value].length <= MAX_DISCORD_THREAD_NAME_LENGTH
   && !CONTROL_CHAR_RE.test(value);
 const isId = value => typeof value === "string" && /^[\w-]+$/.test(value);
 const isArchivedThreadError = error => error instanceof DiscordError && error.body?.code === ARCHIVED_THREAD_CODE;
