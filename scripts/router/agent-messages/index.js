@@ -1839,14 +1839,11 @@ function createAgentMessages({
 
     const cappedTimeoutMinutes = Math.min(timeoutMinutes, MAX_TIMEOUT_MINUTES);
     const expiresAtMs = part1TimestampMs + cappedTimeoutMinutes * minuteMs();
-    const uncertaintyMs = checkUncertainty ? (activePeerChannel.clockUncertaintyMs?.() ?? 0) : 0;
-    if (
-      !activePeerChannel.hasClockSample()
-      || part1TimestampMs > activePeerChannel.discordNowMs() + 1000
-      || (uncertaintyMs > 0 && expiresAtMs - activePeerChannel.discordNowMs() <= uncertaintyMs)
-    ) {
-      await activePeerChannel.syncClock({ force: activePeerChannel.hasClockSample() });
-    }
+    await activePeerChannel.ensureClockFresh({
+      messageTimestampMs: part1TimestampMs,
+      expiresAtMs,
+      checkUncertainty,
+    });
     if (activePeerChannel.discordNowMs() > expiresAtMs) {
       return { done: true, handled: true };
     }
@@ -2706,9 +2703,7 @@ function createAgentMessages({
     if (exchange.state !== "open" && exchange.state !== "expired" && exchange.state !== "replied") return;
     const table = getTable?.() ?? null;
     if (exchange.to?.machine) {
-      if (!activePeerChannel.hasClockSample()) {
-        await activePeerChannel.syncClock();
-      }
+      await activePeerChannel.ensureClockFresh();
       if (closed) return;
       if (!exchange.from_machine) exchange.from_machine = table?.machineLabel ?? null;
       if (!exchange.peer_channel_id) exchange.peer_channel_id = table?.peerChannelId ?? null;
@@ -2744,9 +2739,7 @@ function createAgentMessages({
       return;
     }
     if (exchange.from?.machine) {
-      if (!activePeerChannel.hasClockSample()) {
-        await activePeerChannel.syncClock();
-      }
+      await activePeerChannel.ensureClockFresh();
       if (closed) return;
       await withDeadline(null, () => publishInboundPeerRequest(exchange, {
         guildId: table?.guildId ?? null,
@@ -2797,9 +2790,7 @@ function createAgentMessages({
     fromLaunch,
     idempotencyKey,
   }) {
-    if (!activePeerChannel.hasClockSample()) {
-      await activePeerChannel.syncClock();
-    }
+    await activePeerChannel.ensureClockFresh();
     if (closed) return { ok: false, closed: true };
 
     const ownMachine = table?.machineLabel ?? exchange.to_machine;

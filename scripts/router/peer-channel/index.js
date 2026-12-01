@@ -225,6 +225,30 @@ function createPeerChannel({ context, getTable = null, log }) {
     return clockSyncPromise;
   }
 
+  async function ensureClockFresh({
+    messageTimestampMs = null,
+    expiresAtMs = null,
+    checkUncertainty = false,
+  } = {}) {
+    if (closed) return false;
+    if (!hasClockSample()) {
+      return syncClock({ force: false });
+    }
+    const nowMs = discordNowMs();
+    const futureMessage = typeof messageTimestampMs === "number"
+      && Number.isFinite(messageTimestampMs)
+      && messageTimestampMs > nowMs + 1000;
+    const uncertaintyMs = checkUncertainty ? clockUncertaintyMs() : 0;
+    const withinUncertainty = uncertaintyMs > 0
+      && typeof expiresAtMs === "number"
+      && Number.isFinite(expiresAtMs)
+      && expiresAtMs - nowMs <= uncertaintyMs;
+    if (futureMessage || withinUncertainty) {
+      return syncClock({ force: true });
+    }
+    return true;
+  }
+
   function setHandlers(nextHandlers = {}) {
     handlers = { ...handlers, ...nextHandlers };
   }
@@ -1140,6 +1164,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     toLocalMs,
     toLocalIso,
     syncClock,
+    ensureClockFresh,
     close,
   };
 }
