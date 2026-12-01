@@ -3,32 +3,25 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import re
-import sys
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .list import REGISTRY, _read_registry, fail
+from ._registry import CommandError, NoChange, is_valid_peer_label, locked_update, read_registry_json
+from .list import fail
 
-_REGISTRY_UPDATE_SCRIPT = Path(__file__).resolve().parents[2] / "registry-update.py"
-_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _PEER_ID_RE = re.compile(r"[\w-]+")
 
 
-def _is_valid_label(value: Any) -> bool:
-    return isinstance(value, str) and bool(_LABEL_RE.fullmatch(value))
-
-
 def _legacy_label(value: Any) -> Optional[str]:
-    if value is None or _is_valid_label(value):
+    if value is None or is_valid_peer_label(value):
         return None
     if isinstance(value, str):
         return value if value.strip() != "" else None
     return str(value)
 
 
+# Stricter than the Router's `[\w-]+` on purpose: checks what a person types, while the Router accepts what the registry already holds.
 def _is_discord_id(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value.isascii() and value.isdigit()
 
@@ -49,66 +42,30 @@ def _existing_peer_id_str(value: Any) -> Optional[str]:
     return None
 
 
-class _CommandError(Exception):
-    """A validation or registry problem reported as `ccdm: …` with exit 1."""
-
-
-class _NoChange(Exception):
-    """Sentinel raised inside a locked updater when nothing in registry.json changed."""
-
-
-def _load_registry_update() -> Any:
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("ccdm_registry_update", str(_REGISTRY_UPDATE_SCRIPT))
-    if spec is None or spec.loader is None:
-        fail(f"could not load {_REGISTRY_UPDATE_SCRIPT}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _locked_update(updater: Callable[[Dict[str, Any]], None]) -> bool:
-    """Run `updater(registry)` under the shared registry lock; False if `_NoChange`."""
-    registry_update = _load_registry_update()
-    try:
-        registry_update.update_registry(str(REGISTRY), updater)
-    except _NoChange:
-        return False
-    except _CommandError as error:
-        fail(str(error))
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except (TimeoutError, OSError) as error:
-        fail(str(error))
-    return True
-
-
 def _label(args: argparse.Namespace) -> int:
     label = args.label
-    if not _is_valid_label(label):
+    if not is_valid_peer_label(label):
         fail(f"invalid machine label {label!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$")
 
     def apply(registry: Dict[str, Any]) -> None:
         if not isinstance(registry, dict):
-            raise _CommandError("registry.json top level must be a JSON object")
+            raise CommandError("registry.json top level must be a JSON object")
         peers = registry.get("peers")
         if peers is not None and not isinstance(peers, dict):
-            raise _CommandError("peers must be an object keyed by peer label")
+            raise CommandError("peers must be an object keyed by peer label")
         if isinstance(peers, dict) and label in peers:
-            raise _CommandError(f"machine label {label!r} is already used by a peer")
+            raise CommandError(f"machine label {label!r} is already used by a peer")
         machine = registry.get("machine")
         if machine is not None and not isinstance(machine, dict):
-            raise _CommandError("machine must be an object")
+            raise CommandError("machine must be an object")
         if isinstance(machine, dict) and machine.get("label") == label:
-            raise _NoChange()
+            raise NoChange()
         if machine is None:
             registry["machine"] = {"label": label}
         else:
             machine["label"] = label
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if changed:
         print(f"Machine label set to {label}")
     else:
@@ -123,35 +80,35 @@ def _channel(args: argparse.Namespace) -> int:
 
     def apply(registry: Dict[str, Any]) -> None:
         if not isinstance(registry, dict):
-            raise _CommandError("registry.json top level must be a JSON object")
+            raise CommandError("registry.json top level must be a JSON object")
         machine = registry.get("machine")
         if machine is not None:
             if not isinstance(machine, dict):
-                raise _CommandError("machine must be an object")
+                raise CommandError("machine must be an object")
             own_label = machine.get("label")
-            if not _is_valid_label(own_label):
+            if not is_valid_peer_label(own_label):
                 legacy = _legacy_label(own_label)
                 if legacy is not None:
-                    raise _CommandError(
+                    raise CommandError(
                         f"machine.label {legacy!r} is not a valid peer label; "
                         "run `scripts/ccdm peer label <label>` first"
                     )
-                raise _CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+                raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         root_channels = registry.get("root_channels")
         if isinstance(root_channels, list):
             for entry in root_channels:
                 if _existing_id_str(entry) == channel_id:
-                    raise _CommandError(f"channel {channel_id} is already a root channel")
+                    raise CommandError(f"channel {channel_id} is already a root channel")
         projects = registry.get("projects")
         if isinstance(projects, dict):
             for project_name, project_entry in projects.items():
                 if isinstance(project_entry, dict) and _existing_id_str(project_entry.get("channel_id")) == channel_id:
-                    raise _CommandError(f"channel {channel_id} is already project {project_name}'s channel")
+                    raise CommandError(f"channel {channel_id} is already project {project_name}'s channel")
         if isinstance(registry.get("peer_channel_id"), str) and registry.get("peer_channel_id") == channel_id:
-            raise _NoChange()
+            raise NoChange()
         registry["peer_channel_id"] = channel_id
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if changed:
         print(f"Peer Channel set to {channel_id}")
     else:
@@ -162,7 +119,7 @@ def _channel(args: argparse.Namespace) -> int:
 def _add(args: argparse.Namespace) -> int:
     label = args.label
     bot_user_id = args.bot_user_id
-    if not _is_valid_label(label):
+    if not is_valid_peer_label(label):
         fail(f"invalid peer label {label!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$")
     if not _is_discord_id(bot_user_id):
         fail(f"invalid bot user ID {bot_user_id!r}: must be a Discord ID (digits only)")
@@ -171,49 +128,49 @@ def _add(args: argparse.Namespace) -> int:
     def apply(registry: Dict[str, Any]) -> None:
         nonlocal existed
         if not isinstance(registry, dict):
-            raise _CommandError("registry.json top level must be a JSON object")
+            raise CommandError("registry.json top level must be a JSON object")
         machine = registry.get("machine")
         if machine is not None and not isinstance(machine, dict):
-            raise _CommandError("machine must be an object")
+            raise CommandError("machine must be an object")
         own_label = machine.get("label") if isinstance(machine, dict) else None
-        has_label = _is_valid_label(own_label)
+        has_label = is_valid_peer_label(own_label)
         legacy = _legacy_label(own_label)
         has_channel = _existing_peer_id_str(registry.get("peer_channel_id")) is not None
         if not has_label and not has_channel:
             if legacy is not None:
-                raise _CommandError(
+                raise CommandError(
                     f"machine.label {legacy!r} is not a valid peer label and Peer Channel is not set; "
                     "run `scripts/ccdm peer label <label>` and `scripts/ccdm peer channel <channel_id>` first"
                 )
-            raise _CommandError(
+            raise CommandError(
                 "machine label and Peer Channel are not set; "
                 "run `scripts/ccdm peer label <label>` and `scripts/ccdm peer channel <channel_id>` first"
             )
         if not has_label:
             if legacy is not None:
-                raise _CommandError(
+                raise CommandError(
                     f"machine.label {legacy!r} is not a valid peer label; "
                     "run `scripts/ccdm peer label <label>` first"
                 )
-            raise _CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+            raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
         if not has_channel:
-            raise _CommandError("Peer Channel is not set; run `scripts/ccdm peer channel <channel_id>` first")
+            raise CommandError("Peer Channel is not set; run `scripts/ccdm peer channel <channel_id>` first")
         if label == own_label:
-            raise _CommandError(f"peer label {label!r} must not equal this machine's label ({own_label!r})")
+            raise CommandError(f"peer label {label!r} must not equal this machine's label ({own_label!r})")
         peers = registry.get("peers")
         if peers is not None and not isinstance(peers, dict):
-            raise _CommandError("peers must be an object keyed by peer label")
+            raise CommandError("peers must be an object keyed by peer label")
         if isinstance(peers, dict):
             for other_label, other_entry in peers.items():
                 if other_label == label:
                     continue
                 if isinstance(other_entry, dict) and _existing_id_str(other_entry.get("bot_user_id")) == bot_user_id:
-                    raise _CommandError(f"bot user ID {bot_user_id} is already recorded under peer {other_label!r}")
+                    raise CommandError(f"bot user ID {bot_user_id} is already recorded under peer {other_label!r}")
         existing = peers.get(label) if isinstance(peers, dict) else None
         if existing is not None and not isinstance(existing, dict):
-            raise _CommandError(f"peers.{label} must be an object")
+            raise CommandError(f"peers.{label} must be an object")
         if isinstance(existing, dict) and isinstance(existing.get("bot_user_id"), str) and existing.get("bot_user_id") == bot_user_id:
-            raise _NoChange()
+            raise NoChange()
         existed = isinstance(existing, dict)
         if peers is None:
             registry["peers"] = {}
@@ -223,7 +180,7 @@ def _add(args: argparse.Namespace) -> int:
         else:
             peers[label] = {"bot_user_id": bot_user_id}
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if not changed:
         print(f"Peer {label} is already recorded (bot_user_id={bot_user_id})")
     elif existed:
@@ -241,12 +198,12 @@ def _remove(args: argparse.Namespace) -> int:
 
     def apply(registry: Dict[str, Any]) -> None:
         if not isinstance(registry, dict):
-            raise _CommandError("registry.json top level must be a JSON object")
+            raise CommandError("registry.json top level must be a JSON object")
         peers = registry.get("peers")
         if peers is not None and not isinstance(peers, dict):
-            raise _CommandError("peers must be an object keyed by peer label")
+            raise CommandError("peers must be an object keyed by peer label")
         if not isinstance(peers, dict) or label not in peers:
-            raise _NoChange()
+            raise NoChange()
         peers.pop(label)
         if not peers:
             registry.pop("peers", None)
@@ -264,7 +221,7 @@ def _remove(args: argparse.Namespace) -> int:
                     for item in dict.fromkeys(a for a in accepts if isinstance(a, str) and a.startswith(prefix)):
                         stale_accepts.append((item, project_name))
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if not changed:
         print(f"Nothing to remove: peer {label} is not recorded.")
         return 0
@@ -281,14 +238,7 @@ def _remove(args: argparse.Namespace) -> int:
 
 
 def _read_registry_object() -> Dict[str, Any]:
-    try:
-        data = json.loads(_read_registry())
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except OSError as error:
-        fail(str(error))
+    data = read_registry_json()
     if not isinstance(data, dict):
         fail("registry.json top level must be a JSON object")
     return data
@@ -300,7 +250,7 @@ def _list(args: argparse.Namespace) -> int:
     if machine is not None and not isinstance(machine, dict):
         fail("machine must be an object")
     raw_label = machine.get("label") if isinstance(machine, dict) else None
-    label = raw_label if _is_valid_label(raw_label) else None
+    label = raw_label if is_valid_peer_label(raw_label) else None
     legacy = _legacy_label(raw_label)
 
     raw_channel = data.get("peer_channel_id")
