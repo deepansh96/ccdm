@@ -35,12 +35,14 @@ COMMAND = "scripts/ccdm threads" if WIN32 else "threads.sh"
 PREFIX = "ccdm threads" if WIN32 else "threads.sh"
 MESSAGE_STDIN = "--message-stdin"
 MESSAGE_FILE = "--message-file"
+KEEP_HISTORY = "--keep-history"
 MESSAGE_FORM = f"[{MESSAGE_STDIN}|{MESSAGE_FILE} <path>]" if WIN32 else "[message…]"
 USAGE = (f"usage: {COMMAND} create <project> <name> [--provider claude|codex|gemini] [--account <alias>] "
          f"[--model <model>] [--effort <effort>] {MESSAGE_FORM}\n"
          f"       {COMMAND} list [<project>]\n"
          f"       {COMMAND} stop|close [<project>] <name|link|id>\n"
-         f"       {COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort]")
+         f"       {COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort] "
+         f"[--keep-history]")
 RESOLVER = Path(__file__).resolve().parent.parent / "conversation-resolver.js"
 THREAD_OPS = {"stop": "stop_thread", "restart": "restart_thread", "close": "close_thread"}
 
@@ -170,7 +172,16 @@ def thread_op(command: str, argv: list[str]) -> int:
     if rest and (command != "restart" or not rest[0].startswith("--")):
         return _refuse(USAGE)
     flags = {}
+    keep_history = False
     while rest:
+        if rest[0] == KEEP_HISTORY:
+            if command != "restart":
+                return _refuse(f"{KEEP_HISTORY} is only available with restart")
+            if keep_history:
+                return _refuse(f"{KEEP_HISTORY} may be given once")
+            keep_history = True
+            rest = rest[1:]
+            continue
         flag = rest[0][2:] if rest[0].startswith("--") else ""
         if flag not in creation.FLAGS:
             return _refuse(f"unknown flag {rest[0]}")
@@ -183,6 +194,8 @@ def thread_op(command: str, argv: list[str]) -> int:
     payload = {"op": THREAD_OPS[command], "thread_id": conversation["thread_id"]}
     if flags:
         payload["flags"] = flags
+    if keep_history:
+        payload["keep_history"] = True
     response = _request(payload)
     if response is None:
         return 1

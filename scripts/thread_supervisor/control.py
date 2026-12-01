@@ -21,13 +21,14 @@ store and the Router link are only ever used from that loop.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import queue
 import threading
 
 from ccdmlib.platform import control as channel
 
-from . import boot, capacity, commands, creation, lifecycle, registry, reminders, store, turns
+from . import boot, capacity, commands, creation, history, lifecycle, registry, reminders, store, turns
 from .link import LinkError
 
 
@@ -163,25 +164,31 @@ def _as_owner(command: str):
     return run
 
 
-def restart_thread(context, row, flags: dict | None) -> dict:
+def restart_thread(context, row, flags: dict | None, keep_history: bool = False) -> dict:
     """Restart through the normal path, optionally applying overrides first.
 
     A provider or account override starts a fresh provider conversation, as
     the same change does through `/config`; model and effort alone keep the
-    current conversation and restart with `--resume`.
+    current conversation and restart with `--resume`. ``keep_history`` copies
+    a Claude conversation into the new account home and resumes it there.
     """
     if flags is not None and not isinstance(flags, dict):
         return _error("invalid", "flags must be an object")
+    if not isinstance(keep_history, bool):
+        return _error("invalid", "keep_history must be true or false")
     flags = flags or {}
     if set(flags) - set(creation.FLAGS):
         return _error("invalid", f"unknown flag {sorted(set(flags) - set(creation.FLAGS))[0]}")
     changes = {field: flags[field] for field in creation.FLAGS if flags.get(field) is not None}
     if flags and not changes:
         return _error("invalid", "at least one setting is required")
+    if keep_history and not changes:
+        return _error("invalid", "--keep-history needs an account change")
     if not changes:
         return _as_owner("restart")(context, row)
 
     current = registry.load(context.project_root)
+    entry = registry.project(current, row["project"]) or {}
     merged = {field: row[field] for field in creation.FLAGS}
     merged.update(changes)
     try:
@@ -189,19 +196,57 @@ def restart_thread(context, row, flags: dict | None) -> dict:
     except creation.Invalid as error:
         return _error("invalid", str(error))
 
-    fresh = "provider" in changes or "account" in changes
+    if keep_history:
+        if set(changes) != {"account"}:
+            return _error("invalid", "--keep-history needs an account change and no other setting")
+        if registry.resolved_settings(entry, merged)["provider"] != "claude":
+            return _error("invalid", "--keep-history is currently available only for Claude accounts")
+        if not row["provider_conversation_id"] or not row["provider_home"]:
+            return _error("invalid", "this thread has no saved Claude conversation to copy")
+        account_home = registry.accounts(current, "claude").get(changes["account"])
+        if not isinstance(account_home, str) or not account_home:
+            return _error("invalid", f"unknown Claude account alias {changes['account']!r}")
+        target_home = Path(os.path.expanduser(account_home))
+        if not target_home.is_dir():
+            return _error("invalid", f"the Claude account home {target_home} is missing")
+        project_path = entry.get("path")
+        if not isinstance(project_path, str) or not project_path:
+            return _error("invalid", f"project {row['project']!r} has no path")
+        project_path = os.path.expanduser(project_path)
+
+    fresh = ("provider" in changes or "account" in changes) and not keep_history
     if row["state"] in ("booting", "live"):
         lifecycle.stop_session(context, row)
     updates = {**changes, "pending_config": None}
     if fresh:
         updates["provider_conversation_id"] = None
+    if keep_history:
+        try:
+            history.migrate_claude_history(
+                state_dir=context.state_dir,
+                thread_id=row["thread_id"],
+                project_path=project_path,
+                session_id=row["provider_conversation_id"],
+                source_home=Path(row["provider_home"]),
+                target_home=target_home,
+            )
+        except (OSError, history.HistoryMigrationError) as error:
+            # The stopped session still belongs to the old account; bring it
+            # back rather than leave the thread down after a copy failure.
+            boot.start(context, store.thread(context.db, row["thread_id"]), None, starter="")
+            return _error("failed", str(error))
+        updates["provider_home"] = str(target_home)
     store.update(context.db, row["thread_id"], **updates)
-    if fresh:
+    if fresh or keep_history:
         reminders.emit(context, "conversation_reset", row)
         turns.reset(context, row["thread_id"])
     listed = " · ".join(f"{field} {value}" for field, value in changes.items())
-    message = (f"Settings saved: {listed}. Starting a fresh conversation in this thread."
-               if fresh else f"Settings saved: {listed}. Restarting this thread's session.")
+    if fresh:
+        message = f"Settings saved: {listed}. Starting a fresh conversation in this thread."
+    elif keep_history:
+        message = f"Settings saved: {listed}. Copying this conversation to the new account and resuming it here."
+    else:
+        message = f"Settings saved: {listed}. Restarting this thread's session."
     try:
         context.link.call("thread_notice", {"channel_id": row["thread_id"], "text": message})
     except LinkError:
@@ -224,7 +269,7 @@ def handle(context, request: dict) -> dict:
         row = store.thread(context.db, thread_id) if isinstance(thread_id, str) else None
         if not row:
             return _error("invalid", f"no bound thread {thread_id!r}")
-        return restart_thread(context, row, request.get("flags") or {})
+        return restart_thread(context, row, request.get("flags") or {}, request.get("keep_history", False))
     if op in THREAD_OPS:
         thread_id = request.get("thread_id")
         row = store.thread(context.db, thread_id) if isinstance(thread_id, str) else None

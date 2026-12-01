@@ -10,7 +10,8 @@ import { OWNER_ID, ROOT_TOKEN, createRouterWorkspace, routerRegistry, routerWith
   waitFor } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
-import { assertSupervisorStops, startThreadSupervisor, supervisorEnv, supervisorStatus } from "./support/thread-supervisor.js";
+import { assertSupervisorStops, startThreadSupervisor, supervisorEnv, supervisorStateDir,
+  supervisorStatus } from "./support/thread-supervisor.js";
 
 test.afterEach(cleanup);
 
@@ -27,7 +28,7 @@ const USAGE = `usage: ${COMMAND} create <project> <name> [--provider claude|code
   `[--model <model>] [--effort <effort>] ${WIN ? "[--message-stdin|--message-file <path>]" : "[message…]"}\n` +
   `       ${COMMAND} list [<project>]\n` +
   `       ${COMMAND} stop|close [<project>] <name|link|id>\n` +
-  `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort]\n`;
+  `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort] [--keep-history]\n`;
 const THREAD_ID = "1700000000000610001";
 const THREAD_TMUX = `demo_claude-t-${THREAD_ID}`;
 const SIBLING_ID = "1700000000000610002";
@@ -115,9 +116,15 @@ async function liveThread(workspace, threadId, name) {
 // Claude keeps a conversation's transcript at
 // <home>/projects/<cwd, each non-alphanumeric character as "-">/<id>.jsonl.
 function writeClaudeTranscript(workspace, sessionId) {
-  const dir = path.join(workspace.homeDir, ".claude", "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"));
+  writeClaudeTranscriptIn(workspace, ".claude", sessionId, "{}\n");
+}
+
+function writeClaudeTranscriptIn(workspace, home, sessionId, content) {
+  const dir = path.join(workspace.homeDir, home, "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"));
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${sessionId}.jsonl`), "{}\n");
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, content);
+  return file;
 }
 
 async function resolve(workspace, ...args) {
@@ -308,6 +315,42 @@ test("threads.sh restart with settings configures and starts an existing registe
     /Settings saved: account work · model claude-next · effort high\. Starting a fresh conversation/);
 });
 
+test("threads.sh restart can switch a Claude account with its history and resume the same conversation", async () => {
+  const workspace = operationsWorkspace();
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.claude_accounts = { work: "~/.claude-work" };
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  fs.mkdirSync(path.join(workspace.homeDir, ".claude-work"), { recursive: true });
+  await supervised(workspace);
+  await liveThread(workspace, THREAD_ID, "fix-login");
+
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  const source = writeClaudeTranscriptIn(workspace, ".claude", conversationId, "{\"source\":\"latest\"}\n");
+  const target = writeClaudeTranscriptIn(workspace, ".claude-work", conversationId, "{\"target\":\"stale\"}\n");
+
+  const restarted = await threadsCli(workspace, "restart", "demo", THREAD_ID,
+    "--account", "work", "--keep-history");
+  assert.equal(restarted.exitCode, 0, restarted.stderr || restarted.stdout);
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the restarted launch", 15000);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.deepEqual([row.account, row.provider_conversation_id], ["work", conversationId]);
+
+  const launch = launches(workspace, THREAD_ID)[1];
+  assert.equal(resumeArg(launch), conversationId);
+  assert.equal(launch.env.CLAUDE_CONFIG_DIR, path.join(workspace.homeDir, ".claude-work"));
+  assert.equal(fs.readFileSync(source, "utf8"), "{\"source\":\"latest\"}\n");
+  assert.equal(fs.readFileSync(target, "utf8"), "{\"source\":\"latest\"}\n");
+  const backups = path.join(supervisorStateDir(workspace), "account-switch-backups", THREAD_ID);
+  const preserved = fs.readdirSync(backups, { recursive: true })
+    .map(entry => path.join(backups, entry.toString()))
+    .find(file => file.endsWith(`${conversationId}.jsonl`));
+  assert.ok(preserved, "the replaced target transcript should be backed up");
+  assert.equal(fs.readFileSync(preserved, "utf8"), "{\"target\":\"stale\"}\n");
+  assert.match(notices(workspace, THREAD_ID).at(-1).content,
+    /Settings saved: account work\. Copying this conversation to the new account and resuming it here\./);
+});
+
 test("threads.sh restart with only model and effort keeps the conversation and resumes it", async () => {
   const workspace = operationsWorkspace();
   await supervised(workspace);
@@ -333,7 +376,8 @@ test("threads.sh refuses bad restart flags, and flags on stop or close, without 
   await liveThread(workspace, THREAD_ID, "fix-login");
   for (const args of [["restart", "fix-login", "--colour", "red"], ["restart", "fix-login", "--model"],
     ["stop", "fix-login", "--model", "x"], ["close", "demo", "fix-login", "--effort", "high"],
-    ["restart", "fix-login", "--account", "nobody"]]) {
+    ["restart", "fix-login", "--account", "nobody"],
+    ["restart", "fix-login", "--keep-history"]]) {
     const refused = await threadsCli(workspace, ...args);
     assert.notEqual(refused.exitCode, 0, `${args.join(" ")}: ${refused.stdout}`);
   }

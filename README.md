@@ -771,7 +771,7 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `scripts/start-codex-session.sh <project> [--resume <thread_uuid>]` | Start a Codex project |
 | `scripts/start-gemini-session.sh <project> [--resume <session_id>]` | Start a Gemini project |
 | `scripts/stop-session.sh <project> [--threads\|--all]` | Stop the channel session; `--threads` stops only its thread sessions, `--all` both |
-| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations) |
+| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations); `restart --account <alias> --keep-history` moves a Claude thread to another account home and resumes its conversation |
 | `./restart-root-agent.sh` | Start or restart root as Claude |
 | `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex |
 | `node scripts/router.js status [--json]` | Router health, sessions, webhooks, scope violations, and Agent Messages status |
