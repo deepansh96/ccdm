@@ -1054,12 +1054,15 @@ function routeDiscordApi(url, init = {}) {
         status: 400,
       });
     }
-    if (parsedBody.enforce_nonce && (!parsedBody.nonce || typeof parsedBody.nonce !== "string")) {
+    if (parsedBody.enforce_nonce && (!parsedBody.nonce || typeof parsedBody.nonce !== "string" || parsedBody.nonce.length > 25)) {
+      const reason = !parsedBody.nonce || typeof parsedBody.nonce !== "string"
+        ? "nonce required"
+        : "nonce exceeds 25 characters";
       updateState((state) => {
         state.fixtures.discord.malformedRequests ||= [];
-        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "nonce required" });
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason });
       });
-      return response(JSON.stringify({ message: "nonce required" }), { status: 400 });
+      return response(JSON.stringify({ message: reason }), { status: 400 });
     }
     let created;
     let botUser;
@@ -1076,11 +1079,13 @@ function routeDiscordApi(url, init = {}) {
           : resolveBotUser(state, token));
       // Like Discord, enforce_nonce returns the same author's earlier message
       // only within a few minutes of its creation; afterwards it creates anew.
-      const now = Date.parse(process.env.CCDM_REMINDER_CLOCK_FILE
-        ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim() : new Date().toISOString());
+      const now = process.env.CCDM_REMINDER_CLOCK_FILE
+        ? Date.parse(fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim())
+        : discordClockNowMs(state);
       created = parsedBody.enforce_nonce && state.fixtures.discord.messages.find(entry =>
         entry.channelId === createMessageMatch[1] && entry.requestBody?.nonce === parsedBody.nonce &&
         entry.authorization === authorization &&
+        now - Date.parse(entry.timestamp) >= 0 &&
         now - Date.parse(entry.timestamp) <= 3 * 60000);
       if (created) return;
       const messageTimestamp = process.env.CCDM_REMINDER_CLOCK_FILE
@@ -1132,13 +1137,20 @@ function routeDiscordApi(url, init = {}) {
       }
     });
     if (crashAfterAccept) process.exit(86);
-    // Discord accepted the reminder, then the gateway failed the response.
+    // Discord accepted the message, then the gateway failed the response.
+    // Rules without `path` keep the original reminder-only (`👀`) matching;
+    // rules with `path` (and optional `authorization`) match that route.
     let acceptedFailure = null;
-    if (parsedBody.content === "👀") {
-      updateState((state) => {
-        acceptedFailure = state.fixtures.discord.restAcceptedFailures?.shift() ?? null;
+    updateState((state) => {
+      const list = state.fixtures.discord.restAcceptedFailures;
+      if (!Array.isArray(list) || list.length === 0) return;
+      const idx = list.findIndex((rule) => {
+        if (rule.authorization && rule.authorization !== authorization) return false;
+        if (rule.path) return rule.path === url.pathname;
+        return parsedBody.content === "👀";
       });
-    }
+      if (idx >= 0) acceptedFailure = list.splice(idx, 1)[0];
+    });
     if (acceptedFailure) {
       return response(JSON.stringify({ message: `status ${acceptedFailure.status}` }), {
         headers: { "content-type": "application/json" }, status: acceptedFailure.status,

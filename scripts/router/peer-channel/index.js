@@ -2,6 +2,7 @@
 
 // Peer Channel owner (ADR 0010): posts and receives Agent Requests (and later
 // replies, marks, and catch-up) in the shared Discord Peer Channel.
+const crypto = require("node:crypto");
 const { DiscordError, discordRequest, onDiscordResponse, withDeadline } = require("../discord-rest.js");
 const { peerLabelForBot } = require("../registry.js");
 const {
@@ -100,6 +101,16 @@ function timestampToSnowflakeBefore(ms) {
   if (!Number.isFinite(floorMs) || floorMs <= Number(DISCORD_EPOCH_MS)) return "0";
   const raw = ((BigInt(floorMs) - DISCORD_EPOCH_MS) << 22n) - 1n;
   return raw > 0n ? raw.toString() : "0";
+}
+
+// Discord limits `nonce` to 25 characters. A 24-hex SHA-256 prefix derived from
+// (requestId, kind, partNumber) is deterministic across retries and restarts.
+function peerPostNonce(requestId, kind, partNumber) {
+  return crypto
+    .createHash("sha256")
+    .update(`${requestId}:${kind}:${partNumber}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
 }
 
 function createPeerChannel({ context, getTable = null, log }) {
@@ -276,6 +287,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       toMachine: envelope.to_machine,
       requestId: envelope.id,
       part1MessageId: entry.part1MessageId,
+      extraPart1MessageIds: [...(entry.extraPart1MessageIds ?? [])],
       part1TimestampMs: entry.part1TimestampMs,
       part1Timestamp: new Date(entry.part1TimestampMs).toISOString(),
       partMessageIds,
@@ -427,6 +439,7 @@ function createPeerChannel({ context, getTable = null, log }) {
             expiresAtMs: null,
             envelope: null,
             part1MessageId: null,
+            extraPart1MessageIds: new Set(),
             part1TimestampMs: null,
             fromStartupCatchUp: Boolean(fromStartupCatchUp),
             parts: new Map(),
@@ -446,6 +459,15 @@ function createPeerChannel({ context, getTable = null, log }) {
           for (const [partNum, piece] of [...entry.parts.entries()]) {
             if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
           }
+        } else if (
+          messageId !== entry.part1MessageId
+          && envelope.parts === entry.envelope.parts
+          && envelope.chars === entry.envelope.chars
+          && envelope.sha256 === entry.envelope.sha256
+          && body === entry.parts.get(1)?.body
+        ) {
+          entry.extraPart1MessageIds ||= new Set();
+          entry.extraPart1MessageIds.add(messageId);
         }
         const assembled = buildAssembledRequest(entry, senderPeerLabel, channelId);
         if (assembled) {
@@ -922,6 +944,7 @@ function createPeerChannel({ context, getTable = null, log }) {
 
   async function postParts({
     exchange,
+    kind,
     channelId,
     messages,
     existingParts = [],
@@ -939,6 +962,7 @@ function createPeerChannel({ context, getTable = null, log }) {
 
     for (let index = 0; index < messages.length; index += 1) {
       if (messageIds[index]) continue;
+      const nonce = peerPostNonce(exchange.request_id, kind, index + 1);
       let backoffMs = baseRetryMs;
       let attempted = false;
       for (;;) {
@@ -952,7 +976,12 @@ function createPeerChannel({ context, getTable = null, log }) {
         try {
           const posted = await discordRequest("POST", `/channels/${channelId}/messages`, {
             token: context.token,
-            body: { content: messages[index], allowed_mentions: ALLOWED_MENTIONS },
+            body: {
+              content: messages[index],
+              allowed_mentions: ALLOWED_MENTIONS,
+              nonce,
+              enforce_nonce: true,
+            },
           });
           messageIds[index] = posted.id;
           const timestamp = typeof posted.timestamp === "string" && Number.isFinite(Date.parse(posted.timestamp))
@@ -1024,6 +1053,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     });
     return postParts({
       exchange,
+      kind: "request",
       channelId,
       messages,
       existingParts: exchange.peer_post_parts ?? [],
@@ -1046,6 +1076,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     });
     return postParts({
       exchange,
+      kind: "reply",
       channelId,
       messages,
       existingParts: exchange.peer_reply_post_parts ?? [],

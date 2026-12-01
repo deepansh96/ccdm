@@ -859,12 +859,34 @@ function createAgentMessages({
     });
   }
 
+  function peerPart1MessageIds(exchange) {
+    const ids = [];
+    if (exchange.peer_message_id) ids.push(exchange.peer_message_id);
+    if (exchange.peer_extra_part1_ids) {
+      for (const id of exchange.peer_extra_part1_ids) {
+        if (id && id !== exchange.peer_message_id) ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  function needsPeerFailedMark(exchange) {
+    if (!exchange.from?.machine || exchange.state !== "failed" || !exchange.peer_channel_id) return false;
+    const failedNorm = normalizeEmoji(PEER_MARK_FAILED);
+    for (const messageId of peerPart1MessageIds(exchange)) {
+      if (!placedPeerMarks.has(`${exchange.peer_channel_id}:${messageId}:${failedNorm}`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function needsMarks(exchange, emoji) {
     return Boolean(
       (exchange.sender_post && !exchange.marks.has(`sender:${emoji}`))
       || (exchange.receiver_post && !exchange.marks.has(`receiver:${emoji}`))
       || (exchange.from?.machine && emoji === MARK_FAILED && exchange.reply_sender_post && !exchange.marks.has(`reply:sender:${emoji}`))
-      || (exchange.from?.machine && exchange.state === "failed" && emoji === MARK_FAILED && exchange.peer_channel_id && exchange.peer_message_id && !exchange.marks.has(`peer:${PEER_MARK_FAILED}`)),
+      || (emoji === MARK_FAILED && needsPeerFailedMark(exchange)),
     );
   }
 
@@ -904,15 +926,19 @@ function createAgentMessages({
     await markExpiredPosts(exchange);
     if (closed) return;
     if (exchange.from?.machine) {
-      if (exchange.peer_channel_id && exchange.peer_message_id && !exchange.marks.has(`peer:${PEER_MARK_FAILED}`)) {
-        const settled = await markPeerPart1({
-          channelId: exchange.peer_channel_id,
-          messageId: exchange.peer_message_id,
-          emoji: PEER_MARK_FAILED,
-          requestId: exchange.request_id,
-          code: "request_failed",
-        });
-        if (settled) exchange.marks.add(`peer:${PEER_MARK_FAILED}`);
+      if (exchange.peer_channel_id) {
+        let allSettled = true;
+        for (const messageId of peerPart1MessageIds(exchange)) {
+          const settled = await markPeerPart1({
+            channelId: exchange.peer_channel_id,
+            messageId,
+            emoji: PEER_MARK_FAILED,
+            requestId: exchange.request_id,
+            code: "request_failed",
+          });
+          if (!settled) allSettled = false;
+        }
+        if (allSettled) exchange.marks.add(`peer:${PEER_MARK_FAILED}`);
       }
       return;
     }
@@ -1657,14 +1683,18 @@ function createAgentMessages({
   }
 
   async function publishInboundPeerRequest(exchange, { guildId, senderPost }) {
-    if (!exchange.marks.has(`peer:${PEER_MARK_TAKEN}`)) {
-      const settled = await markPeerPart1({
-        channelId: exchange.peer_channel_id,
-        messageId: exchange.peer_message_id,
-        emoji: PEER_MARK_TAKEN,
-        requestId: exchange.request_id,
-      });
-      if (settled) exchange.marks.add(`peer:${PEER_MARK_TAKEN}`);
+    if (exchange.peer_channel_id) {
+      let allSettled = true;
+      for (const messageId of peerPart1MessageIds(exchange)) {
+        const settled = await markPeerPart1({
+          channelId: exchange.peer_channel_id,
+          messageId,
+          emoji: PEER_MARK_TAKEN,
+          requestId: exchange.request_id,
+        });
+        if (!settled) allSettled = false;
+      }
+      if (allSettled) exchange.marks.add(`peer:${PEER_MARK_TAKEN}`);
     }
     if (closed || exchange.state !== "open") return;
 
@@ -1677,7 +1707,19 @@ function createAgentMessages({
     await deliverRequestReceiverSide(exchange, { post: target.post });
   }
 
-  function buildInboundRefuse({ from, targetLabel, requestId, idempotencyKey, peerChannelId, part1MessageId, fromMachine, partMessageIds }) {
+  function buildInboundRefuse({
+    from,
+    targetLabel,
+    requestId,
+    idempotencyKey,
+    peerChannelId,
+    part1MessageId,
+    extraPart1MessageIds = [],
+    fromMachine,
+    partMessageIds,
+  }) {
+    const markIds = [part1MessageId, ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId)];
+    const seenIds = [...partMessageIds, ...extraPart1MessageIds];
     return async ({ code, emoji, message, to = null, recordPair = true }) => {
       try {
         await recordRefusal({
@@ -1699,16 +1741,18 @@ function createAgentMessages({
       recordSeenPeer({
         fromMachine: recordPair ? fromMachine : null,
         requestId: recordPair ? requestId : null,
-        messageIds: partMessageIds,
+        messageIds: seenIds,
         ...(recordPair ? { outcome: "refused", code, emoji } : {}),
       });
-      await markPeerPart1({
-        channelId: peerChannelId,
-        messageId: part1MessageId,
-        emoji,
-        requestId,
-        code,
-      });
+      for (const messageId of markIds) {
+        await markPeerPart1({
+          channelId: peerChannelId,
+          messageId,
+          emoji,
+          requestId,
+          code,
+        });
+      }
     };
   }
 
@@ -1830,6 +1874,7 @@ function createAgentMessages({
       fromMachine,
       requestId,
       part1MessageId,
+      extraPart1MessageIds = [],
       part1TimestampMs,
       part1Timestamp,
       partMessageIds,
@@ -1880,6 +1925,7 @@ function createAgentMessages({
       idempotencyKey,
       peerChannelId,
       part1MessageId,
+      extraPart1MessageIds,
       fromMachine,
       partMessageIds,
     });
@@ -1909,20 +1955,55 @@ function createAgentMessages({
       targetThread: rawTarget.thread ?? null,
       text,
     })) {
-      recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
+      const duplicatePart1Ids = [
+        part1MessageId,
+        ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
+      ];
+      recordSeenPeer({
+        fromMachine,
+        requestId,
+        messageIds: [...partMessageIds, ...extraPart1MessageIds],
+        outcome: "taken",
+      });
+      for (const messageId of duplicatePart1Ids) {
+        if (messageId && messageId !== existingExchange.peer_message_id) {
+          existingExchange.peer_extra_part1_ids?.add(messageId);
+        }
+        await markPeerPart1({
+          channelId: peerChannelId,
+          messageId,
+          emoji: PEER_MARK_TAKEN,
+          requestId,
+        });
+        if (!closed && existingExchange.state === "failed") {
+          await markPeerPart1({
+            channelId: peerChannelId,
+            messageId,
+            emoji: PEER_MARK_FAILED,
+            requestId,
+            code: "request_failed",
+          });
+        }
+      }
       return;
     }
 
     const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
     if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
-      recordSeenPeer({ messageIds: partMessageIds });
-      await markPeerPart1({
-        channelId: peerChannelId,
-        messageId: part1MessageId,
-        emoji: priorDecision.emoji,
-        requestId,
-        code: priorDecision.code,
-      });
+      recordSeenPeer({ messageIds: [...partMessageIds, ...extraPart1MessageIds] });
+      const duplicatePart1Ids = [
+        part1MessageId,
+        ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
+      ];
+      for (const messageId of duplicatePart1Ids) {
+        await markPeerPart1({
+          channelId: peerChannelId,
+          messageId,
+          emoji: priorDecision.emoji,
+          requestId,
+          code: priorDecision.code,
+        });
+      }
       return;
     }
 
@@ -2048,7 +2129,12 @@ function createAgentMessages({
       return;
     }
 
-    recordSeenPeer({ fromMachine, requestId, messageIds: partMessageIds, outcome: "taken" });
+    recordSeenPeer({
+      fromMachine,
+      requestId,
+      messageIds: [...partMessageIds, ...extraPart1MessageIds],
+      outcome: "taken",
+    });
 
     const exchange = {
       request_id: requestId,
@@ -2065,6 +2151,7 @@ function createAgentMessages({
       to_machine: table?.machineLabel ?? null,
       peer_channel_id: peerChannelId,
       peer_message_id: part1MessageId,
+      peer_extra_part1_ids: new Set(extraPart1MessageIds.filter((id) => id && id !== part1MessageId)),
       peer_part1_timestamp: part1Timestamp,
       sender_post_ref: senderPost,
       target_thread: rawTarget.thread ?? null,
@@ -3524,6 +3611,7 @@ function createAgentMessages({
             to_machine: record.from?.machine ? (table?.machineLabel ?? null) : null,
             peer_channel_id: record.peer_channel_id ?? null,
             peer_message_id: record.peer_message_id ?? null,
+            peer_extra_part1_ids: new Set(),
             peer_part1_timestamp: record.peer_part1_timestamp ?? null,
             sender_post_ref: record.sender_post ?? null,
             target_thread: record.target_thread ?? record.to?.thread ?? null,
@@ -3683,6 +3771,16 @@ function createAgentMessages({
             placedPeerMarks.add(`${record.channel_id}:${record.message_id}:${normalizeEmoji(record.emoji)}`);
             if (exchange) {
               exchange.marks.add(`peer:${record.emoji}`);
+              if (
+                exchange.from?.machine
+                && record.channel_id === exchange.peer_channel_id
+                && record.message_id
+                && record.message_id !== exchange.peer_message_id
+                && normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)
+              ) {
+                exchange.peer_extra_part1_ids?.add(record.message_id);
+                seenPeerMessageIds.add(record.message_id);
+              }
             }
           } else if (record.direction === "received" && exchange) {
             if (record.code) {
