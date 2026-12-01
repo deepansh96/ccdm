@@ -93,7 +93,7 @@ function peerRequestKey(fromMachine, requestId) {
   return `${fromMachine}:${requestId}`;
 }
 
-function isSameInboundPeerRequest(existing, { fromMachine, from, targetProject, targetThread, text }) {
+function isSameInboundPeerRequestMeta(existing, { fromMachine, from, targetProject, targetThread }) {
   const existingTargetThread = existing?.target_thread ?? existing?.to?.thread_id ?? null;
   return Boolean(
     existing
@@ -103,9 +103,31 @@ function isSameInboundPeerRequest(existing, { fromMachine, from, targetProject, 
     && existing.from?.conversation_id === from.conversation_id
     && (existing.from?.thread_id ?? null) === (from.thread_id ?? null)
     && existing.to?.project === targetProject
-    && existingTargetThread === (targetThread ?? null)
-    && existing.text === text,
+    && existingTargetThread === (targetThread ?? null),
   );
+}
+
+function isSameInboundPeerRequest(existing, { fromMachine, from, targetProject, targetThread, text }) {
+  return isSameInboundPeerRequestMeta(existing, { fromMachine, from, targetProject, targetThread })
+    && existing.text === text;
+}
+
+function isSameInboundPeerRequestPart1(existing, {
+  fromMachine,
+  from,
+  targetProject,
+  targetThread,
+  chars,
+  sha256,
+  bodyPrefix,
+}) {
+  return isSameInboundPeerRequestMeta(existing, { fromMachine, from, targetProject, targetThread })
+    && typeof chars === "number"
+    && existing.text.length === chars
+    && typeof sha256 === "string"
+    && sha256Hex(existing.text) === sha256
+    && typeof bodyPrefix === "string"
+    && existing.text.startsWith(bodyPrefix);
 }
 
 function channelName(channel) {
@@ -249,6 +271,17 @@ function createPeerExchanges({
 
   function hasPlacedPeerMark(channelId, messageId, emoji) {
     return placedPeerMarks.has(`${channelId}:${messageId}:${normalizeEmoji(emoji)}`);
+  }
+
+  function needsInboundPeerTakenMark(exchange) {
+    if (!isPeerInbound(exchange) || exchange.state !== "open" || !exchange.peer_channel_id) return false;
+    const takenNorm = normalizeEmoji(PEER_MARK_TAKEN);
+    for (const messageId of peerPart1MessageIds(exchange)) {
+      if (!placedPeerMarks.has(`${exchange.peer_channel_id}:${messageId}:${takenNorm}`)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function needsPeerFailedMark(exchange) {
@@ -542,8 +575,9 @@ function createPeerExchanges({
     fromMachine,
     partMessageIds,
   }) {
-    const markIds = [part1MessageId, ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId)];
-    const seenIds = [...partMessageIds, ...extraPart1MessageIds];
+    const extraPart1Ids = extraPart1MessageIds.filter((id) => id && id !== part1MessageId);
+    const markIds = [part1MessageId, ...extraPart1Ids];
+    const seenIds = [...partMessageIds, ...extraPart1Ids];
     return async ({ code, emoji, message, to = null, recordPair = true }) => {
       try {
         await lifecycle.recordRefusal({
@@ -557,6 +591,8 @@ function createPeerExchanges({
           idempotencyKey,
           peerChannelId,
           peerMessageId: part1MessageId,
+          peerExtraPart1Ids: extraPart1Ids,
+          peerPartMessageIds: partMessageIds,
         });
       } catch (error) {
         log?.(`peer_request_refusal_ledger_failed id=${requestId} code=${code} error=${error.message}`);
@@ -709,16 +745,102 @@ function createPeerExchanges({
     };
   }
 
+  async function markDuplicateInboundPeerRequest(existingExchange, {
+    peerChannelId,
+    fromMachine,
+    requestId,
+    part1MessageId,
+    extraPart1MessageIds = [],
+    part1TimestampMs,
+    partMessageIds = [part1MessageId],
+  }) {
+    const duplicatePart1Ids = [
+      part1MessageId,
+      ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
+    ];
+    recordSeenPeer({
+      fromMachine,
+      requestId,
+      messageIds: [...partMessageIds, ...extraPart1MessageIds],
+      outcome: "taken",
+    });
+    const alreadyExpired = existingExchange.state === "expired"
+      || (
+        existingExchange.state === "open"
+        && Number.isFinite(existingExchange.expires_at_ms)
+        && part1TimestampMs > existingExchange.expires_at_ms
+      );
+    for (const messageId of duplicatePart1Ids) {
+      if (alreadyExpired) {
+        await markPeerPart1({
+          channelId: peerChannelId,
+          messageId,
+          emoji: PEER_MARK_FAILED,
+          requestId,
+          code: "request_failed",
+        });
+        continue;
+      }
+      if (messageId && messageId !== existingExchange.peer_message_id) {
+        existingExchange.peer_extra_part1_ids?.add(messageId);
+      }
+      await markPeerPart1({
+        channelId: peerChannelId,
+        messageId,
+        emoji: PEER_MARK_TAKEN,
+        requestId,
+      });
+      if (!isClosed() && existingExchange.state === "failed") {
+        await markPeerPart1({
+          channelId: peerChannelId,
+          messageId,
+          emoji: PEER_MARK_FAILED,
+          requestId,
+          code: "request_failed",
+        });
+      }
+    }
+  }
+
   async function handleInboundPeerRequestPart1(part1) {
     if (isClosed()) return true;
     const {
       fromMachine,
       requestId,
       from: rawFrom,
+      target: rawTarget,
       chars,
+      sha256,
+      bodyPrefix,
     } = part1;
     const opened = await openInboundPeerRequest(part1, {
       beforeAccept: async ({ replayPriorRefusal }) => {
+        const existingExchange = exchanges.get(requestId);
+        if (existingExchange && isSameInboundPeerRequestPart1(existingExchange, {
+          fromMachine,
+          from: rawFrom,
+          targetProject: rawTarget.project,
+          targetThread: rawTarget.thread ?? null,
+          chars,
+          sha256,
+          bodyPrefix,
+        })) {
+          if (ledger.error() !== null) {
+            log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+            return { done: true, handled: true };
+          }
+          await markDuplicateInboundPeerRequest(existingExchange, {
+            peerChannelId: part1.peerChannelId,
+            fromMachine,
+            requestId,
+            part1MessageId: part1.part1MessageId,
+            extraPart1MessageIds: part1.extraPart1MessageIds ?? [],
+            part1TimestampMs: part1.part1TimestampMs,
+            partMessageIds: [part1.part1MessageId],
+          });
+          return { done: true, handled: true };
+        }
+
         if (await replayPriorRefusal()) return { done: true, handled: true };
 
         const table = getTable?.() ?? null;
@@ -806,36 +928,15 @@ function createPeerExchanges({
           targetThread: rawTarget.thread ?? null,
           text,
         })) {
-          const duplicatePart1Ids = [
-            part1MessageId,
-            ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
-          ];
-          recordSeenPeer({
+          await markDuplicateInboundPeerRequest(existingExchange, {
+            peerChannelId,
             fromMachine,
             requestId,
-            messageIds: [...partMessageIds, ...extraPart1MessageIds],
-            outcome: "taken",
+            part1MessageId,
+            extraPart1MessageIds,
+            part1TimestampMs: inbound.part1TimestampMs,
+            partMessageIds,
           });
-          for (const messageId of duplicatePart1Ids) {
-            if (messageId && messageId !== existingExchange.peer_message_id) {
-              existingExchange.peer_extra_part1_ids?.add(messageId);
-            }
-            await markPeerPart1({
-              channelId: peerChannelId,
-              messageId,
-              emoji: PEER_MARK_TAKEN,
-              requestId,
-            });
-            if (!isClosed() && existingExchange.state === "failed") {
-              await markPeerPart1({
-                channelId: peerChannelId,
-                messageId,
-                emoji: PEER_MARK_FAILED,
-                requestId,
-                code: "request_failed",
-              });
-            }
-          }
           return { done: true };
         }
 
@@ -930,6 +1031,7 @@ function createPeerExchanges({
     const expiresAt = new Date(expiresAtMs).toISOString();
     const requestDeliveryId = mintId("del");
     const toLaunch = targetListener.keyFingerprint;
+    const extraPart1Ids = extraPart1MessageIds.filter((id) => id && id !== part1MessageId);
 
     try {
       await ledger.append({
@@ -944,6 +1046,7 @@ function createPeerExchanges({
         peer_channel_id: peerChannelId,
         peer_message_id: part1MessageId,
         peer_part_message_ids: partMessageIds,
+        ...(extraPart1Ids.length > 0 ? { peer_extra_part1_ids: extraPart1Ids } : {}),
         peer_part1_timestamp: part1Timestamp,
         timeout_minutes: cappedTimeoutMinutes,
         ...(rawTarget.thread ? { target_thread: rawTarget.thread } : {}),
@@ -961,7 +1064,7 @@ function createPeerExchanges({
     recordSeenPeer({
       fromMachine,
       requestId,
-      messageIds: [...partMessageIds, ...extraPart1MessageIds],
+      messageIds: [...partMessageIds, ...extraPart1Ids],
       outcome: "taken",
     });
 
@@ -976,7 +1079,7 @@ function createPeerExchanges({
       to_machine: table?.machineLabel ?? null,
       peer_channel_id: peerChannelId,
       peer_message_id: part1MessageId,
-      peer_extra_part1_ids: new Set(extraPart1MessageIds.filter((id) => id && id !== part1MessageId)),
+      peer_extra_part1_ids: new Set(extraPart1Ids),
       peer_part1_timestamp: part1Timestamp,
       sender_post_ref: senderPost,
       target_thread: rawTarget.thread ?? null,
@@ -1503,10 +1606,11 @@ function createPeerExchanges({
           && record.channel_id === exchange.peer_channel_id
           && record.message_id
           && record.message_id !== exchange.peer_message_id
-          && normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)
         ) {
-          exchange.peer_extra_part1_ids?.add(record.message_id);
           seenPeerMessageIds.add(record.message_id);
+          if (normalizeEmoji(record.emoji) === normalizeEmoji(PEER_MARK_TAKEN)) {
+            exchange.peer_extra_part1_ids?.add(record.message_id);
+          }
         }
       }
     } else if (record.direction === "received" && exchange) {
@@ -1545,6 +1649,7 @@ function createPeerExchanges({
     reschedulePendingSettleRequests,
     wakePendingSettleForListener,
     hasPlacedPeerMark,
+    needsInboundPeerTakenMark,
     needsPeerFailedMark,
     markPeerPart1,
     markPeerFailed,

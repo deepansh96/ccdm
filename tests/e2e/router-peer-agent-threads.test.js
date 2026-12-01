@@ -996,6 +996,7 @@ test("peer thread names with control characters or over 100 characters are refus
     ["del", "win:beta-win/foo\u007fbar"],
     ["c1 control", "win:beta-win/foo\u0085bar"],
     ["101 chars", `win:beta-win/${"a".repeat(101)}`],
+    ["100 letters + 1 emoji", `win:beta-win/${"a".repeat(100)}🔥`],
     ["2000 chars", `win:beta-win/${"x".repeat(2000)}`],
   ];
 
@@ -1044,9 +1045,13 @@ test("peer thread names with spaces, non-ASCII letters, and up to 100 characters
 
   const unicodeName = "Café résumé — über 日本語 thread";
   const maxLenName = "t".repeat(100);
+  const emojiMaxLenName = `${"a".repeat(99)}🔥`;
+  assert.equal([...emojiMaxLenName].length, 100);
+  assert.equal(emojiMaxLenName.length, 101);
   seedThreads(workspaceB, {
     "beta-unicode": { type: 11, parentId: "beta-win-channel", name: unicodeName },
     "beta-maxlen": { type: 11, parentId: "beta-win-channel", name: maxLenName },
+    "beta-emoji-maxlen": { type: 11, parentId: "beta-win-channel", name: emojiMaxLenName },
   });
 
   await startRouter(workspaceA);
@@ -1063,9 +1068,15 @@ test("peer thread names with spaces, non-ASCII letters, and up to 100 characters
     threadId: "beta-maxlen",
     provider: "codex",
   });
+  const emojiMaxLenThread = await connectAgentThread(workspaceB, {
+    project: "beta-win",
+    threadId: "beta-emoji-maxlen",
+    provider: "codex",
+  });
   assert.equal(alpha.hello.type, "hello_ok");
   assert.equal(unicodeThread.hello.type, "hello_ok");
   assert.equal(maxLenThread.hello.type, "hello_ok");
+  assert.equal(emojiMaxLenThread.hello.type, "hello_ok");
 
   const sentUnicode = await alpha.request("agent_request", {
     target: `win:beta-win/${unicodeName}`,
@@ -1109,4 +1120,32 @@ test("peer thread names with spaces, non-ASCII letters, and up to 100 characters
     () => `100-char thread request: ${JSON.stringify(maxLenThread.events)}`,
   );
   assert.equal(reqOnMaxLen.text, "Hello 100-char peer thread");
+
+  // 99 letters + 1 emoji = 100 Unicode code points (101 UTF-16 code units): accepted and delivered,
+  // with Peer Channel part 1 staying within Discord's 2,000-character limit even on a multi-part body.
+  const longEmojiBody = "e".repeat(2200);
+  const sentEmojiMaxLen = await alpha.request("agent_request", {
+    target: `win:beta-win/${emojiMaxLenName}`,
+    text: longEmojiBody,
+    idempotency_key: "f4-emoji-maxlen-1",
+  });
+  assert.equal(sentEmojiMaxLen.ok, true, JSON.stringify(sentEmojiMaxLen));
+  const emojiReqId = sentEmojiMaxLen.result.request_id;
+
+  const reqOnEmojiMaxLen = await waitFor(
+    () => emojiMaxLenThread.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === emojiReqId),
+    () => `99-letter+emoji thread request: ${JSON.stringify(emojiMaxLenThread.events)}`,
+  );
+  assert.equal(reqOnEmojiMaxLen.text, longEmojiBody);
+  assert.equal(reqOnEmojiMaxLen.post?.channel_id, "beta-emoji-maxlen");
+
+  const discord = readState(workspaceA.stateDir).fixtures.discord;
+  const emojiPeerParts = (discord.messages ?? []).filter(
+    (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(emojiReqId),
+  );
+  assert.ok(emojiPeerParts.length >= 2, `expected multi-part peer post, got ${emojiPeerParts.length}`);
+  for (const part of emojiPeerParts) {
+    assert.ok([...part.content].length <= 2000, `part exceeds 2000 code points: ${[...part.content].length}`);
+  }
+  assert.deepEqual(discord.malformedRequests ?? [], []);
 });

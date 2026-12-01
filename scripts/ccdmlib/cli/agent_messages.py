@@ -416,6 +416,11 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "request invalid expires_at"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "request missing idempotency_key"
+        extra_part1s = record.get("peer_extra_part1_ids")
+        if extra_part1s is not None and (
+            not isinstance(extra_part1s, list) or not all(_is_non_empty_str(item) for item in extra_part1s)
+        ):
+            return "request invalid peer_extra_part1_ids"
         return None
     if rec_type == "refusal":
         if not _is_non_empty_str(record.get("refusal_id")):
@@ -430,6 +435,16 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "refusal missing key"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "refusal missing key"
+        extra_part1s = record.get("peer_extra_part1_ids")
+        if extra_part1s is not None and (
+            not isinstance(extra_part1s, list) or not all(_is_non_empty_str(item) for item in extra_part1s)
+        ):
+            return "refusal invalid peer_extra_part1_ids"
+        part_ids = record.get("peer_part_message_ids")
+        if part_ids is not None and (
+            not isinstance(part_ids, list) or not all(_is_non_empty_str(item) for item in part_ids)
+        ):
+            return "refusal invalid peer_part_message_ids"
         return None
     if rec_type == "post":
         if not _is_non_empty_str(record.get("request_id")):
