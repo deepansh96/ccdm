@@ -3,6 +3,7 @@
 // Peer Channel owner (ADR 0010): posts and receives Agent Requests (and later
 // replies, marks, and catch-up) in the shared Discord Peer Channel.
 const crypto = require("node:crypto");
+const { envMs } = require("../deadlines.js");
 const { DiscordError, discordRequest, onDiscordResponse, withDeadline } = require("../discord-rest.js");
 const { peerLabelForBot } = require("../registry.js");
 const {
@@ -70,10 +71,8 @@ function peerMarkForRefusalCode(code) {
   return PEER_MARK_FOR_REFUSAL_CODE.get(code) ?? null;
 }
 
-function readMinuteMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_MINUTE_MS;
+function minuteMs(env = process.env) {
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS", DEFAULT_MINUTE_MS, { env });
 }
 
 // Discord 4xx (except 408 Request Timeout and 429 Too Many Requests) is a
@@ -198,10 +197,6 @@ function createPeerChannel({ context, getTable = null, log }) {
     return Math.max(0, clockOffsetHighMs - clockOffsetMs);
   }
 
-  function discordOffsetMs() {
-    return clockOffsetMs ?? 0;
-  }
-
   function discordNowMs() {
     return Date.now() + (clockOffsetMs ?? 0);
   }
@@ -235,7 +230,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   }
 
   function pruneAssemblies(localNow, discordNow) {
-    const maxAgeMs = MAX_TIMEOUT_MINUTES * readMinuteMs();
+    const maxAgeMs = MAX_TIMEOUT_MINUTES * minuteMs();
     for (const [key, entry] of assemblies) {
       if (entry.expiresAtMs !== null && discordNow >= entry.expiresAtMs) {
         assemblies.delete(key);
@@ -463,7 +458,7 @@ function createPeerChannel({ context, getTable = null, log }) {
           entry.envelope = envelope;
           entry.part1MessageId = messageId;
           entry.part1TimestampMs = part1TimestampMs;
-          entry.expiresAtMs = part1TimestampMs + cappedTimeout * readMinuteMs();
+          entry.expiresAtMs = part1TimestampMs + cappedTimeout * minuteMs();
           entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
           // Drop any waiting continuation parts whose total disagrees with part 1.
           for (const [partNum, piece] of [...entry.parts.entries()]) {
@@ -685,13 +680,13 @@ function createPeerChannel({ context, getTable = null, log }) {
     shouldCheckMarks = () => true,
     logPrefix = "peer_pre_expiry",
   }) {
-    if (closed) return { ok: false, conclusive: false, notFound: null };
+    if (closed) return { ok: false, notFound: null };
     if (!shouldCheckMarks() || !channelId || !part1MessageId || !peerLabel || !peerBotId) {
-      return { ok: true, conclusive: true, notFound: null };
+      return { ok: true, notFound: null };
     }
     const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
     if (ownBotId && String(peerBotId) === String(ownBotId)) {
-      return { ok: true, conclusive: true, notFound: null };
+      return { ok: true, notFound: null };
     }
 
     let part1Message = null;
@@ -702,20 +697,20 @@ function createPeerChannel({ context, getTable = null, log }) {
     } catch (error) {
       if (error instanceof DiscordError && error.status === 404) {
         if (error.body?.code === DISCORD_UNKNOWN_CHANNEL) {
-          return { ok: true, conclusive: true, notFound: "channel", reason: "Peer Channel not found (404)" };
+          return { ok: true, notFound: "channel", reason: "Peer Channel not found (404)" };
         }
-        return { ok: true, conclusive: true, notFound: "message", reason: "Peer Channel request part 1 not found (404)" };
+        return { ok: true, notFound: "message", reason: "Peer Channel request part 1 not found (404)" };
       }
       log?.(`${logPrefix}_message_failed id=${requestId} message=${part1MessageId} error=${error.message}`);
-      return { ok: false, conclusive: false, notFound: null, failureDetail: error.message };
+      return { ok: false, notFound: null, failureDetail: error.message };
     }
 
     let ok = true;
     let failureDetail = null;
     const reactions = Array.isArray(part1Message?.reactions) ? part1Message.reactions : [];
     for (const reaction of reactions) {
-      if (closed) return { ok: false, conclusive: false, notFound: null };
-      if (!shouldCheckMarks()) return { ok: true, conclusive: true, notFound: null };
+      if (closed) return { ok: false, notFound: null };
+      if (!shouldCheckMarks()) return { ok: true, notFound: null };
       if (reaction?.emoji?.id) continue;
       const emoji = reaction?.emoji?.name;
       const isTaken = typeof emoji === "string" && normalizeEmoji(emoji) === normalizeEmoji(PEER_MARK_TAKEN);
@@ -730,10 +725,10 @@ function createPeerChannel({ context, getTable = null, log }) {
       } catch (error) {
         if (error instanceof DiscordError && error.status === 404) {
           if (error.body?.code === DISCORD_UNKNOWN_CHANNEL) {
-            return { ok: true, conclusive: true, notFound: "channel", reason: "Peer Channel not found (404)" };
+            return { ok: true, notFound: "channel", reason: "Peer Channel not found (404)" };
           }
           if (error.body?.code === DISCORD_UNKNOWN_MESSAGE) {
-            return { ok: true, conclusive: true, notFound: "message", reason: "Peer Channel request part 1 not found (404)" };
+            return { ok: true, notFound: "message", reason: "Peer Channel request part 1 not found (404)" };
           }
           // A 404 for one reaction lookup means that reaction was removed (settled).
           continue;
@@ -756,7 +751,6 @@ function createPeerChannel({ context, getTable = null, log }) {
     const settled = ok || !shouldCheckMarks();
     return {
       ok: settled,
-      conclusive: settled,
       notFound: null,
       ...(failureDetail ? { failureDetail } : {}),
     };
@@ -770,9 +764,9 @@ function createPeerChannel({ context, getTable = null, log }) {
     peerBotId,
     shouldCheckMarks = () => true,
   }) {
-    if (closed) return { ok: false, conclusive: false };
+    if (closed) return { ok: false };
     if (!channelId || !part1MessageId || !requestId || !peerLabel || !peerBotId) {
-      return { ok: true, conclusive: true, reason: null };
+      return { ok: true, reason: null };
     }
     let historyOk = true;
     let historyError = null;
@@ -792,7 +786,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       }
     } catch (error) {
       if (error instanceof DiscordError && error.status === 404) {
-        return { ok: true, conclusive: true, reason: "Peer Channel not found (404)" };
+        return { ok: true, reason: "Peer Channel not found (404)" };
       }
       historyOk = false;
       historyError = error.message;
@@ -808,8 +802,8 @@ function createPeerChannel({ context, getTable = null, log }) {
       });
     }
 
-    if (closed) return { ok: false, conclusive: false };
-    if (!shouldCheckMarks()) return { ok: true, conclusive: true, reason: null };
+    if (closed) return { ok: false };
+    if (!shouldCheckMarks()) return { ok: true, reason: null };
 
     const marksResult = await readPeerMarksOnMessage({
       channelId,
@@ -820,21 +814,19 @@ function createPeerChannel({ context, getTable = null, log }) {
       shouldCheckMarks,
       logPrefix: "peer_pre_expiry",
     });
-    if (closed) return { ok: false, conclusive: false };
-    if (!shouldCheckMarks()) return { ok: true, conclusive: true, reason: null };
+    if (closed) return { ok: false };
+    if (!shouldCheckMarks()) return { ok: true, reason: null };
     if (marksResult.notFound === "channel") {
-      return { ok: true, conclusive: true, reason: marksResult.reason };
+      return { ok: true, reason: marksResult.reason };
     }
     if (historyOk && marksResult.ok) {
       return {
         ok: true,
-        conclusive: true,
         reason: marksResult.notFound === "message" ? marksResult.reason : null,
       };
     }
     return {
       ok: false,
-      conclusive: false,
       failureDetail: historyError ?? marksResult.failureDetail ?? "pre-expiry Peer Channel read failed",
     };
   }
@@ -863,7 +855,7 @@ function createPeerChannel({ context, getTable = null, log }) {
         }
       }
 
-      const cutoffMs = discordNowMs() - MAX_TIMEOUT_MINUTES * readMinuteMs();
+      const cutoffMs = discordNowMs() - MAX_TIMEOUT_MINUTES * minuteMs();
       let afterCursor;
       let windowStartMs;
       let initialSeenIds;
@@ -974,7 +966,7 @@ function createPeerChannel({ context, getTable = null, log }) {
   }) {
     const messageIds = messages.map((_, index) => existingParts[index]?.message_id ?? null);
     const timestamps = messages.map((_, index) => existingParts[index]?.timestamp ?? null);
-    const minute = readMinuteMs();
+    const minute = minuteMs();
     const baseRetryMs = Math.max(MIN_RETRY_MS, Math.min(INITIAL_RETRY_CAP_MS, Math.round(minute / 4)));
     const maxRetryMs = Math.max(baseRetryMs, Math.min(MAX_RETRY_CAP_MS, minute));
     const currentNowMs = () => (exchange.from?.machine || exchange.peer_expiry_fixed ? discordNowMs() : Date.now());
@@ -1144,7 +1136,6 @@ function createPeerChannel({ context, getTable = null, log }) {
     setHandlers,
     hasClockSample,
     clockUncertaintyMs,
-    discordOffsetMs,
     discordNowMs,
     toLocalMs,
     toLocalIso,
@@ -1165,6 +1156,7 @@ module.exports = {
   PEER_MARK_UNKNOWN_TARGET,
   createPeerChannel,
   isPermanentDiscordFailure,
+  minuteMs,
   normalizeEmoji,
   peerMarkForRefusalCode,
   refusalCodeForPeerMark,

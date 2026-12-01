@@ -13,6 +13,7 @@
 // the client has given up, queued or rate-limited work for that request fails
 // as `timeout` before its next send, so a caller's retry never duplicates it.
 const { AsyncLocalStorage } = require("node:async_hooks");
+const { envMs } = require("./deadlines.js");
 const { OpError } = require("./ops/errors.js");
 
 const API = "https://discord.com/api/v10";
@@ -28,13 +29,9 @@ class DiscordError extends Error {
 }
 
 function rateLimitSettings(env = process.env) {
-  const bound = (value, fallback) => {
-    const number = Number(value);
-    return value !== undefined && value !== "" && Number.isFinite(number) && number > 0 ? number : fallback;
-  };
   return {
-    maxWaitMs: bound(env.CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS, DEFAULT_RATE_LIMIT.maxWaitMs),
-    fallbackRetryMs: bound(env.CCDM_ROUTER_RATE_LIMIT_FALLBACK_MS, DEFAULT_RATE_LIMIT.fallbackRetryMs),
+    maxWaitMs: envMs("CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS", DEFAULT_RATE_LIMIT.maxWaitMs, { env }),
+    fallbackRetryMs: envMs("CCDM_ROUTER_RATE_LIMIT_FALLBACK_MS", DEFAULT_RATE_LIMIT.fallbackRetryMs, { env }),
   };
 }
 

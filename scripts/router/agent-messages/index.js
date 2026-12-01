@@ -5,6 +5,7 @@
 // visible linked records in both conversations, and appends every state change
 // to the private ledger before it takes effect.
 const crypto = require("node:crypto");
+const { envMs } = require("../deadlines.js");
 const { DiscordError, withDeadline } = require("../discord-rest.js");
 const { OpError } = require("../ops/errors.js");
 const { parsePeerPair } = require("../registry.js");
@@ -28,7 +29,7 @@ const {
   PEER_MARK_TARGET_OFFLINE,
   PEER_MARK_TEXT_TOO_LONG,
   PEER_MARK_UNKNOWN_TARGET,
-  createPeerChannel,
+  minuteMs,
   normalizeEmoji,
   peerMarkForRefusalCode,
   refusalCodeForPeerMark,
@@ -37,7 +38,6 @@ const {
 const CAPABILITY = "agent_messages";
 const DEFAULT_TIMEOUT_MINUTES = 30;
 const MAX_TIMEOUT_MINUTES = 120;
-const DEFAULT_MINUTE_MS = 60000;
 const DEFAULT_PEER_EXPIRY_GUARD_MS = 5000;
 const DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_PEER_SETTLE_DELAY_MS = 45000;
@@ -87,12 +87,6 @@ function isGrantedProject(senderRoute, targetProjectRoute) {
   );
 }
 
-function minuteMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_MINUTE_MS;
-}
-
 function retentionMs(env = process.env) {
   return LEDGER_RETENTION_MINUTES * minuteMs(env);
 }
@@ -102,44 +96,30 @@ function expiryRetryDelayMs(env = process.env) {
 }
 
 function peerExpiryGuardMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS;
-  const value = Number(raw);
-  if (raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0) return value;
-  return Math.min(DEFAULT_PEER_EXPIRY_GUARD_MS, Math.round(minuteMs(env) / 12));
+  const configured = envMs("CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS", null, { env, allowZero: true });
+  return configured !== null ? configured : Math.min(DEFAULT_PEER_EXPIRY_GUARD_MS, Math.round(minuteMs(env) / 12));
 }
 
 function peerExpiryRetryWindowMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0
-    ? value
-    : DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS", DEFAULT_PEER_EXPIRY_RETRY_WINDOW_MS, {
+    env,
+    allowZero: true,
+  });
 }
 
 function peerSettleDelayMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_SETTLE_DELAY_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0
-    ? value
-    : DEFAULT_PEER_SETTLE_DELAY_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_SETTLE_DELAY_MS", DEFAULT_PEER_SETTLE_DELAY_MS, { env, allowZero: true });
 }
 
 function recoveryReadyWaitMs(env = process.env) {
-  const own = env.CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS;
-  const ownValue = Number(own);
-  if (own !== undefined && own !== "" && Number.isFinite(ownValue) && ownValue >= 0) return ownValue;
-  const hello = env.CCDM_ROUTER_HELLO_READY_WAIT_MS;
-  const helloValue = Number(hello);
-  if (hello !== undefined && hello !== "" && Number.isFinite(helloValue) && helloValue >= 0) {
-    return Math.min(helloValue, DEFAULT_RECOVERY_READY_WAIT_MS);
-  }
-  return DEFAULT_RECOVERY_READY_WAIT_MS;
+  const own = envMs("CCDM_ROUTER_AGENT_MESSAGE_READY_WAIT_MS", null, { env, allowZero: true });
+  if (own !== null) return own;
+  const hello = envMs("CCDM_ROUTER_HELLO_READY_WAIT_MS", null, { env, allowZero: true });
+  return hello !== null ? Math.min(hello, DEFAULT_RECOVERY_READY_WAIT_MS) : DEFAULT_RECOVERY_READY_WAIT_MS;
 }
 
 function rateWindowMs(env = process.env) {
-  const raw = env.CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS;
-  const value = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(value) && value > 0 ? value : DEFAULT_RATE_WINDOW_MS;
+  return envMs("CCDM_ROUTER_AGENT_MESSAGE_RATE_WINDOW_MS", DEFAULT_RATE_WINDOW_MS, { env });
 }
 
 function conversationOf(route, threadName = undefined) {
@@ -163,15 +143,15 @@ function statusConversation(conversation) {
   };
 }
 
-function noticeTargetOf(conversation) {
+function peerConversation(raw, machine) {
   return {
-    project: conversation.project,
-    provider: conversation.provider ?? null,
-    conversation_id: conversation.conversation_id ?? null,
-    ...(conversation.machine ? { machine: conversation.machine } : {}),
-    ...(conversation.thread_id
-      ? { thread_id: conversation.thread_id, thread_name: conversation.thread_name ?? null }
-      : (conversation.thread ? { thread: conversation.thread } : {})),
+    project: raw.project,
+    provider: raw.provider,
+    conversation_id: raw.conversation_id,
+    machine,
+    ...(raw.thread_id
+      ? { thread_id: raw.thread_id, thread_name: raw.thread_name ?? null }
+      : {}),
   };
 }
 
@@ -256,18 +236,90 @@ function errorSummary(error) {
   };
 }
 
+function newExchange(overrides = {}) {
+  return {
+    request_id: null,
+    request_delivery_id: null,
+    context_pct: undefined,
+    state: "open",
+    from: null,
+    to: null,
+    from_channel_id: null,
+    to_channel_id: null,
+    from_launch: null,
+    to_launch: null,
+    from_machine: null,
+    to_machine: null,
+    peer_channel_id: null,
+    peer_message_id: null,
+    peer_extra_part1_ids: new Set(),
+    peer_part1_timestamp: null,
+    sender_post_ref: null,
+    target_thread: null,
+    timeout_minutes: DEFAULT_TIMEOUT_MINUTES,
+    peer_expiry_fixed: false,
+    peer_post_parts: [],
+    peer_post_done: false,
+    peer_part1_ready: null,
+    resolve_peer_part1: null,
+    peer_reply_post_parts: [],
+    peer_reply_post_done: false,
+    peer_reply_channel_id: null,
+    peer_reply_message_id: null,
+    peer_reply_request_post: null,
+    peer_reply_post: null,
+    reply_recover_deliver: true,
+    peer_state: null,
+    text: "",
+    ts: null,
+    depth: 1,
+    expires_at: null,
+    expires_at_ms: 0,
+    sender_post: null,
+    sender_post_chunks: [],
+    sender_post_done: false,
+    sender_post_linked_url: null,
+    receiver_post: null,
+    receiver_post_chunks: [],
+    receiver_post_done: false,
+    reply_info: null,
+    reply_delivery_id: null,
+    reply_sender_post: null,
+    reply_sender_post_chunks: [],
+    reply_sender_post_done: false,
+    reply_sender_post_linked_url: null,
+    reply_receiver_post: null,
+    reply_receiver_post_chunks: [],
+    reply_receiver_post_done: false,
+    expired_delivery_id: null,
+    expired_reason: null,
+    expired_at_ms: null,
+    pending_fail_reason: null,
+    fail_reason: null,
+    fail_code: null,
+    fail_delivery_id: null,
+    fail_at_ms: null,
+    marks: new Set(),
+    postReady: null,
+    replyReady: null,
+    timer: null,
+    fail_timer: null,
+    lock: null,
+    ...overrides,
+  };
+}
+
 function createAgentMessages({
   stateDir,
   context,
   getTable,
-  peerChannel = null,
+  peerChannel,
   findListener,
   listThreadListeners = () => [],
   deliver,
   log,
 }) {
-  const ownsPeerChannel = !peerChannel;
-  const activePeerChannel = peerChannel ?? createPeerChannel({ context, getTable, log });
+  const activePeerChannel = peerChannel;
   const ledger = createAgentMessageLedger({ stateDir });
   // request_id -> exchange state
   const exchanges = new Map();
@@ -850,7 +902,7 @@ function createAgentMessages({
 
   async function sendNotice(exchange, { deliveryId, outcome, code = null, text }) {
     const ts = new Date().toISOString();
-    const target = noticeTargetOf(exchange.to);
+    const target = statusConversation(exchange.to);
     const post = exchange.sender_post
       ? { channel_id: exchange.sender_post.channel_id, message_id: exchange.sender_post.message_id }
       : null;
@@ -1073,7 +1125,7 @@ function createAgentMessages({
         const table = getTable?.() ?? null;
         const peer = table?.peers?.get(exchange.to.machine) ?? null;
         if (exchange.peer_channel_id && peer?.bot_user_id) {
-          let readResult = { ok: false, conclusive: false, failureDetail: "pre-expiry Peer Channel read failed" };
+          let readResult = { ok: false, failureDetail: "pre-expiry Peer Channel read failed" };
           try {
             readResult = await withDeadline(null, () => activePeerChannel.readExchangeBeforeExpiry({
               channelId: exchange.peer_channel_id,
@@ -1085,7 +1137,7 @@ function createAgentMessages({
             }));
           } catch (error) {
             log?.(`peer_pre_expiry_read_failed id=${exchange.request_id} error=${error.message}`);
-            readResult = { ok: false, conclusive: false, failureDetail: error.message };
+            readResult = { ok: false, failureDetail: error.message };
           }
           if (closed || exchange.state !== "open" || exchange.pending_fail_reason) return;
           if (!readResult?.ok) {
@@ -1761,119 +1813,13 @@ function createAgentMessages({
     };
   }
 
-  async function handleInboundPeerRequestPart1(part1) {
-    if (closed) return true;
-    const {
-      peerChannelId,
-      fromMachine,
-      requestId,
-      part1MessageId,
-      part1TimestampMs,
-      from: rawFrom,
-      target: rawTarget,
-      timeoutMinutes,
-      chars,
-    } = part1;
-
-    if (seenPeerMessageIds.has(part1MessageId) || pendingSettleRequests.has(part1MessageId)) return true;
-
-    if (!activePeerChannel.hasClockSample() || part1TimestampMs > activePeerChannel.discordNowMs() + 1000) {
-      await activePeerChannel.syncClock({ force: activePeerChannel.hasClockSample() });
-    }
-    const cappedTimeoutMinutes = Math.min(timeoutMinutes, MAX_TIMEOUT_MINUTES);
-    const expiresAtMs = part1TimestampMs + cappedTimeoutMinutes * minuteMs();
-    if (activePeerChannel.discordNowMs() > expiresAtMs) return true;
-
-    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
-    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
-      if (ledger.error() !== null) {
-        log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
-        return true;
-      }
-      recordSeenPeer({ messageIds: [part1MessageId] });
-      await markPeerPart1({
-        channelId: peerChannelId,
-        messageId: part1MessageId,
-        emoji: priorDecision.emoji,
-        requestId,
-        code: priorDecision.code,
-      });
-      return true;
-    }
-
-    const table = getTable?.() ?? null;
-    const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
-    if (typeof chars !== "number" || chars <= limits.max_characters) return false;
-    if (typeof part1.bodyLength === "number" && part1.bodyLength > chars) return false;
-
-    if (ledger.error() !== null) {
-      log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
-      return true;
-    }
-
-    const from = {
-      project: rawFrom.project,
-      provider: rawFrom.provider,
-      conversation_id: rawFrom.conversation_id,
-      machine: fromMachine,
-      ...(rawFrom.thread_id
-        ? { thread_id: rawFrom.thread_id, thread_name: rawFrom.thread_name ?? null }
-        : {}),
-    };
-    const targetLabel = rawTarget.thread ? `${rawTarget.project}/${rawTarget.thread}` : rawTarget.project;
-    const idempotencyKey = `peer:${fromMachine}:${part1MessageId}`;
-    const refuseInbound = buildInboundRefuse({
-      from,
-      targetLabel,
-      requestId,
-      idempotencyKey,
-      peerChannelId,
-      part1MessageId,
-      fromMachine,
-      partMessageIds: [part1MessageId],
-    });
-
-    const targetRoute = table?.projects?.get(rawTarget.project) ?? null;
-    const acceptKey = `${fromMachine}:${rawFrom.project}`;
-    if (!targetRoute || targetRoute.remote || !targetRoute.agent_message_accepts?.has(acceptKey)) {
-      await refuseInbound({
-        code: "not_accepted",
-        emoji: PEER_MARK_NOT_ACCEPTED,
-        message: `${rawTarget.project} does not accept Agent Requests from ${acceptKey}`,
-      });
-      return true;
-    }
-
-    const resolved = await resolveInboundPeerTarget(targetRoute, rawTarget.thread);
-    if (!resolved.ok) {
-      if (
-        resolved.code === "unknown_target"
-        && rawTarget.thread
-        && part1.fromStartupCatchUp
-        && startupSettleDeadlineMs !== null
-        && Date.now() < startupSettleDeadlineMs
-      ) {
-        return false;
-      }
-      await refuseInbound({
-        code: resolved.code,
-        emoji: resolved.emoji,
-        message: resolved.message,
-      });
-      return true;
-    }
-
-    await refuseInbound({
-      code: "text_too_long",
-      emoji: PEER_MARK_TEXT_TOO_LONG,
-      message: `text exceeds max_characters limit (${limits.max_characters})`,
-      to: resolved.to,
-    });
-    return true;
-  }
-
-  async function handleInboundPeerRequest(inbound) {
-    if (closed) return;
+  async function openInboundPeerRequest(entry, {
+    checkUncertainty = false,
+    beforeAccept = null,
+    beforeResolveTarget = null,
+    deferUnknownThread = null,
+  } = {}) {
+    if (closed) return { done: true, handled: true };
     const {
       peerChannelId,
       fromMachine,
@@ -1881,23 +1827,19 @@ function createAgentMessages({
       part1MessageId,
       extraPart1MessageIds = [],
       part1TimestampMs,
-      part1Timestamp,
-      partMessageIds,
+      partMessageIds = [part1MessageId],
       from: rawFrom,
       target: rawTarget,
-      depth,
       timeoutMinutes,
-      chars,
-      sha256,
-      senderPost,
-      text,
-    } = inbound;
+    } = entry;
 
-    if (seenPeerMessageIds.has(part1MessageId) || pendingSettleRequests.has(part1MessageId)) return;
+    if (seenPeerMessageIds.has(part1MessageId) || pendingSettleRequests.has(part1MessageId)) {
+      return { done: true, handled: true };
+    }
 
     const cappedTimeoutMinutes = Math.min(timeoutMinutes, MAX_TIMEOUT_MINUTES);
     const expiresAtMs = part1TimestampMs + cappedTimeoutMinutes * minuteMs();
-    const uncertaintyMs = activePeerChannel.clockUncertaintyMs?.() ?? 0;
+    const uncertaintyMs = checkUncertainty ? (activePeerChannel.clockUncertaintyMs?.() ?? 0) : 0;
     if (
       !activePeerChannel.hasClockSample()
       || part1TimestampMs > activePeerChannel.discordNowMs() + 1000
@@ -1905,22 +1847,11 @@ function createAgentMessages({
     ) {
       await activePeerChannel.syncClock({ force: activePeerChannel.hasClockSample() });
     }
-    if (activePeerChannel.discordNowMs() > expiresAtMs) return;
-
-    if (ledger.error() !== null) {
-      log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
-      return;
+    if (activePeerChannel.discordNowMs() > expiresAtMs) {
+      return { done: true, handled: true };
     }
 
-    const from = {
-      project: rawFrom.project,
-      provider: rawFrom.provider,
-      conversation_id: rawFrom.conversation_id,
-      machine: fromMachine,
-      ...(rawFrom.thread_id
-        ? { thread_id: rawFrom.thread_id, thread_name: rawFrom.thread_name ?? null }
-        : {}),
-    };
+    const from = peerConversation(rawFrom, fromMachine);
     const targetLabel = rawTarget.thread ? `${rawTarget.project}/${rawTarget.thread}` : rawTarget.project;
     const idempotencyKey = `peer:${fromMachine}:${part1MessageId}`;
     const refuseInbound = buildInboundRefuse({
@@ -1935,66 +1866,13 @@ function createAgentMessages({
       partMessageIds,
     });
 
-    // Integrity check runs before all other checks so corrupted envelopes always
-    // receive ⚠️ (`request_failed`) and no later check reads unverified fields.
-    if (
-      typeof chars !== "number"
-      || text.length !== chars
-      || typeof sha256 !== "string"
-      || sha256Hex(text) !== sha256
-    ) {
-      await refuseInbound({
-        code: "request_failed",
-        emoji: PEER_MARK_FAILED,
-        message: `peer request ${requestId} failed integrity check`,
-        recordPair: !exchanges.has(requestId),
-      });
-      return;
-    }
-
-    const existingExchange = exchanges.get(requestId);
-    if (existingExchange && isSameInboundPeerRequest(existingExchange, {
-      fromMachine,
-      from: rawFrom,
-      targetProject: rawTarget.project,
-      targetThread: rawTarget.thread ?? null,
-      text,
-    })) {
-      const duplicatePart1Ids = [
-        part1MessageId,
-        ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
-      ];
-      recordSeenPeer({
-        fromMachine,
-        requestId,
-        messageIds: [...partMessageIds, ...extraPart1MessageIds],
-        outcome: "taken",
-      });
-      for (const messageId of duplicatePart1Ids) {
-        if (messageId && messageId !== existingExchange.peer_message_id) {
-          existingExchange.peer_extra_part1_ids?.add(messageId);
-        }
-        await markPeerPart1({
-          channelId: peerChannelId,
-          messageId,
-          emoji: PEER_MARK_TAKEN,
-          requestId,
-        });
-        if (!closed && existingExchange.state === "failed") {
-          await markPeerPart1({
-            channelId: peerChannelId,
-            messageId,
-            emoji: PEER_MARK_FAILED,
-            requestId,
-            code: "request_failed",
-          });
-        }
+    const replayPriorRefusal = async () => {
+      const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
+      if (priorDecision?.outcome !== "refused" || exchanges.has(requestId)) return false;
+      if (ledger.error() !== null) {
+        log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+        return true;
       }
-      return;
-    }
-
-    const priorDecision = seenPeerRequests.get(peerRequestKey(fromMachine, requestId));
-    if (priorDecision?.outcome === "refused" && !exchanges.has(requestId)) {
       recordSeenPeer({ messageIds: [...partMessageIds, ...extraPart1MessageIds] });
       const duplicatePart1Ids = [
         part1MessageId,
@@ -2009,7 +1887,20 @@ function createAgentMessages({
           code: priorDecision.code,
         });
       }
-      return;
+      return true;
+    };
+
+    if (beforeAccept) {
+      const early = await beforeAccept({
+        cappedTimeoutMinutes,
+        expiresAtMs,
+        from,
+        targetLabel,
+        idempotencyKey,
+        refuseInbound,
+        replayPriorRefusal,
+      });
+      if (early) return early;
     }
 
     const table = getTable?.() ?? null;
@@ -2021,31 +1912,200 @@ function createAgentMessages({
         emoji: PEER_MARK_NOT_ACCEPTED,
         message: `${rawTarget.project} does not accept Agent Requests from ${acceptKey}`,
       });
-      return;
+      return { done: true, handled: true };
     }
 
-    const effectiveSettleDeadlineMs = inbound.fromStartupCatchUp
-      ? (inbound.settleDeadlineMs ?? startupSettleDeadlineMs ?? (Date.now() + peerSettleDelayMs()))
-      : null;
-    const canDeferForSettle = () => Boolean(
-      effectiveSettleDeadlineMs !== null
-      && Date.now() < effectiveSettleDeadlineMs
-      && activePeerChannel.discordNowMs() <= expiresAtMs,
-    );
+    beforeResolveTarget?.({ expiresAtMs });
 
     const resolvedTarget = await resolveInboundPeerTarget(targetRoute, rawTarget.thread);
     if (!resolvedTarget.ok) {
-      if (resolvedTarget.code === "unknown_target" && rawTarget.thread && canDeferForSettle()) {
-        deferInboundPeerRequestForSettle(inbound, expiresAtMs, effectiveSettleDeadlineMs);
-        return;
+      if (resolvedTarget.code === "unknown_target" && rawTarget.thread && deferUnknownThread) {
+        const deferred = deferUnknownThread({ expiresAtMs });
+        if (deferred) return deferred;
       }
       await refuseInbound({
         code: resolvedTarget.code,
         emoji: resolvedTarget.emoji,
         message: resolvedTarget.message,
       });
-      return;
+      return { done: true, handled: true };
     }
+
+    return {
+      done: false,
+      table,
+      targetRoute,
+      resolvedTarget,
+      cappedTimeoutMinutes,
+      expiresAtMs,
+      from,
+      targetLabel,
+      idempotencyKey,
+      refuseInbound,
+    };
+  }
+
+  async function handleInboundPeerRequestPart1(part1) {
+    if (closed) return true;
+    const {
+      fromMachine,
+      requestId,
+      from: rawFrom,
+      chars,
+    } = part1;
+    const opened = await openInboundPeerRequest(part1, {
+      beforeAccept: async ({ replayPriorRefusal }) => {
+        if (await replayPriorRefusal()) return { done: true, handled: true };
+
+        const table = getTable?.() ?? null;
+        const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
+        if (typeof chars !== "number" || chars <= limits.max_characters) return { done: true, handled: false };
+        if (typeof part1.bodyLength === "number" && part1.bodyLength > chars) return { done: true, handled: false };
+
+        if (ledger.error() !== null) {
+          log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+          return { done: true, handled: true };
+        }
+        return null;
+      },
+      deferUnknownThread: () => (
+        part1.fromStartupCatchUp
+        && startupSettleDeadlineMs !== null
+        && Date.now() < startupSettleDeadlineMs
+          ? { done: true, handled: false }
+          : null
+      ),
+    });
+    if (opened.done) return opened.handled;
+
+    const limits = opened.table?.agentMessageLimits ?? DEFAULT_LIMITS;
+    await opened.refuseInbound({
+      code: "text_too_long",
+      emoji: PEER_MARK_TEXT_TOO_LONG,
+      message: `text exceeds max_characters limit (${limits.max_characters})`,
+      to: opened.resolvedTarget.to,
+    });
+    return true;
+  }
+
+  async function handleInboundPeerRequest(inbound) {
+    if (closed) return;
+    const {
+      peerChannelId,
+      fromMachine,
+      requestId,
+      part1MessageId,
+      extraPart1MessageIds = [],
+      part1Timestamp,
+      partMessageIds,
+      from: rawFrom,
+      target: rawTarget,
+      depth,
+      chars,
+      sha256,
+      senderPost,
+      text,
+    } = inbound;
+
+    let effectiveSettleDeadlineMs = null;
+    let canDeferForSettle = () => false;
+    const opened = await openInboundPeerRequest(inbound, {
+      checkUncertainty: true,
+      beforeAccept: async ({ refuseInbound, replayPriorRefusal }) => {
+        if (ledger.error() !== null) {
+          log?.(`peer_request_skipped_ledger_unavailable id=${requestId} from=${fromMachine}:${rawFrom.project}`);
+          return { done: true };
+        }
+
+        // Integrity check runs before all other checks so corrupted envelopes always
+        // receive ⚠️ (`request_failed`) and no later check reads unverified fields.
+        if (
+          typeof chars !== "number"
+          || text.length !== chars
+          || typeof sha256 !== "string"
+          || sha256Hex(text) !== sha256
+        ) {
+          await refuseInbound({
+            code: "request_failed",
+            emoji: PEER_MARK_FAILED,
+            message: `peer request ${requestId} failed integrity check`,
+            recordPair: !exchanges.has(requestId),
+          });
+          return { done: true };
+        }
+
+        const existingExchange = exchanges.get(requestId);
+        if (existingExchange && isSameInboundPeerRequest(existingExchange, {
+          fromMachine,
+          from: rawFrom,
+          targetProject: rawTarget.project,
+          targetThread: rawTarget.thread ?? null,
+          text,
+        })) {
+          const duplicatePart1Ids = [
+            part1MessageId,
+            ...extraPart1MessageIds.filter((id) => id && id !== part1MessageId),
+          ];
+          recordSeenPeer({
+            fromMachine,
+            requestId,
+            messageIds: [...partMessageIds, ...extraPart1MessageIds],
+            outcome: "taken",
+          });
+          for (const messageId of duplicatePart1Ids) {
+            if (messageId && messageId !== existingExchange.peer_message_id) {
+              existingExchange.peer_extra_part1_ids?.add(messageId);
+            }
+            await markPeerPart1({
+              channelId: peerChannelId,
+              messageId,
+              emoji: PEER_MARK_TAKEN,
+              requestId,
+            });
+            if (!closed && existingExchange.state === "failed") {
+              await markPeerPart1({
+                channelId: peerChannelId,
+                messageId,
+                emoji: PEER_MARK_FAILED,
+                requestId,
+                code: "request_failed",
+              });
+            }
+          }
+          return { done: true };
+        }
+
+        if (await replayPriorRefusal()) return { done: true };
+        return null;
+      },
+      beforeResolveTarget: ({ expiresAtMs }) => {
+        effectiveSettleDeadlineMs = inbound.fromStartupCatchUp
+          ? (inbound.settleDeadlineMs ?? startupSettleDeadlineMs ?? (Date.now() + peerSettleDelayMs()))
+          : null;
+        canDeferForSettle = () => Boolean(
+          effectiveSettleDeadlineMs !== null
+          && Date.now() < effectiveSettleDeadlineMs
+          && activePeerChannel.discordNowMs() <= expiresAtMs,
+        );
+      },
+      deferUnknownThread: ({ expiresAtMs }) => {
+        if (!canDeferForSettle()) return null;
+        deferInboundPeerRequestForSettle(inbound, expiresAtMs, effectiveSettleDeadlineMs);
+        return { done: true };
+      },
+    });
+    if (opened.done) return;
+
+    const {
+      table,
+      targetRoute,
+      resolvedTarget,
+      cappedTimeoutMinutes,
+      expiresAtMs,
+      from,
+      idempotencyKey,
+      refuseInbound,
+    } = opened;
 
     const { to, targetListener, archived } = resolvedTarget;
     const limits = table?.agentMessageLimits ?? DEFAULT_LIMITS;
@@ -2141,16 +2201,12 @@ function createAgentMessages({
       outcome: "taken",
     });
 
-    const exchange = {
+    const exchange = newExchange({
       request_id: requestId,
       request_delivery_id: requestDeliveryId,
-      context_pct: undefined,
-      state: "open",
       from,
       to,
-      from_channel_id: null,
       to_channel_id: targetRoute.channel_id,
-      from_launch: null,
       to_launch: toLaunch,
       from_machine: fromMachine,
       to_machine: table?.machineLabel ?? null,
@@ -2162,46 +2218,12 @@ function createAgentMessages({
       target_thread: rawTarget.thread ?? null,
       timeout_minutes: cappedTimeoutMinutes,
       peer_expiry_fixed: true,
-      peer_post_parts: [],
-      peer_post_done: false,
-      peer_reply_post_parts: [],
-      peer_reply_post_done: false,
-      peer_state: null,
       text,
       ts: nowIso,
       depth,
       expires_at: expiresAt,
       expires_at_ms: expiresAtMs,
-      sender_post: null,
-      sender_post_chunks: [],
-      sender_post_done: false,
-      receiver_post: null,
-      receiver_post_chunks: [],
-      receiver_post_done: false,
-      reply_info: null,
-      reply_delivery_id: null,
-      reply_sender_post: null,
-      reply_sender_post_chunks: [],
-      reply_sender_post_done: false,
-      reply_sender_post_linked_url: null,
-      reply_receiver_post: null,
-      reply_receiver_post_chunks: [],
-      reply_receiver_post_done: false,
-      expired_delivery_id: null,
-      expired_reason: null,
-      expired_at_ms: null,
-      pending_fail_reason: null,
-      fail_reason: null,
-      fail_code: null,
-      fail_delivery_id: null,
-      fail_at_ms: null,
-      marks: new Set(),
-      postReady: null,
-      replyReady: null,
-      timer: null,
-      fail_timer: null,
-      lock: null,
-    };
+    });
     exchanges.set(requestId, exchange);
 
     const guildId = table?.guildId ?? null;
@@ -2343,15 +2365,7 @@ function createAgentMessages({
         return;
       }
 
-      const from = {
-        project: rawFrom.project,
-        provider: rawFrom.provider,
-        conversation_id: rawFrom.conversation_id,
-        machine: fromMachine,
-        ...(rawFrom.thread_id
-          ? { thread_id: rawFrom.thread_id, thread_name: rawFrom.thread_name ?? null }
-          : {}),
-      };
+      const from = peerConversation(rawFrom, fromMachine);
       const senderListener = findListener(exchange.from);
       const deliveredToLive = Boolean(
         isCapableListener(senderListener) && senderListener.keyFingerprint === exchange.from_launch,
@@ -3204,11 +3218,10 @@ function createAgentMessages({
           ? new Promise(resolve => { resolvePeerPart1 = resolve; })
           : null;
 
-        const exchange = {
+        const exchange = newExchange({
           request_id: requestId,
           request_delivery_id: requestDeliveryId,
           context_pct: contextPct,
-          state: "open",
           from,
           to,
           from_channel_id: senderRoute.channel_id,
@@ -3219,9 +3232,6 @@ function createAgentMessages({
           peer_channel_id: peerChannelId,
           target_thread: targetThread,
           timeout_minutes: timeoutMinutes,
-          peer_expiry_fixed: false,
-          peer_post_parts: [],
-          peer_post_done: false,
           peer_part1_ready: peerPart1Ready,
           resolve_peer_part1: resolvePeerPart1,
           peer_state: isPeer ? "not seen" : null,
@@ -3230,34 +3240,7 @@ function createAgentMessages({
           depth,
           expires_at: expiresAt,
           expires_at_ms: expiresAtMs,
-          sender_post: null,
-          sender_post_chunks: [],
-          sender_post_done: false,
-          receiver_post: null,
-          receiver_post_chunks: [],
-          receiver_post_done: false,
-          reply_info: null,
-          reply_delivery_id: null,
-          reply_sender_post: null,
-          reply_sender_post_chunks: [],
-          reply_sender_post_done: false,
-          reply_receiver_post: null,
-          reply_receiver_post_chunks: [],
-          reply_receiver_post_done: false,
-          expired_delivery_id: null,
-          expired_reason: null,
-          expired_at_ms: null,
-          pending_fail_reason: null,
-          fail_reason: null,
-          fail_code: null,
-          fail_delivery_id: null,
-          fail_at_ms: null,
-          marks: new Set(),
-          postReady: null,
-          timer: null,
-          fail_timer: null,
-          lock: null,
-        };
+        });
         exchanges.set(requestId, exchange);
 
         const guildId = ctx.table.guildId;
@@ -3601,11 +3584,10 @@ function createAgentMessages({
               ?? (record.to.thread_id
                 ? (table?.projects.get(record.to.project)?.channel_id ?? null)
                 : record.to.conversation_id));
-          exchanges.set(record.request_id, {
+          exchanges.set(record.request_id, newExchange({
             request_id: record.request_id,
             request_delivery_id: record.delivery_id ?? null,
             context_pct: record.context_pct,
-            state: "open",
             from: record.from,
             to: record.to,
             from_channel_id: fromChannelId,
@@ -3616,60 +3598,19 @@ function createAgentMessages({
             to_machine: record.from?.machine ? (table?.machineLabel ?? null) : null,
             peer_channel_id: record.peer_channel_id ?? null,
             peer_message_id: record.peer_message_id ?? null,
-            peer_extra_part1_ids: new Set(),
             peer_part1_timestamp: record.peer_part1_timestamp ?? null,
             sender_post_ref: record.sender_post ?? null,
             target_thread: record.target_thread ?? record.to?.thread ?? null,
             timeout_minutes: record.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES,
             peer_expiry_fixed: Boolean(record.from?.machine),
-            peer_post_parts: [],
-            peer_post_done: false,
-            peer_part1_ready: null,
-            resolve_peer_part1: null,
-            peer_reply_post_parts: [],
-            peer_reply_post_done: false,
-            peer_reply_channel_id: null,
-            peer_reply_message_id: null,
-            peer_reply_request_post: null,
-            peer_reply_post: null,
-            reply_recover_deliver: true,
             peer_state: isOutboundPeer ? "not seen" : null,
             text: record.text,
             ts: record.at,
             depth: record.depth,
             expires_at: record.expires_at,
             expires_at_ms: Date.parse(record.expires_at),
-            sender_post: null,
-            sender_post_chunks: [],
-            sender_post_done: false,
-            sender_post_linked_url: null,
-            receiver_post: null,
-            receiver_post_chunks: [],
-            receiver_post_done: false,
-            reply_info: null,
-            reply_delivery_id: null,
-            reply_sender_post: null,
-            reply_sender_post_chunks: [],
-            reply_sender_post_done: false,
-            reply_sender_post_linked_url: null,
-            reply_receiver_post: null,
-            reply_receiver_post_chunks: [],
-            reply_receiver_post_done: false,
-            expired_delivery_id: null,
-            expired_reason: null,
-            expired_at_ms: null,
-            pending_fail_reason: null,
-            fail_reason: null,
-            fail_code: null,
-            fail_delivery_id: null,
-            fail_at_ms: null,
-            marks: new Set(),
             postReady: Promise.resolve(),
-            replyReady: null,
-            timer: null,
-            fail_timer: null,
-            lock: null,
-          });
+          }));
           if (record.from?.machine) {
             recordSeenPeer({
               fromMachine: record.from.machine,
@@ -4236,7 +4177,6 @@ function createAgentMessages({
 
   function close() {
     closed = true;
-    if (ownsPeerChannel) activePeerChannel.close();
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
     for (const entry of pendingSettleRequests.values()) {

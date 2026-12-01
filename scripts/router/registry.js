@@ -11,6 +11,7 @@ const path = require("node:path");
 const { removeDirWithRetry, renameWithRetry } = require("../platform/atomic.js");
 const { makeFilePrivate } = require("../platform/privacy.js");
 const { processAlive, processIdentity } = require("../platform/process.js");
+const { envMs } = require("./deadlines.js");
 
 // How long registry writes must settle before a reload.
 const DEFAULT_RELOAD_DEBOUNCE_MS = 250;
@@ -43,6 +44,7 @@ const isNonEmptyString = value => typeof value === "string" && value.trim() !== 
 const isId = value => isNonEmptyString(value) || (Number.isInteger(value) && value > 0);
 const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const isPeerLabel = value => typeof value === "string" && PEER_LABEL_RE.test(value);
+// The CLI checks digits only on purpose (human input); the Router accepts what the registry already holds.
 const isPeerId = value => (typeof value === "string" && /^[\w-]+$/.test(value)) || (Number.isInteger(value) && value > 0);
 
 function parsePeerPair(value) {
@@ -349,9 +351,7 @@ const LOCK_HELD_ERRORS = new Set(WIN32
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function lockTimeoutMs() {
-  const raw = process.env.CCDM_REGISTRY_LOCK_TIMEOUT_MS;
-  const value = Number(raw);
-  return raw && Number.isFinite(value) && value >= 0 ? value : 30000;
+  return envMs("CCDM_REGISTRY_LOCK_TIMEOUT_MS", 30000, { allowZero: true });
 }
 
 const uniqueSuffix = () => `${process.pid}-${randomBytes(8).toString("hex")}`;
@@ -573,7 +573,7 @@ async function updateRegistry(file, updater) {
 }
 
 module.exports = {
-  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, PEER_LABEL_RE, buildRoutingTable, guestModeProblem, isPeerLabel,
+  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, buildRoutingTable, guestModeProblem,
   loadRoutingTable, parsePeerPair, peerLabelForBot, readRegistry, updateRegistry,
   validateRegistry, watchRegistry, withRegistryLock,
   // For the E2E suite's stale-lock race checks.
