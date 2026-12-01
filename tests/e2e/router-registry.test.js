@@ -257,6 +257,11 @@ test("invalid peer settings fail reload, report the problem in router status, an
     [{ ...validPeerBase, machine: { label: "Mac" } }, /machine\.label/],
     [{ ...validPeerBase, machine: { label: "-mac" } }, /machine\.label/],
     [{ ...validPeerBase, machine: { label: label33 } }, /machine\.label/],
+    [{ ...good, peer_channel_id: "2345678901" }, /machine\.label/],
+    [{
+      ...good,
+      projects: { ...good.projects, demo: { ...good.projects.demo, agent_message_accepts: ["mac:alpha"] } },
+    }, /machine\.label/],
     [{ ...good, machine: { id: "win", label: "Windows" }, peer_channel_id: "2345678901" }, /machine\.label/],
     [{ ...good, machine: { id: "win", label: "Studio PC" }, peer_channel_id: "2345678901" }, /machine\.label/],
     [{
@@ -331,10 +336,18 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     peers: [],
     last_catch_up_at: null,
   });
-  assert.match(unsetText, /\npeer: label=none channel=none peers=0\n/);
+  assert.doesNotMatch(unsetText, /^peer:/m);
+
+  // Label-only peer setting prints the peer: line even before channel or peers are set.
+  const base = routerRegistry();
+  await afterReload(router, () => replaceRegistry(workspace, {
+    ...base,
+    machine: { label: "mac" },
+  }));
+  const labelOnlyText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.match(labelOnlyText, /\npeer: label=mac channel=none peers=0\n/);
 
   // Valid PRD settings plus extra keys inside `machine` and a peer entry.
-  const base = routerRegistry();
   await afterReload(router, () => replaceRegistry(workspace, {
     ...base,
     machine: { label: "mac", id: "machine-uuid-1", category_ids: ["cat-1"] },
@@ -404,9 +417,10 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     /\npeer: label=mac-studio channel=2345678902 peers=2\n  win bot_user_id=1234567890\n  selfpeer bot_user_id=9000000001 ignored \(own bot\)\n/,
   );
 
-  // Removing peer settings hot-reloads back to empty peer block, still one Router start.
+  // Removing peer settings hot-reloads back to empty peer block, omitting the peer: text line, still one Router start.
   await afterReload(router, () => replaceRegistry(workspace, base));
   const clearedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const clearedText = (await runRouterCli(workspace, ["status"])).stdout;
   assert.deepEqual(clearedJson.peer, {
     label: null,
     channel_id: null,
@@ -416,6 +430,7 @@ test("router status reports peer settings, extra keys, hot-reloaded edits, and a
     peers: [],
     last_catch_up_at: null,
   });
+  assert.doesNotMatch(clearedText, /^peer:/m);
   assert.equal(router.stdout.split("router ready").length - 1, 1);
 });
 
@@ -637,4 +652,56 @@ test("Router starts on a legacy Windows registry, serves messages, reports the h
   assert.equal(fixedJson.peer.label, "win");
   assert.equal("legacy_label" in fixedJson.peer, false);
   assert.doesNotMatch(fixedText, /scripts\/ccdm peer label <label>/);
+});
+
+test("peer settings without a machine object are refused on load and on hot reload, keeping the previous registry", async () => {
+  const { loadRoutingTable } = createRequire(import.meta.url)("../../scripts/router/registry.js");
+  const base = routerRegistry();
+  const initial = {
+    ...base,
+    machine: { label: "mac" },
+    peer_channel_id: "2345678901",
+    peers: { win: { bot_user_id: "1234567890" } },
+  };
+  const workspace = createRouterWorkspace(initial);
+  const file = path.join(workspace.repoDir, "registry.json");
+
+  // Direct load refuses peer_channel_id or agent_message_accepts when `machine` is absent.
+  const withoutMachine = [
+    { ...base, peer_channel_id: "2345678901" },
+    {
+      ...base,
+      projects: { ...base.projects, demo: { ...base.projects.demo, agent_message_accepts: ["win:beta-win"] } },
+    },
+  ];
+  for (const reg of withoutMachine) {
+    replaceFile(file, `${JSON.stringify(reg, null, 2)}\n`);
+    await assert.rejects(loadRoutingTable(file), /machine\.label must match/);
+  }
+
+  // Restore valid peer registry, start Router, and verify hot-reloading to either invalid shape keeps the previous table.
+  replaceFile(file, `${JSON.stringify(initial, null, 2)}\n`);
+  writeProjectKey(workspace, "demo", "demo-key");
+  const router = await startRouter(workspace, { env: RELOAD_ENV });
+  const demo = await connectSession(workspace, "demo", "demo-key");
+  const beforeStatus = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  assert.equal(beforeStatus.registry_error, null);
+  assert.equal(beforeStatus.peer.label, "mac");
+
+  for (const reg of withoutMachine) {
+    const failures = () => router.stdout.split("registry_reload_failed").length - 1;
+    const before = failures();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    replaceRegistry(workspace, reg);
+    await waitFor(() => failures() > before, () => `missing-machine reload failure:\n${router.stdout}`);
+    const afterStatus = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+    assert.equal(afterStatus.registry_loaded_at, beforeStatus.registry_loaded_at);
+    assert.equal(afterStatus.peer.label, "mac");
+    assert.equal(afterStatus.peer.channel_id, "2345678901");
+    assert.match(afterStatus.registry_error.message, /machine\.label/);
+  }
+
+  injectMessage(workspace, "owner-after-missing-machine", { id: OWNER_ID, username: "Owner" });
+  await waitFor(() => demo.events.length > 0, () => `owner message after missing-machine reload:\n${router.stdout}`);
+  assert.deepEqual(demo.events.map(event => event.message_id), ["owner-after-missing-machine"]);
 });

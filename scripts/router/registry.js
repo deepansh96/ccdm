@@ -117,14 +117,12 @@ function validateRegistry(registry) {
   }
   const peerSettings = hasPeerSettings(registry);
   let ownLabel = null;
-  if (registry.machine !== undefined) {
-    if (!isObject(registry.machine)) {
-      problems.push("machine must be an object");
-    } else if (isPeerLabel(registry.machine.label)) {
-      ownLabel = registry.machine.label;
-    } else if (peerSettings) {
-      problems.push("machine.label must match ^[a-z0-9][a-z0-9-]{0,31}$");
-    }
+  if (registry.machine !== undefined && !isObject(registry.machine)) {
+    problems.push("machine must be an object");
+  } else if (isObject(registry.machine) && isPeerLabel(registry.machine.label)) {
+    ownLabel = registry.machine.label;
+  } else if (peerSettings) {
+    problems.push("machine.label must match ^[a-z0-9][a-z0-9-]{0,31}$");
   }
   let peerChannelId = null;
   if (registry.peer_channel_id !== undefined) {
