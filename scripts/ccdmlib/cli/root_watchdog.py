@@ -9,10 +9,12 @@ for periodic scheduling (such as macOS launchd ``StartInterval`` or Windows
 Task Scheduler) as well as manual operator use:
 
 - ``check``: query ``router.js status --json``; if the Router gateway is ready
-  and no ``root`` session is connected, invoke ``scripts/ccdm restart-root``
-  subject to cooldown, exponential backoff, locking, and the opt-out marker.
+  and no ``root`` session has been connected for at least ``--grace-period``
+  seconds, invoke ``scripts/ccdm restart-root`` subject to cooldown,
+  exponential backoff (for both failures and flapping roots), locking, and the
+  opt-out marker.
 - ``status``: read-only report of enabled state, Router/root liveness, and
-  persisted backoff state.
+  persisted grace/backoff state.
 - ``enable`` / ``disable``: toggle the private opt-out marker so an operator
   can intentionally keep root stopped without fighting the scheduler.
 - ``preflight``: read-only readiness check used by service installers.
@@ -23,9 +25,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -40,12 +44,17 @@ WIN32 = sys.platform == "win32"
 _NAME = "root-watchdog"
 _MINIMUM_NODE_MAJOR = 22
 _MINIMUM_PYTHON = (3, 9)
-_ROUTER_STATUS_TIMEOUT_S = 30
-_RESTART_TIMEOUT_S = 180
+_ROUTER_STATUS_TIMEOUT_S = 45
+_DEFAULT_GRACE_PERIOD_S = 90
 _DEFAULT_COOLDOWN_S = 120
 _DEFAULT_MAX_BACKOFF_S = 1800
+_FLAP_WINDOW_S = 1800
+_STABILITY_MIN_S = 60
+_STABILITY_MAX_S = 300
 _MAX_SECONDS = 86400
+_MAX_EXPONENT = 30
 _MAX_ERROR_CHARS = 300
+_MAX_EPOCH = 4102444800.0  # 2100-01-01T00:00:00Z
 
 _STATE_DIR_ENV = "CCDM_ROOT_WATCHDOG_STATE_DIR"
 _NOW_OVERRIDE_ENV = "CCDM_ROOT_WATCHDOG_NOW_EPOCH"
@@ -66,15 +75,48 @@ _STRIPPED_CHILD_ENV = (
 )
 
 
+def _safe_non_negative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, float) and math.isfinite(value) and value >= 0:
+        return int(value)
+    return 0
+
+
+def _safe_epoch(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0 or val > _MAX_EPOCH:
+        return None
+    return val
+
+
+def _safe_epoch_list(value: Any) -> List[float]:
+    if not isinstance(value, list):
+        return []
+    result: List[float] = []
+    for item in value:
+        parsed = _safe_epoch(item)
+        if parsed is not None:
+            result.append(parsed)
+    return result
+
+
 def _now_epoch() -> float:
     raw = os.environ.get(_NOW_OVERRIDE_ENV)
     if raw:
         try:
             value = float(raw)
-            if value > 0:
-                return value
         except ValueError:
-            pass
+            value = 0.0
+        parsed = _safe_epoch(value)
+        if parsed is not None:
+            return parsed
     return time.time()
 
 
@@ -103,15 +145,40 @@ def _lock_path(state_dir: Path) -> Path:
     return state_dir / "watchdog.lock"
 
 
+def _state_dir_blockers(state_dir: Path, require_private: bool = False) -> List[str]:
+    """Inspect ``state_dir`` via ``lstat`` without following symlinks or creating anything."""
+    try:
+        info = os.lstat(state_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        return [f"root-watchdog state path cannot be inspected ({state_dir}): {error}"]
+
+    if stat.S_ISLNK(info.st_mode):
+        return [f"root-watchdog state path must not be a symlink: {state_dir}"]
+    if WIN32 and bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        return [f"root-watchdog state path must not be a link or junction: {state_dir}"]
+    if not stat.S_ISDIR(info.st_mode):
+        return [f"root-watchdog state path is not a directory: {state_dir}"]
+    if require_private:
+        return private_fs.blockers(state_dir, label="root-watchdog state directory")
+    return []
+
+
 def _is_disabled(state_dir: Path) -> bool:
-    return _disabled_path(state_dir).exists()
+    if _state_dir_blockers(state_dir, require_private=False):
+        return False
+    try:
+        return _disabled_path(state_dir).exists()
+    except OSError:
+        return False
 
 
 def _load_state(state_dir: Path) -> Dict[str, Any]:
     path = _state_path(state_dir)
-    if not path.exists():
-        return {}
     try:
+        if not path.is_file() or path.is_symlink():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -125,15 +192,25 @@ def _save_state(state_dir: Path, state: Dict[str, Any]) -> None:
 
 
 def _router_node() -> str:
-    configured = os.environ.get("CCDM_ROUTER_NODE")
-    if configured:
-        return configured
     if WIN32:
         try:
             return exe.node()["command"]
         except exe.ToolNotFound:
             return "node"
-    return "node"
+    return os.environ.get("CCDM_ROUTER_NODE") or "node"
+
+
+def _restart_timeout_seconds(provider: str) -> int:
+    env_name = "CCDM_CODEX_LAUNCH_TIMEOUT_S" if provider == "codex" else "CCDM_CLAUDE_LAUNCH_TIMEOUT_S"
+    default_launch = 120.0 if provider == "codex" else 60.0
+    try:
+        launch = float(os.environ.get(env_name) or default_launch)
+        if not math.isfinite(launch) or launch <= 0:
+            launch = default_launch
+    except ValueError:
+        launch = default_launch
+    # Allow Router check (45s) + teardown + launch timeout + margin.
+    return max(210, int(math.ceil(launch)) + 90)
 
 
 def _probe_router(root: Path) -> Dict[str, Any]:
@@ -240,22 +317,44 @@ def _load_registry(root: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]
 
 
 def _codex_channel_blocker(registry: Dict[str, Any], channel: Optional[str]) -> Optional[str]:
-    if channel or os.environ.get("ROOT_CODEX_CHANNEL_ID"):
+    """Match ``restart_root._read_root_channel``: require ``root_channels`` and validate membership."""
+    raw_channels = registry.get("root_channels")
+    if not isinstance(raw_channels, list):
+        return "registry.json has no root_channels list configured for --provider codex"
+    valid = [c for c in raw_channels if isinstance(c, str) and c.strip()]
+    if not valid:
+        return "registry.json has an empty root_channels list for --provider codex"
+
+    chosen = channel or os.environ.get("ROOT_CODEX_CHANNEL_ID") or ""
+    if chosen:
+        if chosen not in valid:
+            return f"root Codex channel '{chosen}' is not listed in registry.json root_channels"
         return None
-    channels = registry.get("root_channels")
-    if isinstance(channels, list):
-        valid = [c for c in channels if isinstance(c, str) and c.strip()]
-        if len(valid) == 1:
+    if len(valid) == 1:
+        return None
+    return (
+        "registry.json lists multiple root_channels; pass --channel <id> "
+        "or set ROOT_CODEX_CHANNEL_ID for --provider codex"
+    )
+
+
+def _provider_binary_blocker(provider: str) -> Optional[str]:
+    if provider == "codex":
+        configured = os.environ.get("CCDM_CODEX_PATH")
+        if configured:
+            if not paths.is_abs(configured) or not os.path.isfile(configured):
+                return f"CCDM_CODEX_PATH is not a usable executable: {configured}"
             return None
-        if len(valid) > 1:
-            return (
-                "registry.json lists multiple root_channels; pass --channel <id> "
-                "or set ROOT_CODEX_CHANNEL_ID for --provider codex"
-            )
-    root_channel = registry.get("root_channel_id")
-    if isinstance(root_channel, str) and root_channel.strip():
+        try:
+            exe.codex()
+            return None
+        except exe.ToolNotFound as error:
+            return str(error)
+    try:
+        exe.claude()
         return None
-    return "registry.json has no root channel configured for --provider codex (set root_channels or pass --channel)"
+    except exe.ToolNotFound as error:
+        return str(error)
 
 
 def _node_major() -> int:
@@ -305,6 +404,10 @@ def _preflight_report(
     if session_host.backend_name() == "tmux" and not shutil.which("tmux"):
         blockers.append("tmux is required on PATH to launch root_agent")
 
+    provider_err = _provider_binary_blocker(provider)
+    if provider_err:
+        blockers.append(provider_err)
+
     registry, reg_error = _load_registry(root)
     if reg_error is not None:
         blockers.append(reg_error)
@@ -317,13 +420,7 @@ def _preflight_report(
             if channel_err:
                 blockers.append(channel_err)
 
-    if state_dir.exists():
-        if state_dir.is_symlink() or not state_dir.is_dir():
-            blockers.append(f"root-watchdog state path is not a directory: {state_dir}")
-        elif not private_fs.is_private(state_dir):
-            blockers.append(
-                f"root-watchdog state directory is not private ({private_fs.fix_hint(state_dir, 'expected mode 0700')})"
-            )
+    blockers.extend(_state_dir_blockers(state_dir, require_private=True))
 
     router_probe = _probe_router(root) if check_router else None
     if check_router and router_probe is not None and not router_probe["router_reachable"]:
@@ -343,11 +440,11 @@ def _preflight_report(
     }
 
 
-def _emit(payload: Dict[str, Any], as_json: bool, text_line: str, stream: Any = None) -> None:
+def _emit(payload: Dict[str, Any], as_json: bool, text_line: Optional[str], stream: Any = None) -> None:
     target = stream if stream is not None else sys.stdout
     if as_json:
         print(json.dumps(payload, sort_keys=True), flush=True)
-    else:
+    elif text_line:
         print(text_line, file=target, flush=True)
 
 
@@ -366,6 +463,7 @@ def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tupl
     for key in _STRIPPED_CHILD_ENV:
         env.pop(key, None)
     env["PYTHONUTF8"] = "1"
+    timeout_s = _restart_timeout_seconds(provider)
 
     try:
         completed = subprocess.run(
@@ -378,15 +476,40 @@ def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tupl
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=_RESTART_TIMEOUT_S,
+            timeout=timeout_s,
             creationflags=exe.child_console_flags(),
             check=False,
         )
         return completed.returncode, completed.stdout, completed.stderr
     except subprocess.TimeoutExpired as error:
-        return 1, "", f"restart-root timed out after {_RESTART_TIMEOUT_S}s: {error}"
+        return 1, "", f"restart-root timed out after {timeout_s}s: {error}"
     except OSError as error:
         return 1, "", f"failed to execute restart-root: {error}"
+
+
+def _backoff_seconds(cooldown: int, max_backoff: int, count: int) -> int:
+    if cooldown <= 0:
+        return 0
+    effective_max = max(max_backoff, cooldown)
+    exponent = min(max(count - 1, 0), _MAX_EXPONENT)
+    return min(effective_max, cooldown * (2 ** exponent))
+
+
+def _active_next_eligible(state: Dict[str, Any], now: float, max_window: int) -> Optional[float]:
+    """Return ``next_eligible_epoch`` if active, ignoring corrupted or far-future (backwards-clock) values."""
+    next_eligible = _safe_epoch(state.get("next_eligible_epoch"))
+    if next_eligible is None:
+        return None
+    remaining = next_eligible - now
+    if remaining <= 0:
+        return None
+    if max_window > 0 and remaining > max_window:
+        return None
+    return next_eligible
+
+
+def _stability_seconds(cooldown: int) -> int:
+    return min(_STABILITY_MAX_S, max(_STABILITY_MIN_S, cooldown))
 
 
 def _perform_check(
@@ -394,13 +517,16 @@ def _perform_check(
     state_dir: Path,
     provider: str,
     channel: Optional[str],
+    grace_period: int,
     cooldown: int,
     max_backoff: int,
     dry_run: bool,
+    verbose: bool,
     as_json: bool,
 ) -> int:
     now = _now_epoch()
     now_iso = _iso(now)
+    effective_max = max(max_backoff, cooldown)
 
     if _is_disabled(state_dir):
         payload = {
@@ -412,7 +538,7 @@ def _perform_check(
             "state_dir": str(state_dir),
             "dry_run": dry_run,
         }
-        _emit(payload, as_json, _log_line(now_iso, "disabled; skipping check"))
+        _emit(payload, as_json, _log_line(now_iso, "disabled; skipping check") if verbose else None)
         return 0
 
     probe = _probe_router(root)
@@ -437,27 +563,66 @@ def _perform_check(
             "restarted": False,
             "router_reachable": True,
             "gateway": probe["gateway"],
-            "root_connected": False,
+            "root_connected": probe["root_connected"],
             "dry_run": dry_run,
         }
         _emit(payload, as_json, _log_line(now_iso, f"Router gateway is '{probe['gateway']}' (not ready); skipping restart"))
         return 0
 
     state = _load_state(state_dir)
+    prev_failures = _safe_non_negative_int(state.get("consecutive_failures"))
+    recent_restarts = [
+        ts for ts in _safe_epoch_list(state.get("recent_restarts"))
+        if ts <= now and (now - ts) <= _FLAP_WINDOW_S
+    ]
 
     if probe["root_connected"]:
-        needs_reset = (
-            int(state.get("consecutive_failures") or 0) != 0
-            or state.get("next_eligible_epoch") is not None
-            or state.get("last_error") is not None
-        )
-        if needs_reset and not dry_run:
-            state["consecutive_failures"] = 0
+        changed = False
+        backoff_reset = False
+
+        if state.get("disconnected_since_epoch") is not None or state.get("disconnected_since_at") is not None:
+            state["disconnected_since_epoch"] = None
+            state["disconnected_since_at"] = None
+            changed = True
+
+        # Keep an active post-restart cooldown intact so a flapping root cannot
+        # bypass `--cooldown` just by surviving a single poll interval.
+        active_cooldown = _active_next_eligible(state, now, effective_max)
+        if state.get("next_eligible_epoch") is not None and active_cooldown is None:
             state["next_eligible_epoch"] = None
             state["next_eligible_at"] = None
+            changed = True
+
+        # Reset failure/flap counters once root is healthy past the stability window
+        # (or whenever it recovered from failed restart attempts).
+        last_restart_epoch = _safe_epoch(state.get("last_restart_epoch"))
+        stable = (
+            last_restart_epoch is None
+            or now < last_restart_epoch
+            or (now - last_restart_epoch) >= _stability_seconds(cooldown)
+        )
+        if prev_failures != 0 or state.get("last_error") is not None:
+            state["consecutive_failures"] = 0
             state["last_error"] = None
+            if active_cooldown is not None and state.get("last_outcome") == "restart_failed":
+                state["next_eligible_epoch"] = None
+                state["next_eligible_at"] = None
+            backoff_reset = True
+            changed = True
+        if stable and recent_restarts:
+            recent_restarts = []
+            state["recent_restarts"] = []
+            backoff_reset = True
+            changed = True
+        elif state.get("recent_restarts") != recent_restarts and state.get("recent_restarts") is not None:
+            state["recent_restarts"] = recent_restarts
+            changed = True
+
+        if changed and not dry_run:
             state["last_outcome"] = "root_connected"
+            state["last_outcome_at"] = now_iso
             _save_state(state_dir, state)
+
         payload = {
             "action": "root_connected",
             "disabled": False,
@@ -465,15 +630,48 @@ def _perform_check(
             "router_reachable": True,
             "gateway": probe["gateway"],
             "root_connected": True,
-            "backoff_reset": needs_reset and not dry_run,
+            "backoff_reset": backoff_reset and not dry_run,
             "dry_run": dry_run,
         }
-        _emit(payload, as_json, _log_line(now_iso, "root is connected; nothing to do"))
+        _emit(payload, as_json, _log_line(now_iso, "root is connected; nothing to do") if verbose else None)
         return 0
 
-    next_eligible = state.get("next_eligible_epoch")
-    if isinstance(next_eligible, (int, float)) and now < float(next_eligible):
-        remaining = max(1, int(round(float(next_eligible) - now)))
+    # Root is disconnected while Router gateway is ready.
+    # Enforce grace period so a briefly reconnecting or booting root is never killed.
+    if grace_period > 0:
+        disconnected_since = _safe_epoch(state.get("disconnected_since_epoch"))
+        if disconnected_since is None or now < disconnected_since:
+            disconnected_since = now
+            if not dry_run:
+                state["disconnected_since_epoch"] = disconnected_since
+                state["disconnected_since_at"] = now_iso
+                state["last_outcome"] = "grace_period"
+                state["last_outcome_at"] = now_iso
+                _save_state(state_dir, state)
+        elapsed = now - disconnected_since
+        if elapsed < grace_period:
+            remaining = max(1, int(math.ceil(grace_period - elapsed)))
+            payload = {
+                "action": "grace_period",
+                "disabled": False,
+                "restarted": False,
+                "router_reachable": True,
+                "gateway": probe["gateway"],
+                "root_connected": False,
+                "disconnected_since_at": _iso(disconnected_since),
+                "grace_remaining_seconds": remaining,
+                "dry_run": dry_run,
+            }
+            _emit(
+                payload,
+                as_json,
+                _log_line(now_iso, f"root disconnected; waiting out grace period ({remaining}s remaining)"),
+            )
+            return 0
+
+    next_eligible = _active_next_eligible(state, now, effective_max)
+    if next_eligible is not None:
+        remaining = max(1, int(round(next_eligible - now)))
         payload = {
             "action": "cooling_down",
             "disabled": False,
@@ -481,8 +679,9 @@ def _perform_check(
             "router_reachable": True,
             "gateway": probe["gateway"],
             "root_connected": False,
-            "consecutive_failures": int(state.get("consecutive_failures") or 0),
-            "next_eligible_at": state.get("next_eligible_at") or _iso(float(next_eligible)),
+            "consecutive_failures": prev_failures,
+            "recent_restarts_count": len(recent_restarts),
+            "next_eligible_at": _iso(next_eligible),
             "retry_in_seconds": remaining,
             "dry_run": dry_run,
         }
@@ -511,16 +710,23 @@ def _perform_check(
     rc, stdout, stderr = _run_restart_root(root, provider, channel)
     finished = _now_epoch()
     finished_iso = _iso(finished)
-    effective_max = max(max_backoff, cooldown)
 
     if rc == 0:
-        next_epoch = (finished + cooldown) if cooldown > 0 else None
+        recent_restarts.append(finished)
+        flap_delay = _backoff_seconds(cooldown, max_backoff, len(recent_restarts))
+        next_epoch = (finished + flap_delay) if flap_delay > 0 else None
+        post_probe = _probe_router(root)
         state.update({
             "consecutive_failures": 0,
+            "recent_restarts": recent_restarts,
+            "disconnected_since_epoch": None,
+            "disconnected_since_at": None,
             "last_attempt_at": finished_iso,
             "last_attempt_epoch": finished,
             "last_restart_at": finished_iso,
+            "last_restart_epoch": finished,
             "last_outcome": "restarted",
+            "last_outcome_at": finished_iso,
             "last_error": None,
             "next_eligible_epoch": next_epoch,
             "next_eligible_at": _iso(next_epoch) if next_epoch is not None else None,
@@ -532,27 +738,31 @@ def _perform_check(
             "action": "restarted",
             "disabled": False,
             "restarted": True,
-            "router_reachable": True,
-            "gateway": probe["gateway"],
-            "root_connected": True,
+            "router_reachable": post_probe["router_reachable"],
+            "gateway": post_probe["gateway"] or probe["gateway"],
+            "root_connected": post_probe["root_connected"],
             "provider": provider,
             "channel": channel,
             "consecutive_failures": 0,
+            "recent_restarts_count": len(recent_restarts),
+            "cooldown_seconds": flap_delay,
             "next_eligible_at": state["next_eligible_at"],
             "dry_run": False,
         }
-        _emit(payload, as_json, _log_line(finished_iso, f"restarted root ({provider})"))
+        _emit(payload, as_json, _log_line(finished_iso, f"restarted root ({provider}, cooldown {flap_delay}s)"))
         return 0
 
-    failures = int(state.get("consecutive_failures") or 0) + 1
-    backoff_s = min(effective_max, cooldown * (2 ** (failures - 1))) if cooldown > 0 else 0
+    failures = prev_failures + 1
+    backoff_s = _backoff_seconds(cooldown, max_backoff, failures)
     next_epoch = (finished + backoff_s) if backoff_s > 0 else None
     error_summary = _summarize_error(stderr, stdout, rc)
     state.update({
         "consecutive_failures": failures,
+        "recent_restarts": recent_restarts,
         "last_attempt_at": finished_iso,
         "last_attempt_epoch": finished,
         "last_outcome": "restart_failed",
+        "last_outcome_at": finished_iso,
         "last_error": error_summary,
         "next_eligible_epoch": next_epoch,
         "next_eligible_at": _iso(next_epoch) if next_epoch is not None else None,
@@ -584,6 +794,19 @@ def _perform_check(
     return 1
 
 
+def _open_lock_file(lock_file: Path) -> Any:
+    if WIN32:
+        return lock_file.open("a+b")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_file, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "r+b")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     if args.channel is not None and args.provider != "codex":
         args.parser.error("--channel is only for root Codex: add --provider codex")
@@ -596,6 +819,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"ccdm: {error}", file=sys.stderr, flush=True)
         return 2
 
+    dir_blockers = _state_dir_blockers(state_dir, require_private=False)
+    if dir_blockers:
+        print(f"ccdm: {dir_blockers[0]}", file=sys.stderr, flush=True)
+        return 2
+
     root = _launch.repo_root()
 
     if args.dry_run or _is_disabled(state_dir):
@@ -604,17 +832,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
             state_dir=state_dir,
             provider=args.provider,
             channel=args.channel,
+            grace_period=args.grace_period,
             cooldown=args.cooldown,
             max_backoff=args.max_backoff,
             dry_run=args.dry_run,
+            verbose=args.verbose,
             as_json=args.json,
         )
 
-    private_fs.ensure_private_dir(state_dir)
-    lock_file = _lock_path(state_dir)
-    with lock_file.open("a+b") as handle:
-        if not WIN32:
-            os.chmod(lock_file, 0o600)
+    try:
+        private_fs.ensure_private_dir(state_dir)
+        handle = _open_lock_file(_lock_path(state_dir))
+    except OSError as error:
+        print(f"ccdm: unable to prepare root-watchdog state directory: {error}", file=sys.stderr, flush=True)
+        return 2
+
+    with handle:
         if not filelock.try_lock(handle):
             now_iso = _iso(_now_epoch())
             payload = {
@@ -632,9 +865,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 state_dir=state_dir,
                 provider=args.provider,
                 channel=args.channel,
+                grace_period=args.grace_period,
                 cooldown=args.cooldown,
                 max_backoff=args.max_backoff,
                 dry_run=False,
+                verbose=args.verbose,
                 as_json=args.json,
             )
         finally:
@@ -648,23 +883,30 @@ def _status_payload(root: Path, state_dir: Path) -> Dict[str, Any]:
     probe = _probe_router(root)
     state = _load_state(state_dir)
     now = _now_epoch()
-    next_eligible = state.get("next_eligible_epoch")
-    cooling_down = isinstance(next_eligible, (int, float)) and now < float(next_eligible)
+    disabled = _is_disabled(state_dir)
+    next_eligible = _active_next_eligible(state, now, _MAX_SECONDS)
+    recent_restarts = [
+        ts for ts in _safe_epoch_list(state.get("recent_restarts"))
+        if ts <= now and (now - ts) <= _FLAP_WINDOW_S
+    ]
     return {
-        "enabled": not _is_disabled(state_dir),
-        "disabled": _is_disabled(state_dir),
+        "enabled": not disabled,
+        "disabled": disabled,
         "state_dir": str(state_dir),
         "router_reachable": probe["router_reachable"],
         "gateway": probe["gateway"],
         "gateway_ready": probe["gateway_ready"],
         "root_connected": probe["root_connected"],
-        "consecutive_failures": int(state.get("consecutive_failures") or 0),
-        "cooling_down": cooling_down,
+        "consecutive_failures": _safe_non_negative_int(state.get("consecutive_failures")),
+        "recent_restarts_count": len(recent_restarts),
+        "cooling_down": next_eligible is not None,
+        "disconnected_since_at": state.get("disconnected_since_at"),
         "last_attempt_at": state.get("last_attempt_at"),
         "last_restart_at": state.get("last_restart_at"),
         "last_outcome": state.get("last_outcome"),
+        "last_outcome_at": state.get("last_outcome_at") or state.get("last_attempt_at"),
         "last_error": state.get("last_error"),
-        "next_eligible_at": state.get("next_eligible_at"),
+        "next_eligible_at": _iso(next_eligible) if next_eligible is not None else None,
         "provider": state.get("provider"),
         "channel": state.get("channel"),
     }
@@ -675,6 +917,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         state_dir = _state_dir(args.state_dir)
     except ValueError as error:
         print(f"ccdm: {error}", file=sys.stderr, flush=True)
+        return 2
+    dir_blockers = _state_dir_blockers(state_dir, require_private=False)
+    if dir_blockers:
+        print(f"ccdm: {dir_blockers[0]}", file=sys.stderr, flush=True)
         return 2
     payload = _status_payload(_launch.repo_root(), state_dir)
     if args.json:
@@ -690,8 +936,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"router: {router_text}")
         print(f"root: {root_text}")
         print(f"consecutive_failures: {payload['consecutive_failures']}")
+        if payload["disconnected_since_at"]:
+            print(f"disconnected_since_at: {payload['disconnected_since_at']}")
         if payload["last_outcome"]:
-            print(f"last_outcome: {payload['last_outcome']} (at {payload['last_attempt_at'] or 'unknown'})")
+            print(f"last_outcome: {payload['last_outcome']} (at {payload['last_outcome_at'] or 'unknown'})")
         if payload["last_restart_at"]:
             print(f"last_restart_at: {payload['last_restart_at']}")
         if payload["cooling_down"] and payload["next_eligible_at"]:
@@ -707,8 +955,16 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     except ValueError as error:
         print(f"ccdm: {error}", file=sys.stderr, flush=True)
         return 2
-    private_fs.ensure_private_dir(state_dir)
-    private_fs.write_private(_disabled_path(state_dir), "")
+    dir_blockers = _state_dir_blockers(state_dir, require_private=False)
+    if dir_blockers:
+        print(f"ccdm: {dir_blockers[0]}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        private_fs.ensure_private_dir(state_dir)
+        private_fs.write_private(_disabled_path(state_dir), "")
+    except OSError as error:
+        print(f"ccdm: unable to disable root-watchdog: {error}", file=sys.stderr, flush=True)
+        return 2
     payload = _status_payload(_launch.repo_root(), state_dir)
     _emit(payload, args.json, f"root-watchdog disabled (marker: {_disabled_path(state_dir)})")
     return 0
@@ -720,15 +976,15 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     except ValueError as error:
         print(f"ccdm: {error}", file=sys.stderr, flush=True)
         return 2
-    if state_dir.exists():
-        if state_dir.is_symlink() or not state_dir.is_dir():
-            print(f"ccdm: root-watchdog state path is not a directory: {state_dir}", file=sys.stderr, flush=True)
-            return 2
-        if not private_fs.is_private(state_dir):
-            hint = private_fs.fix_hint(state_dir, "expected mode 0700")
-            print(f"ccdm: root-watchdog state directory is not private ({hint})", file=sys.stderr, flush=True)
-            return 2
-    _disabled_path(state_dir).unlink(missing_ok=True)
+    dir_blockers = _state_dir_blockers(state_dir, require_private=True)
+    if dir_blockers:
+        print(f"ccdm: {dir_blockers[0]}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        _disabled_path(state_dir).unlink(missing_ok=True)
+    except OSError as error:
+        print(f"ccdm: unable to enable root-watchdog: {error}", file=sys.stderr, flush=True)
+        return 2
     payload = _status_payload(_launch.repo_root(), state_dir)
     _emit(payload, args.json, "root-watchdog enabled")
     return 0
@@ -775,7 +1031,8 @@ def register(subparsers: Any) -> None:
         help="monitor root_agent via the Router and restart it if disconnected",
         description=(
             "Watchdog for the root agent. Checks Router status and invokes "
-            "`scripts/ccdm restart-root` when the Router gateway is ready but no root session is connected."
+            "`scripts/ccdm restart-root` when the Router gateway is ready and no root session "
+            "has been connected past the grace period."
         ),
     )
     verbs = parser.add_subparsers(title="commands", metavar="<command>", dest="root_watchdog_command", required=True)
@@ -783,12 +1040,15 @@ def register(subparsers: Any) -> None:
     check = verbs.add_parser("check", help="check whether root is connected and restart it if missing")
     check.add_argument("--provider", choices=("claude", "codex"), default="claude", help="root provider to launch (default: claude)")
     check.add_argument("--channel", default=None, help="root Codex channel id (only valid with --provider codex)")
+    check.add_argument("--grace-period", type=_non_negative_seconds, default=_DEFAULT_GRACE_PERIOD_S,
+                       help=f"seconds root must remain disconnected before restarting (default: {_DEFAULT_GRACE_PERIOD_S})")
     check.add_argument("--cooldown", type=_non_negative_seconds, default=_DEFAULT_COOLDOWN_S,
                        help=f"minimum seconds between restart attempts (default: {_DEFAULT_COOLDOWN_S})")
     check.add_argument("--max-backoff", type=_non_negative_seconds, default=_DEFAULT_MAX_BACKOFF_S,
-                       help=f"maximum backoff seconds after repeated failures (default: {_DEFAULT_MAX_BACKOFF_S})")
+                       help=f"maximum backoff seconds after repeated failures or flapping (default: {_DEFAULT_MAX_BACKOFF_S})")
     check.add_argument("--state-dir", default=None, help="override the private watchdog state directory")
     check.add_argument("--dry-run", action="store_true", help="report what would happen without restarting or writing state")
+    check.add_argument("--verbose", action="store_true", help="log steady-state connected/disabled ticks in text mode")
     check.add_argument("--json", action="store_true", help="print machine-readable JSON output")
     check.set_defaults(func=_cmd_check, parser=check)
 

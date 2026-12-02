@@ -1116,23 +1116,25 @@ Replace `/path/to/ccdm` and `/Users/YOU` with your own paths. To unload: `launch
 Because the boot LaunchAgent only starts root once at login, a mid-session tmux crash or OOM leaves root offline until restarted. To recover root automatically whenever the Router is healthy and ready, install the opt-in `com.ccdm.root-watchdog` LaunchAgent:
 
 ```bash
-# Claude root (default): checks every 60 s, 120 s cooldown, up to 1800 s failure backoff
+# Claude root (default): checks every 60 s, 90 s grace period, 120 s cooldown, up to 1800 s backoff
 scripts/install-root-watchdog.sh
 
-# Codex root (carries ROOT_CODEX_HOME when set to an absolute path):
+# Codex root (carries ROOT_CODEX_HOME and ROOT_CODEX_WS_PORT when set; promotes ROOT_CODEX_CHANNEL_ID):
 ROOT_CODEX_HOME="$HOME/.codex-root" scripts/install-root-watchdog.sh --provider codex --channel <root_channel_id>
 ```
 
 Manage it on macOS and Windows with `scripts/ccdm root-watchdog`:
 
 ```bash
-scripts/ccdm root-watchdog status    # enabled/disabled, Router status, root connection, backoff
+scripts/ccdm root-watchdog status    # enabled/disabled, Router status, root connection, grace & backoff
 scripts/ccdm root-watchdog disable   # pause auto-restarts while you keep root stopped
 scripts/ccdm root-watchdog enable    # resume auto-restarts
 scripts/ccdm root-watchdog check --dry-run
 ```
 
-The watchdog holds a single-instance lock, never restarts root while the Router is down or not ready, resets exponential failure backoff once root reconnects, and writes no Discord tokens or API keys into its LaunchAgent plist.
+To remove the macOS LaunchAgent completely: `launchctl unload ~/Library/LaunchAgents/com.ccdm.root-watchdog.plist && rm -f ~/Library/LaunchAgents/com.ccdm.root-watchdog.plist`.
+
+The watchdog holds a single-instance lock, waits out a grace period (default 90 s) so a reconnecting or booting root is never disrupted, never restarts root while the Router is down or not ready, applies exponential backoff to both restart failures and flapping roots (reset once root stays connected), always launches the provider configured at install time, and writes no Discord tokens or API keys into its LaunchAgent plist.
 
 If tmux Continuum or Resurrect also restores sessions at login, add this to `~/.tmux.conf` before the plugin loader:
 

@@ -12,6 +12,8 @@
 <string>check</string>
 <string>--provider</string>
 <string>__PROVIDER__</string>
+<string>--grace-period</string>
+<string>__GRACE_PERIOD_SECONDS__</string>
 <string>--cooldown</string>
 <string>__COOLDOWN_SECONDS__</string>
 <string>--max-backoff</string>

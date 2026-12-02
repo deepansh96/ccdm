@@ -130,9 +130,9 @@ Root restarts itself with `scripts/ccdm restart-root` (root Claude) or `scripts/
 - macOS: `./restart-root-agent.sh` and `./restart-root-codex-agent.sh [<channel_id>]` are shims for the same command.
 - Windows: root Codex is not supported yet, so `--provider codex` is refused.
 
-`scripts/ccdm root-watchdog` (`check`, `status`, `enable`, `disable`, `preflight`) monitors root against `node scripts/router.js status --json` on both OSes: when the Router gateway is `ready` and no `root` session is connected, `check` invokes `scripts/ccdm restart-root` under a single-instance private file lock, respecting a private `disabled` marker, cooldown, and exponential failure backoff in `<state_root>/root-watchdog/state.json` (reset once root reconnects).
+`scripts/ccdm root-watchdog` (`check`, `status`, `enable`, `disable`, `preflight`) monitors root against `node scripts/router.js status --json` on both OSes: when the Router gateway is `ready` and no `root` session has been connected for `--grace-period` (default 90 s), `check` invokes `scripts/ccdm restart-root` under a single-instance private file lock, respecting a private `disabled` marker, cooldown, and exponential failure and flap backoff in `<state_root>/root-watchdog/state.json` (reset once root stays connected).
 
-- macOS: `scripts/install-root-watchdog.sh [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]` validates with read-only preflight and installs the secret-free `com.ccdm.root-watchdog` LaunchAgent (`StartInterval` default 60 s) with rollback on failed `launchctl load`.
+- macOS: `scripts/install-root-watchdog.sh [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--grace-period <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]` validates with read-only preflight and installs the secret-free `com.ccdm.root-watchdog` LaunchAgent (`StartInterval` default 60 s) with rollback on failed `launchctl load`.
 - Windows: pending (#446) — a Task Scheduler wrapper under `scripts/ccdm install-service` is not wired yet; run `scripts/ccdm root-watchdog check` directly or from a user task.
 
 ## Registration

@@ -2,8 +2,8 @@
 set -eu
 
 # Opt-in macOS LaunchAgent for the root agent watchdog. It periodically runs
-# `scripts/ccdm root-watchdog check` to bring root_agent back if it dies while
-# the Router is up and ready.
+# `scripts/ccdm root-watchdog check` to bring root_agent back if it stays
+# disconnected past its grace period while the Router is up and ready.
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 PROJECT_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
@@ -15,17 +15,19 @@ MINIMUM_NODE_MAJOR=22
 PROVIDER=claude
 CHANNEL=""
 INTERVAL=60
+GRACE_PERIOD=90
 COOLDOWN=120
 MAX_BACKOFF=1800
 
 usage() {
-  echo "Usage: $0 [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]"
+  echo "Usage: $0 [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--grace-period <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]"
   echo "Validates the root watchdog configuration, then installs and loads the $LABEL LaunchAgent."
-  echo "  --provider     root provider to launch: claude (default) or codex"
-  echo "  --channel      root Codex channel ID (only valid with --provider codex)"
-  echo "  --interval     check interval in seconds, 15..86400 (default: 60)"
-  echo "  --cooldown     minimum seconds between restart attempts, 0..86400 (default: 120)"
-  echo "  --max-backoff  maximum failure backoff in seconds, 0..86400 (default: 1800)"
+  echo "  --provider      root provider to launch: claude (default) or codex"
+  echo "  --channel       root Codex channel ID (only valid with --provider codex)"
+  echo "  --interval      check interval in seconds, 15..86400 (default: 60)"
+  echo "  --grace-period  seconds root must stay disconnected before restart, 0..86400 (default: 90)"
+  echo "  --cooldown      minimum seconds between restart attempts, 0..86400 (default: 120)"
+  echo "  --max-backoff   maximum failure/flap backoff in seconds, 0..86400 (default: 1800)"
 }
 
 require_value() {
@@ -47,6 +49,12 @@ validate_int_range() {
       exit 2
       ;;
   esac
+  # Reject oversized integers (>5 digits; max allowed is 86400) before POSIX [ -lt ]
+  # comparison so 64-bit overflow cannot bypass range checks.
+  if [ "${#value}" -gt 5 ]; then
+    echo "Error: $name must be an integer between $min and $max: $value" >&2
+    exit 2
+  fi
   if [ "$value" -lt "$min" ] || [ "$value" -gt "$max" ]; then
     echo "Error: $name must be an integer between $min and $max: $value" >&2
     exit 2
@@ -68,6 +76,11 @@ while [ "$#" -gt 0 ]; do
     --interval)
       require_value "$@"
       INTERVAL=$2
+      shift 2
+      ;;
+    --grace-period)
+      require_value "$@"
+      GRACE_PERIOD=$2
       shift 2
       ;;
     --cooldown)
@@ -105,15 +118,30 @@ if [ -n "$CHANNEL" ] && [ "$PROVIDER" != "codex" ]; then
   exit 2
 fi
 
+# When ROOT_CODEX_CHANNEL_ID is set in the shell for a Codex install, promote it
+# to --channel so preflight and the loaded LaunchAgent agree on the channel.
+if [ "$PROVIDER" = "codex" ] && [ -z "$CHANNEL" ] && [ -n "${ROOT_CODEX_CHANNEL_ID:-}" ]; then
+  CHANNEL=$ROOT_CODEX_CHANNEL_ID
+fi
+
 validate_int_range "--interval" "$INTERVAL" 15 86400
+validate_int_range "--grace-period" "$GRACE_PERIOD" 0 86400
 validate_int_range "--cooldown" "$COOLDOWN" 0 86400
 validate_int_range "--max-backoff" "$MAX_BACKOFF" 0 86400
 
-PYTHON_PATH=$(command -v python3 || true)
-if [ -z "$PYTHON_PATH" ]; then
-  echo "Error: python3 is required to install the root watchdog LaunchAgent" >&2
+PYTHON_PATH=${CCDM_PYTHON:-$(command -v python3 || true)}
+case "$PYTHON_PATH" in
+  /*) ;;
+  *)
+    echo "Error: python3 is required to install the root watchdog LaunchAgent; set CCDM_PYTHON to its absolute path" >&2
+    exit 1
+    ;;
+esac
+if [ ! -x "$PYTHON_PATH" ]; then
+  echo "Error: python3 is not executable at $PYTHON_PATH" >&2
   exit 1
 fi
+
 NODE_BIN=${CCDM_ROUTER_NODE:-$(command -v node || true)}
 case "$NODE_BIN" in
   /*) ;;
@@ -127,10 +155,13 @@ if [ ! -x "$NODE_BIN" ] || ! "$NODE_BIN" -e "process.exit(Number(process.version
   exit 1
 fi
 TMUX_PATH=$(command -v tmux || true)
-if [ -z "$TMUX_PATH" ]; then
-  echo "Error: tmux is required to launch root_agent" >&2
-  exit 1
-fi
+case "$TMUX_PATH" in
+  /*) ;;
+  *)
+    echo "Error: tmux is required to launch root_agent" >&2
+    exit 1
+    ;;
+esac
 for required in "$TEMPLATE_PATH" "$CCDM_PATH"; do
   if [ ! -f "$required" ]; then
     echo "Error: required root watchdog file not found: $required" >&2
@@ -153,11 +184,15 @@ done
 
 OPT_STATE_ROOT=${CCDM_STATE_ROOT:-}
 OPT_ROOT_CODEX_HOME=""
+OPT_CODEX_HOME=""
 OPT_CODEX_PATH=""
+OPT_CODEX_WS_PORT=""
 OPT_CLAUDE_CONFIG_DIR=""
 if [ "$PROVIDER" = "codex" ]; then
   OPT_ROOT_CODEX_HOME=${ROOT_CODEX_HOME:-}
+  OPT_CODEX_HOME=${CODEX_HOME:-}
   OPT_CODEX_PATH=${CCDM_CODEX_PATH:-}
+  OPT_CODEX_WS_PORT=${ROOT_CODEX_WS_PORT:-}
 else
   OPT_CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}
 fi
@@ -165,6 +200,7 @@ fi
 for opt_pair in \
   "CCDM_STATE_ROOT:$OPT_STATE_ROOT" \
   "ROOT_CODEX_HOME:$OPT_ROOT_CODEX_HOME" \
+  "CODEX_HOME:$OPT_CODEX_HOME" \
   "CCDM_CODEX_PATH:$OPT_CODEX_PATH" \
   "CLAUDE_CONFIG_DIR:$OPT_CLAUDE_CONFIG_DIR"
 do
@@ -181,14 +217,20 @@ do
   fi
 done
 
+if [ -n "$OPT_CODEX_WS_PORT" ]; then
+  validate_int_range "ROOT_CODEX_WS_PORT" "$OPT_CODEX_WS_PORT" 1 65535
+fi
+
 # Read-only validation before touching the state directory or existing LaunchAgent.
+# Keep stderr separate from stdout so startup warnings never corrupt JSON output,
+# and clear ROOT_CODEX_CHANNEL_ID so preflight validates the exact rendered args.
 preflight_status=0
 if [ -n "$CHANNEL" ]; then
-  preflight_output=$(CCDM_ROUTER_NODE=$NODE_BIN CCDM_ROUTER_STATE_DIR=$ROUTER_STATE_DIR \
-    "$PYTHON_PATH" "$CCDM_PATH" root-watchdog preflight --provider "$PROVIDER" --channel "$CHANNEL" --state-dir "$STATE_DIR" --json 2>&1) || preflight_status=$?
+  preflight_output=$(ROOT_CODEX_CHANNEL_ID="" CCDM_ROUTER_NODE="$NODE_BIN" CCDM_ROUTER_STATE_DIR="$ROUTER_STATE_DIR" \
+    "$PYTHON_PATH" "$CCDM_PATH" root-watchdog preflight --provider "$PROVIDER" --channel "$CHANNEL" --state-dir "$STATE_DIR" --json) || preflight_status=$?
 else
-  preflight_output=$(CCDM_ROUTER_NODE=$NODE_BIN CCDM_ROUTER_STATE_DIR=$ROUTER_STATE_DIR \
-    "$PYTHON_PATH" "$CCDM_PATH" root-watchdog preflight --provider "$PROVIDER" --state-dir "$STATE_DIR" --json 2>&1) || preflight_status=$?
+  preflight_output=$(ROOT_CODEX_CHANNEL_ID="" CCDM_ROUTER_NODE="$NODE_BIN" CCDM_ROUTER_STATE_DIR="$ROUTER_STATE_DIR" \
+    "$PYTHON_PATH" "$CCDM_PATH" root-watchdog preflight --provider "$PROVIDER" --state-dir "$STATE_DIR" --json) || preflight_status=$?
 fi
 
 if [ "$preflight_status" -ne 0 ]; then
@@ -243,8 +285,8 @@ mkdir -p "$PLIST_DIR"
 
 "$PYTHON_PATH" - "$TEMPLATE_PATH" "$CANDIDATE_PATH" "$PYTHON_PATH" "$CCDM_PATH" "$PROJECT_ROOT" \
   "$STATE_DIR" "$NODE_BIN" "$SEARCH_PATH" "$ROUTER_STATE_DIR" "$STDOUT_PATH" "$STDERR_PATH" "$LABEL" \
-  "$PROVIDER" "$CHANNEL" "$INTERVAL" "$COOLDOWN" "$MAX_BACKOFF" \
-  "$OPT_STATE_ROOT" "$OPT_ROOT_CODEX_HOME" "$OPT_CODEX_PATH" "$OPT_CLAUDE_CONFIG_DIR" <<'PY'
+  "$PROVIDER" "$CHANNEL" "$INTERVAL" "$GRACE_PERIOD" "$COOLDOWN" "$MAX_BACKOFF" \
+  "$OPT_STATE_ROOT" "$OPT_ROOT_CODEX_HOME" "$OPT_CODEX_HOME" "$OPT_CODEX_PATH" "$OPT_CODEX_WS_PORT" "$OPT_CLAUDE_CONFIG_DIR" <<'PY'
 import html
 import os
 import plistlib
@@ -267,11 +309,14 @@ from pathlib import Path
     provider,
     channel,
     interval_raw,
+    grace_period_raw,
     cooldown_raw,
     max_backoff_raw,
     opt_state_root,
     opt_root_codex_home,
+    opt_codex_home,
     opt_codex_path,
+    opt_codex_ws_port,
     opt_claude_config_dir,
 ) = sys.argv[1:]
 
@@ -280,6 +325,7 @@ candidate_path = Path(destination_name)
 temporary_path = candidate_path.with_name(f".{candidate_path.name}.{os.getpid()}.tmp")
 
 interval_seconds = int(interval_raw)
+grace_period_seconds = int(grace_period_raw)
 cooldown_seconds = int(cooldown_raw)
 max_backoff_seconds = int(max_backoff_raw)
 
@@ -288,7 +334,7 @@ if channel:
     extra_args.extend(["--channel", channel])
 extra_args_xml = "".join(f"\n<string>{html.escape(arg, quote=True)}</string>" for arg in extra_args)
 
-# Only non-secret path variables may be written into the LaunchAgent plist.
+# Only non-secret path/port variables may be written into the LaunchAgent plist.
 allowed_environment = {
     "CCDM_ROOT_WATCHDOG_STATE_DIR",
     "CCDM_ROUTER_NODE",
@@ -296,17 +342,24 @@ allowed_environment = {
     "PATH",
     "CCDM_STATE_ROOT",
     "ROOT_CODEX_HOME",
+    "CODEX_HOME",
     "CCDM_CODEX_PATH",
+    "ROOT_CODEX_WS_PORT",
     "CLAUDE_CONFIG_DIR",
 }
+non_path_env_keys = {"PATH", "ROOT_CODEX_WS_PORT"}
 
 optional_env = {}
 if opt_state_root:
     optional_env["CCDM_STATE_ROOT"] = opt_state_root
 if opt_root_codex_home:
     optional_env["ROOT_CODEX_HOME"] = opt_root_codex_home
+if opt_codex_home:
+    optional_env["CODEX_HOME"] = opt_codex_home
 if opt_codex_path:
     optional_env["CCDM_CODEX_PATH"] = opt_codex_path
+if opt_codex_ws_port:
+    optional_env["ROOT_CODEX_WS_PORT"] = opt_codex_ws_port
 if opt_claude_config_dir:
     optional_env["CLAUDE_CONFIG_DIR"] = opt_claude_config_dir
 
@@ -327,6 +380,7 @@ values = {
     "__STDERR_PATH__": stderr_path,
     "__PROVIDER__": provider,
     "__INTERVAL_SECONDS__": str(interval_seconds),
+    "__GRACE_PERIOD_SECONDS__": str(grace_period_seconds),
     "__COOLDOWN_SECONDS__": str(cooldown_seconds),
     "__MAX_BACKOFF_SECONDS__": str(max_backoff_seconds),
 }
@@ -342,6 +396,14 @@ def invalid(message):
 
 
 try:
+    if not (15 <= interval_seconds <= 86400):
+        invalid("StartInterval is out of range")
+    for name, sec in (("grace-period", grace_period_seconds), ("cooldown", cooldown_seconds), ("max-backoff", max_backoff_seconds)):
+        if not (0 <= sec <= 86400):
+            invalid(f"{name} is out of range")
+    if not os.path.isabs(python_path) or not os.path.isabs(ccdm_path):
+        invalid("ProgramArguments executable and script paths must be absolute")
+
     rendered = template_path.read_text(encoding="utf-8")
     for marker, value in values.items():
         rendered = rendered.replace(marker, html.escape(value, quote=True))
@@ -358,6 +420,8 @@ try:
         "check",
         "--provider",
         provider,
+        "--grace-period",
+        str(grace_period_seconds),
         "--cooldown",
         str(cooldown_seconds),
         "--max-backoff",
@@ -386,7 +450,7 @@ try:
     for env_key, env_val in expected_env.items():
         if environment.get(env_key) != env_val:
             invalid(f"EnvironmentVariables[{env_key}] does not match the resolved value")
-        if env_key != "PATH" and not os.path.isabs(env_val):
+        if env_key not in non_path_env_keys and not os.path.isabs(env_val):
             invalid(f"EnvironmentVariables[{env_key}] must be an absolute path")
     for key in ("StandardOutPath", "StandardErrorPath", "WorkingDirectory"):
         if not isinstance(parsed.get(key), str) or not os.path.isabs(parsed[key]):
@@ -405,15 +469,26 @@ PY
 # Watchdog state and logs are private; launchd appends to the prepared logs.
 if ! "$PYTHON_PATH" - "$STATE_DIR" "$STDOUT_PATH" "$STDERR_PATH" <<'PY'
 import os
+import stat
 import sys
 from pathlib import Path
 
 state_dir = Path(sys.argv[1])
+try:
+    info = os.lstat(state_dir)
+except FileNotFoundError:
+    info = None
+if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)):
+    raise SystemExit("state_dir must be a real directory, not a symlink or file")
 state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(state_dir, 0o700)
+flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
 for name in sys.argv[2:]:
-    os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
-    os.chmod(name, 0o600)
+    fd = os.open(name, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
 PY
 then
   echo "Error: unable to prepare the private root watchdog state directory" >&2
@@ -518,7 +593,7 @@ fi
 echo "LaunchAgent '$LABEL' loaded"
 echo "LaunchAgent state: ${launch_state:-loaded}"
 echo "Root watchdog provider: $PROVIDER"
-echo "Root watchdog interval: ${INTERVAL}s (cooldown: ${COOLDOWN}s, max backoff: ${MAX_BACKOFF}s)"
+echo "Root watchdog interval: ${INTERVAL}s (grace: ${GRACE_PERIOD}s, cooldown: ${COOLDOWN}s, max backoff: ${MAX_BACKOFF}s)"
 echo "Root watchdog state directory: $STATE_DIR"
 echo "Standard output log: $STDOUT_PATH"
 echo "Standard error log: $STDERR_PATH"
@@ -526,7 +601,11 @@ printf '%s\n' "$preflight_output" | "$PYTHON_PATH" -c '
 import json
 import sys
 
-if json.loads(sys.stdin.read()).get("disabled"):
+try:
+    disabled = bool(json.loads(sys.stdin.read()).get("disabled"))
+except (ValueError, AttributeError):
+    disabled = False
+if disabled:
     print("The root watchdog is disabled: periodic checks will skip restarts until you run "
           "scripts/ccdm root-watchdog enable.")
 else:
