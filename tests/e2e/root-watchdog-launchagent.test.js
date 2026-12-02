@@ -5,7 +5,7 @@ import path from "node:path";
 import nodeTest from "node:test";
 
 import { startFakeCodexServer } from "./support/bridge.js";
-import { PYTHON, assertPrivate, suiteTest } from "./support/platform.js";
+import { PYTHON, assertPosixMode, assertPrivate, suiteTest } from "./support/platform.js";
 import {
   createRouterWorkspace,
   routerEnv,
@@ -211,7 +211,7 @@ test("a failing preflight, symlinked state dir, or invalid options refuse instal
     }
   }
   // Verify the symlink target directory mode was never mutated by check/disable.
-  assert.equal(fs.statSync(targetDir).mode & 0o777, 0o755);
+  assertPosixMode(targetDir, 0o755);
 
   // Read-only 0500 state dir fails preflight (mode must be 0700).
   const roDir = path.join(workspace.tmpDir, "ro-state");
