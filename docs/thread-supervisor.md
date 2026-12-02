@@ -42,7 +42,7 @@ The session starts on the first owner or guest message, or at once when a first 
 3. Every message sent during boot is delivered exactly once, in the first prompt, together with the starter. The starter goes only into a conversation's first boot; a resume does not repeat it.
 4. 👀 is removed when the session is live. A failed start posts a one-line reason and is not retried automatically; the next eligible message retries.
 
-A stop that arrives while the launcher still runs (an archive, a delete, `/restart`, `/clear`, `/close`, an applied `/config`, a project change, or an operator stop) waits for the launcher to exit, so it never races the launch.
+A stop that arrives while the launcher still runs (an archive, a delete, `/restart`, `/clear`, `/close`, `/park`, an applied `/config`, a project change, or an operator stop) waits for the launcher to exit, so it never races the launch.
 
 Accounts are aliases only. Claude aliases live in the registry's `claude_accounts` map (alias → home), Codex aliases in `codex_accounts`, and Gemini aliases in `gemini_accounts` (alias → the home agy runs under as `HOME`, which holds that Google sign-in; without `--account` a Gemini thread uses the project's `gemini_account`, else the user's own home). A Discord message can name an alias, never a path. An unknown alias, or a Gemini account home that is missing, fails the start.
 
@@ -51,6 +51,7 @@ Accounts are aliases only. Claude aliases live in the registry's `claude_account
 | Command | Who | Effect |
 |---|---|---|
 | `/close` | owner | Posts the acknowledgement, archives the thread as root, stops the session, and makes it a **Closed Conversation** (`closed/close-command`). |
+| `/park` | owner | Posts the acknowledgement, stops the session, and closes this thread's reminders without archiving it. Leaves the row `stopped/operator` so the thread stays unarchived until `/close` and resumes the same conversation on the next message. |
 | `/restart` | owner or guest | Relaunches the session with `--resume` into the same conversation. |
 | `/clear` | owner or guest | Relaunches the session as a fresh conversation. |
 | `/config` | owner | With no arguments, shows provider, account, model and effort. `model=` and `effort=` save and restart with resume. `provider=` and `account=` warn that the next conversation starts fresh, and apply only after the owner's ✅ on that warning. A `provider=` that changes the provider also clears the thread's account, model and effort overrides the same `/config` does not set, since they belong to the old provider. |
@@ -122,7 +123,7 @@ Each thread is its own Conversation Reminder conversation, keyed `(project, conv
 
 - **Reminders:** root posts 👀 into the thread on the usual 1h → 24h backoff, behind the 5 s gate.
 - **Acknowledgment:** the owner's reply acknowledges only that thread. Guests never acknowledge.
-- **Close:** `/close` closes only that thread's reminders. The next owner message reopens them.
+- **Close:** `/close` and `/park` close only that thread's reminders. The next owner message reopens them.
 - **Archived threads:** a reminder posted into a thread that is still archived (say, while the supervisor was down) reopens the thread without starting a session.
 - **Resets:** a provider or account switch resets tracking. A delete drops the state.
 - **Agent Messages:** an Agent Message never acknowledges, reopens, or arms a thread's reminders. Replies posted during an agent-started turn record no adapter receipts until owner input joins the turn, and history discovery classifies `-# ⇄ Agent ` records as `other`.
@@ -145,9 +146,9 @@ The worker writes a fresh `keys/.supervisor.key` in the Router state on each sta
 - **Inspect** with `scripts/thread-supervisor.py status`. It shows the worker, the caps (and any invalid value) and every bound thread with its state.
 - **Disable / enable** with `scripts/thread-supervisor.py disable` and `enable`. While disabled, the supervised worker exits and launchd does not relaunch it. `enable` only clears the disabled marker; it does not start the worker. Rerun `scripts/install-thread-supervisor.sh` afterwards to relaunch the LaunchAgent.
 - **Debug in the foreground** with `scripts/thread-supervisor.py disable`, then `scripts/thread-supervisor.py run`. A second worker exits with status 2 while the lock is held.
-- **Operate threads** with the operator's thread command: `list [<project>]` prints each bound thread, and `stop|restart|close [<project>] <name|link|id>` acts on one. `restart` also accepts thread provider/account/model/effort overrides, applies them before starting the session, and starts fresh for a provider or account change. The output and exit codes are the same on both OSes. `scripts/ccdm send-claude-command`, guest access (which acts on the parent project) and `export-discord-range.js` also accept a thread id.
-  - macOS: `scripts/threads.sh list [<project>]` and `scripts/threads.sh stop|restart|close [<project>] <name|link|id> [--provider|--account|--model|--effort <value>]`.
-  - Windows: `scripts/ccdm threads list [<project>]` and `scripts/ccdm threads stop|restart|close [<project>] <name|link|id> [--provider|--account|--model|--effort <value>]`.
+- **Operate threads** with the operator's thread command: `list [<project>]` prints each bound thread, and `stop|park|restart|close [<project>] <name|link|id>` acts on one. `park` stops the session and closes reminders without archiving the thread. `restart` also accepts thread provider/account/model/effort overrides, applies them before starting the session, and starts fresh for a provider or account change. The output and exit codes are the same on both OSes. `scripts/ccdm send-claude-command`, guest access (which acts on the parent project) and `export-discord-range.js` also accept a thread id.
+  - macOS: `scripts/threads.sh list [<project>]` and `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id> [--provider|--account|--model|--effort <value>]`.
+  - Windows: `scripts/ccdm threads list [<project>]` and `scripts/ccdm threads stop|park|restart|close [<project>] <name|link|id> [--provider|--account|--model|--effort <value>]`.
   - macOS: `scripts/send-claude-command.sh` runs `scripts/ccdm send-claude-command`.
 - **Router view:** `node scripts/router.js status` lists each `thread` connection, the supervisor line, and root's missing thread permissions while threads are enabled.
 - **Windows:** the service is the scheduled task `\CCDM\ThreadSupervisor`, which runs the same `run --supervised` worker and restarts it after a failure.

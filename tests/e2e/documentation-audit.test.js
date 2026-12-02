@@ -1102,7 +1102,7 @@ test("every scripts\\ccdm command in the README's Windows section is registered"
   for (const service of ["router", "host", "thread-supervisor", "root-at-logon", "reminders", "usage-poster"]) {
     assert.ok(services.has(service), `scripts/ccdm does not know the service ${service}`);
   }
-  for (const verb of ["list", "create", "stop", "restart", "close"]) {
+  for (const verb of ["list", "create", "stop", "park", "restart", "close"]) {
     assert.ok(nested.get("threads").has(verb), `scripts/ccdm threads has no ${verb}`);
   }
 });

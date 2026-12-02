@@ -373,12 +373,13 @@ This section is the summary. Full details are in [docs/thread-supervisor.md](doc
   - `/restart` resumes the conversation, and `/clear` starts a fresh one.
   - `/compact`, `/pause` and `/unpause` work as in a channel.
   - `/close` (owner) archives the thread, stops its session and closes its reminders.
+  - `/park` (owner) stops the session and closes its reminders without archiving the thread; it stays unarchived and resumes the same conversation on the next message.
 - **Lifecycle:** a thread stays open until `/close` or `scripts/threads.sh close`. Any other archive, Discord's one-week inactivity auto-archive or one by hand, is reverted at once, and an idle session is stopped. Your next message resumes the same conversation. Only the owner's message reopens a closed one.
 - **Status:** root reacts on your message instead of posting. ⏳ means the agent is working on it (only your latest message carries it), ✅ that the turn ended and it is your turn, and ⚠️ that the turn failed or the session crashed. A stop or `/close` takes the ⏳ off; ✅ and ⚠️ stay. 👀 shows while a session boots.
 - **Capacity:** live thread sessions are capped per provider by the registry's `thread_session_caps` (default `{"claude": 6, "codex": 8, "gemini": 4}`). Channel sessions never count. At the cap the longest-idle session (30 minutes without an owner message, no turn running) is paused, or the new thread is queued.
 - **Operate:**
   - `scripts/threads.sh list [<project>]` lists bound threads with their state.
-  - `scripts/threads.sh stop|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation.
+  - `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation.
   - `scripts/stop-session.sh <project> --threads` stops only the thread sessions, and `--all` stops the channel too. A plain `stop-session.sh <project>`, or a channel restart, leaves threads alone.
   - `node scripts/router.js status` lists thread sessions and the supervisor.
 - **Project changes:** deregistering a project, moving its channel, or setting its path to `remote:` closes its threads.
@@ -1336,7 +1337,7 @@ ccdm/
     thread_supervisor/       # Thread Supervisor modules
     install-thread-supervisor.sh # Install the com.ccdm.thread-supervisor LaunchAgent
     start-thread-session.sh  # Start one Thread Conversation (run by the Thread Supervisor)
-    threads.sh               # List, create, stop, restart, or close Thread Conversations
+    threads.sh               # List, create, stop, park, restart, or close Thread Conversations
 
     guest-access.js          # Project-scoped guest invites, grants, revokes, sync, list
     export-discord-range.js  # Operator export of a message range
@@ -1585,6 +1586,7 @@ scripts\ccdm attach root
 scripts\ccdm threads list
 scripts\ccdm threads create <project> <name> --message-file <path>
 scripts\ccdm threads stop <name>
+scripts\ccdm threads park <name>
 scripts\ccdm threads restart <name>
 scripts\ccdm threads close <name>
 ```
