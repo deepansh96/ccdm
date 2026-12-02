@@ -26,7 +26,7 @@ const PREFIX = WIN ? "ccdm threads" : "threads.sh";
 const USAGE = `usage: ${COMMAND} create <project> <name> [--provider claude|codex|gemini] [--account <alias>] ` +
   `[--model <model>] [--effort <effort>] ${WIN ? "[--message-stdin|--message-file <path>]" : "[message…]"}\n` +
   `       ${COMMAND} list [<project>]\n` +
-  `       ${COMMAND} stop|close [<project>] <name|link|id>\n` +
+  `       ${COMMAND} stop|park|close [<project>] <name|link|id>\n` +
   `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort]\n`;
 const THREAD_ID = "1700000000000610001";
 const THREAD_TMUX = `demo_claude-t-${THREAD_ID}`;
@@ -370,14 +370,45 @@ test("threads.sh close by name and by link archives the thread, stops its sessio
   assert.equal((await threadRow(workspace, THREAD_ID)).close_reason, "close-command");
 });
 
+test("threads.sh park by name stops the session without archiving and resumes on the next message", async () => {
+  const workspace = operationsWorkspace();
+  await supervised(workspace);
+  const pid = await liveThread(workspace, THREAD_ID, "fix-login");
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  writeClaudeTranscript(workspace, conversationId);
+
+  const parked = await threadsCli(workspace, "park", "fix-login");
+  assert.equal(parked.exitCode, 0, parked.stderr || parked.stdout);
+  assert.equal(parked.stdout.trim(), `Parked thread 'fix-login' (${THREAD_ID}) in 'demo'`);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "stopped");
+  assert.deepEqual([row.state, row.stop_reason, row.close_reason, row.provider_conversation_id],
+    ["stopped", "operator", null, conversationId]);
+  await waitFor(() => !alive(pid) && tmuxSessions(workspace)[THREAD_TMUX] === undefined, () => "the parked session to end", 15000);
+  assert.deepEqual((discord(workspace).threadPatches ?? []).filter(patch => "archived" in patch.body), []);
+  assert.deepEqual(notices(workspace, THREAD_ID), [{
+    authorization: ROOT_AUTH,
+    content: "Parked this thread; send a message here to resume.",
+  }]);
+
+  // Refuses flags on park.
+  const badFlag = await threadsCli(workspace, "park", "fix-login", "--effort", "high");
+  assert.equal(badFlag.exitCode, 2, badFlag.stdout);
+
+  // Next owner message resumes the same conversation.
+  injectDiscordMessage(workspace, { id: "after-cli-park", channelId: THREAD_ID, content: "back to it", author: OWNER });
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the resumed launch", 15000);
+  await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.equal(resumeArg(launches(workspace, THREAD_ID)[1]), conversationId);
+});
+
 test("every threads.sh subcommand fails clearly when the supervisor is down", async () => {
   const workspace = operationsWorkspace();
   const supervisor = await supervised(workspace);
   await boundThread(workspace, THREAD_ID, "fix-login");
   await assertSupervisorStops(supervisor);
 
-  for (const args of [["list"], ["list", "demo"], ["stop", "fix-login"], ["restart", link(THREAD_ID)],
-    ["close", "demo", THREAD_ID], ["create", "demo", "x"]]) {
+  for (const args of [["list"], ["list", "demo"], ["stop", "fix-login"], ["park", "fix-login"],
+    ["restart", link(THREAD_ID)], ["close", "demo", THREAD_ID], ["create", "demo", "x"]]) {
     const result = await threadsCli(workspace, ...args);
     assert.equal(result.exitCode, 1, `${args.join(" ")}: ${result.stdout}`);
     assert.match(result.stderr, /thread supervisor is not reachable/, args.join(" "));
@@ -423,7 +454,8 @@ test("bad usage exits 2 with the usage text, and every message names threads.sh 
   printed.push(help);
   assert.deepEqual([help.exitCode, help.stdout, help.stderr], [0, USAGE, ""]);
   // The same after a verb: `--help` is not taken for a thread, a project or a name, and nothing is asked.
-  for (const args of [["create", "--help"], ["list", "--help"], ["stop", "--help"], ["restart", "-h"], ["close", "--help"]]) {
+  for (const args of [["create", "--help"], ["list", "--help"], ["stop", "--help"], ["park", "--help"],
+    ["restart", "-h"], ["close", "--help"]]) {
     const verbHelp = await threadsCli(workspace, ...args);
     printed.push(verbHelp);
     assert.deepEqual([verbHelp.exitCode, verbHelp.stdout, verbHelp.stderr], [0, USAGE, ""], args.join(" "));

@@ -112,6 +112,37 @@ test("a thread /close closes only that thread's reminders; an owner archive is r
   await stop();
 });
 
+test("a thread /park closes only that thread's reminders without archiving it, and the next owner message reopens them", async () => {
+  const context = threadReminderWorkspace();
+  const { workspace } = context;
+  const stop = await threadReminders(context);
+  await answeredThread(context, THREAD_A, "thread-a-question");
+  await answeredThread(context, THREAD_B, "thread-b-question");
+  const { provider_conversation_id: conversationId } = await supervisedThread(workspace, THREAD_A);
+  const transcriptDir = path.join(workspace.homeDir, ".claude", "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"));
+  fs.mkdirSync(transcriptDir, { recursive: true });
+  fs.writeFileSync(path.join(transcriptDir, `${conversationId}.jsonl`), "{}\n");
+
+  injectDiscordMessage(workspace, { id: "thread-a-park", channelId: THREAD_A, author: owner, content: "/park" });
+  await threadStatusMatching(context, THREAD_A, row => row.state === "closed");
+  await supervisedThread(workspace, THREAD_A, row => row.state === "stopped" && row.stop_reason === "operator");
+  assert.equal(readState(workspace.stateDir).fixtures.discord.threads[THREAD_A].archived ?? false, false);
+
+  // Past the hour B is reminded; parked A is not.
+  context.setClock(61);
+  await waitFor(() => eyes(workspace, THREAD_B).length === 1, () => "thread B's reminder", 20000);
+  await settle();
+  assert.deepEqual(eyes(workspace, THREAD_A), []);
+
+  // Next owner message in A resumes the session and reopens A's reminders.
+  injectDiscordMessage(workspace, { id: "thread-a-reopen", channelId: THREAD_A, author: owner, content: "back on it" });
+  await waitFor(() => agentReplies(workspace, THREAD_A).length === 2, () => "thread A's resumed reply", 20000);
+  await threadStatusMatching(context, THREAD_A, row => row.state === "awaiting-owner");
+  context.setClock(125);
+  await waitFor(() => eyes(workspace, THREAD_A).length === 1, () => "thread A's reminder after reopen", 20000);
+  await stop();
+});
+
 test("a thread delete drops its reminder state and leaves its siblings and the channel alone", async () => {
   const context = threadReminderWorkspace();
   const { workspace } = context;

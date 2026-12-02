@@ -14,7 +14,7 @@ edges:
     condition: for thread Session Scope, the supervisor's credential boundary, and root's thread permissions
   - target: patterns/operate-conversation-reminders.md
     condition: when a thread's reminders, acknowledgment, or closure look wrong
-last_updated: 2026-11-18
+last_updated: 2026-12-02
 ---
 
 # Operate The Thread Supervisor
@@ -34,9 +34,9 @@ Thread sessions launch on both OSes, and the operator's thread commands run on b
    - Windows: `py -3 scripts\thread-supervisor.py status` shows the same. `scripts/ccdm service-status thread-supervisor` shows the task (`running`, `backoff`, `crashloop`, `disabled`), and its logs are `~/.local/state/ccdm/services/thread-supervisor.log` and `.err`.
    - Both: `node scripts/router.js status` shows the `thread` lines, the `supervisor:` line, `thread_permissions=` per project and `guild permissions (optional):`.
 4. Operate threads.
-   - macOS: `scripts/threads.sh list [<project>]`, `scripts/threads.sh create <project> <name> [flags] [message]`, and `scripts/threads.sh stop|restart|close [<project>] <name|link|id>`.
-   - Windows: `scripts/ccdm threads list [<project>]`, `scripts/ccdm threads create <project> <name> [flags]`, and `scripts/ccdm threads stop|restart|close [<project>] <name|link|id>`. Give `create` its first message on stdin with `--message-stdin`, or from a UTF-8 file with `--message-file <path>`, never as arguments; with neither, the thread is created and its session starts on the first owner or guest message.
-   - Both: the output and exit codes are the same. Exit 2 means nothing was done (bad usage, a bad flag or setting, or a thread nobody can name); exit 1 means no supervisor answered. A `stop`, `restart` or `close` run from inside the thread it names still takes effect, because the supervisor carries it out; the command itself ends with the session and prints nothing.
+   - macOS: `scripts/threads.sh list [<project>]`, `scripts/threads.sh create <project> <name> [flags] [message]`, and `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>`.
+   - Windows: `scripts/ccdm threads list [<project>]`, `scripts/ccdm threads create <project> <name> [flags]`, and `scripts/ccdm threads stop|park|restart|close [<project>] <name|link|id>`. Give `create` its first message on stdin with `--message-stdin`, or from a UTF-8 file with `--message-file <path>`, never as arguments; with neither, the thread is created and its session starts on the first owner or guest message.
+   - Both: the output and exit codes are the same. Exit 2 means nothing was done (bad usage, a bad flag or setting, or a thread nobody can name); exit 1 means no supervisor answered. A `stop`, `park`, `restart` or `close` run from inside the thread it names still takes effect, because the supervisor carries it out; the command itself ends with the session and prints nothing.
 5. To stop a project's thread sessions, run `scripts/ccdm stop-session <project> --threads`; `--all` also stops the channel. A plain `scripts/ccdm stop-session <project>` or "restart <project>" touches the channel only.
 6. Debug in the foreground.
    - macOS: run `scripts/thread-supervisor.py disable`, then `scripts/thread-supervisor.py run`; `enable` clears the disabled marker but starts nothing, so rerun `scripts/install-thread-supervisor.sh` after it to relaunch the LaunchAgent.
