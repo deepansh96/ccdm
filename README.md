@@ -1337,7 +1337,7 @@ ccdm/
     thread_supervisor/       # Thread Supervisor modules
     install-thread-supervisor.sh # Install the com.ccdm.thread-supervisor LaunchAgent
     start-thread-session.sh  # Start one Thread Conversation (run by the Thread Supervisor)
-    threads.sh               # List, create, stop, restart, or close Thread Conversations
+    threads.sh               # List, create, stop, park, restart, or close Thread Conversations
 
     guest-access.js          # Project-scoped guest invites, grants, revokes, sync, list
     export-discord-range.js  # Operator export of a message range
@@ -1586,6 +1586,7 @@ scripts\ccdm attach root
 scripts\ccdm threads list
 scripts\ccdm threads create <project> <name> --message-file <path>
 scripts\ccdm threads stop <name>
+scripts\ccdm threads park <name>
 scripts\ccdm threads restart <name>
 scripts\ccdm threads close <name>
 ```

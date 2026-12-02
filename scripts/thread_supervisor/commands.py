@@ -31,6 +31,7 @@ NO_LIVE_SESSION = "No live session in this thread."
 OWNER_ONLY_CLOSE = "Only the owner can close this thread."
 OWNER_ONLY_PARK = "Only the owner can park this thread."
 OWNER_ONLY_REOPEN = "Only the owner can reopen a closed thread."
+ALREADY_CLOSED_PARK = "This thread is closed. Send a message here to reopen it."
 RESTARTING = "Restarting this thread's session."
 CLEARING = "Starting a fresh conversation in this thread."
 CLOSING = "Closing this thread."
@@ -63,6 +64,15 @@ def on_thread_command(context, event: dict) -> None:
         return model_info.on_thread_model(context, row)
     launching = context.boots.get(thread_id)
     changes_config = command == "config" and str(event.get("args") or "").strip()
+    # Refuse unauthorized owner-only commands immediately so a guest cannot
+    # overwrite an owner's deferred command while a launch is in flight.
+    if not owner:
+        if command == "close":
+            return _notice(context, thread_id, OWNER_ONLY_CLOSE)
+        if command == "park":
+            return _notice(context, thread_id, OWNER_ONLY_PARK)
+        if changes_config:
+            return config.on_thread_config(context, row, owner, event)
     if (command in ("restart", "clear", "close", "park") or changes_config) and launching and not launching.launched:
         launching.deferred = event  # The latest one wins.
         return
@@ -113,6 +123,10 @@ def _park(context, row, owner: bool) -> None:
     thread_id = row["thread_id"]
     if not owner:
         return _notice(context, thread_id, OWNER_ONLY_PARK)
+    if row["state"] == "closed":
+        if row["close_reason"] not in ("deregistered", "project-moved"):
+            _notice(context, thread_id, ALREADY_CLOSED_PARK)
+        return
     _notice(context, thread_id, PARKING)
     lifecycle.stop_session(context, store.thread(context.db, thread_id) or row)
     store.finish_boot(context.db, thread_id, "stopped", "operator")

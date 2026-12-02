@@ -211,7 +211,15 @@ def restart_thread(context, row, flags: dict | None) -> dict:
     return _summary(context, row["thread_id"], restarting=True)
 
 
-THREAD_OPS = {"stop_thread": stop_thread, "park_thread": _as_owner("park"), "close_thread": _as_owner("close")}
+def park_thread(context, row) -> dict:
+    """Run `/park` as the owner, refusing closed threads so CLI park never
+    unarchives a closed thread or resurrects a deregistered/moved one."""
+    if row["state"] == "closed":
+        return _error("invalid", f"thread '{row['name']}' is closed ({row['close_reason'] or 'closed'})")
+    return _as_owner("park")(context, row)
+
+
+THREAD_OPS = {"stop_thread": stop_thread, "park_thread": park_thread, "close_thread": _as_owner("close")}
 
 
 def handle(context, request: dict) -> dict:
@@ -247,12 +255,12 @@ def handle(context, request: dict) -> dict:
 
 def on_control(context, frame: dict) -> None:
     """The worker loop's side: answer one control request, always. A
-    `stop_thread` or `restart_thread` that arrives while the thread's launcher
-    still runs waits for it to exit, as an in-thread command does, so the
-    action never races the launch."""
+    `stop_thread`, `restart_thread`, `park_thread`, or `close_thread` that
+    arrives while the thread's launcher still runs waits for it to exit, as an
+    in-thread command does, so the action never races the launch."""
     request = frame.get("request") or {}
     thread_id = (request.get("thread_id")
-                 if request.get("op") in ("stop_thread", "restart_thread") else None)
+                 if request.get("op") in ("stop_thread", "restart_thread", "park_thread", "close_thread") else None)
     launching = context.boots.get(thread_id) if isinstance(thread_id, str) else None
     if launching and not launching.launched:
         launching.deferred_stops.append(frame)

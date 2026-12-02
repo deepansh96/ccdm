@@ -42,7 +42,7 @@ The session starts on the first owner or guest message, or at once when a first 
 3. Every message sent during boot is delivered exactly once, in the first prompt, together with the starter. The starter goes only into a conversation's first boot; a resume does not repeat it.
 4. 👀 is removed when the session is live. A failed start posts a one-line reason and is not retried automatically; the next eligible message retries.
 
-A stop that arrives while the launcher still runs (an archive, a delete, `/restart`, `/clear`, `/close`, an applied `/config`, a project change, or an operator stop) waits for the launcher to exit, so it never races the launch.
+A stop that arrives while the launcher still runs (an archive, a delete, `/restart`, `/clear`, `/close`, `/park`, an applied `/config`, a project change, or an operator stop) waits for the launcher to exit, so it never races the launch.
 
 Accounts are aliases only. Claude aliases live in the registry's `claude_accounts` map (alias → home), Codex aliases in `codex_accounts`, and Gemini aliases in `gemini_accounts` (alias → the home agy runs under as `HOME`, which holds that Google sign-in; without `--account` a Gemini thread uses the project's `gemini_account`, else the user's own home). A Discord message can name an alias, never a path. An unknown alias, or a Gemini account home that is missing, fails the start.
 

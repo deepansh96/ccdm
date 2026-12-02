@@ -295,6 +295,21 @@ test("the owner's /close takes the ⏳ off before archiving the thread", async (
   assert.deepEqual(marks(workspace).filter(([id]) => id === "close-message-1"), []);
 });
 
+test("the owner's /park mid-turn takes the ⏳ off without archiving the thread and never marks /park", async () => {
+  const workspace = threadWorkspace();
+  await supervised(workspace);
+  await busyThread(workspace);
+
+  threadMessage(workspace, "park-message-1", "/park");
+
+  const row = await threadRow(workspace, current => current.state === "stopped" && current.stop_reason === "operator");
+  await shows(workspace, ["boot-message-1 ✅"]);
+  assert.deepEqual([row.close_reason, row.mark_emoji], [null, null]);
+  assert.equal(discord(workspace).threads[THREAD_ID].archived ?? false, false);
+  // The command itself is never marked.
+  assert.deepEqual(marks(workspace).filter(([id]) => id === "park-message-1"), []);
+});
+
 test("a mark the Router failed to set is retried until Discord shows it", async () => {
   const workspace = threadWorkspace();
   await supervised(workspace);

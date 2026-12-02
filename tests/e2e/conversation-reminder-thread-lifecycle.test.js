@@ -134,13 +134,56 @@ test("a thread /park closes only that thread's reminders without archiving it, a
   await settle();
   assert.deepEqual(eyes(workspace, THREAD_A), []);
 
-  // Next owner message in A resumes the session and reopens A's reminders.
+  // A guest message resumes A's session, but does not reopen A's Conversation Reminders.
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.projects.demo.guest_user_ids = ["guest-1"];
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  await settle(600);
+  injectDiscordMessage(workspace, { id: "thread-a-guest", channelId: THREAD_A,
+    author: { id: "guest-1", username: "Guest" }, content: "guest checking in" });
+  await waitFor(() => agentReplies(workspace, THREAD_A).length === 2, () => "thread A's guest-resumed reply", 20000);
+  await settle();
+  assert.equal((await threadStatus(context, THREAD_A)).state, "closed");
+
+  // Next owner message in A reopens A's reminders.
   injectDiscordMessage(workspace, { id: "thread-a-reopen", channelId: THREAD_A, author: owner, content: "back on it" });
-  await waitFor(() => agentReplies(workspace, THREAD_A).length === 2, () => "thread A's resumed reply", 20000);
+  await waitFor(() => agentReplies(workspace, THREAD_A).length === 3, () => "thread A's owner reply", 20000);
   await threadStatusMatching(context, THREAD_A, row => row.state === "awaiting-owner");
   context.setClock(125);
   await waitFor(() => eyes(workspace, THREAD_A).length === 1, () => "thread A's reminder after reopen", 20000);
   await stop();
+});
+
+test("discovery classifies in-thread /park and root park notice as closed, but not /park mentioning root or in a channel", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const { classify } = require("../../scripts/conversation-reminder-discovery.js");
+  const found = { owner_id: OWNER_ID, bot_app_id: "fixture-bot-user-id", webhook_id: "wh-1" };
+  const isClose = content => content === "/close";
+  const msg = (id, authorId, content, extra = {}) => ({
+    id, timestamp: "2026-12-01T10:00:00.000Z", type: 0, author: { id: authorId }, content, ...extra,
+  });
+
+  // In a thread: owner /park and root bot's park notice both close discovery.
+  assert.equal(classify(msg("1", OWNER_ID, "/park"), found, "fixture-bot-user-id", isClose, true).kind, "owner-close");
+  assert.equal(classify(msg("2", OWNER_ID, "/park later"), found, "fixture-bot-user-id", isClose, true).kind, "owner-close");
+  assert.equal(classify(msg("3", "fixture-bot-user-id", "Parked this thread; send a message here to resume.",
+    { author: { id: "fixture-bot-user-id", bot: true } }), found, "fixture-bot-user-id", isClose, true).kind, "owner-close");
+
+  // Mentioning root routes to root, not /park: classified as owner-command, not owner-close.
+  assert.equal(classify(msg("4", OWNER_ID, "/park <@fixture-bot-user-id>"), found, "fixture-bot-user-id", isClose, true).kind,
+    "owner-command");
+  // A guest or webhook posting the park notice text cannot close reminders.
+  assert.equal(classify(msg("5", "guest-1", "Parked this thread; send a message here to resume."),
+    found, "fixture-bot-user-id", isClose, true).kind, "guest");
+  assert.equal(classify(msg("6", "fixture-bot-user-id", "Parked this thread; send a message here to resume.",
+    { webhook_id: "wh-1", author: { id: "fixture-bot-user-id", bot: true } }), found, "fixture-bot-user-id", isClose, true).kind, "bot");
+
+  // In a project channel (isThread = false): /park is a normal owner message, not a close.
+  assert.equal(classify(msg("7", OWNER_ID, "/park"), found, "fixture-bot-user-id", isClose, false).kind, "owner-message");
+  assert.equal(classify(msg("8", "fixture-bot-user-id", "Parked this thread; send a message here to resume.",
+    { author: { id: "fixture-bot-user-id", bot: true } }), found, "fixture-bot-user-id", isClose, false).kind, "other");
 });
 
 test("a thread delete drops its reminder state and leaves its siblings and the channel alone", async () => {

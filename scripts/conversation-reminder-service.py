@@ -653,7 +653,7 @@ def apply_payload(db: sqlite3.Connection, registry: dict, event: dict, commit_or
         changes.update(state="open-paused", current_interaction_id=None, response_message_id=None,
                        response_at=None, due_at=None)
     elif kind == "conversation_closed":
-        # An owner archive or the thread's /close: only this thread closes.
+        # The thread's /close, /park, or operator close/park: only this thread closes.
         changes.update(state="closed", due_at=None, current_interaction_id=None)
     elif kind == "work_resumed" and current["state"] == "awaiting-owner":
         if event.get("interaction_id") == current["current_interaction_id"]:

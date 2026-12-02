@@ -611,6 +611,13 @@ test("an owner /park stops the session without archiving, keeps it unarchived on
   assert.equal(closed.close_reason, "close-command");
   assert.ok((discord(workspace).threadPatches ?? []).some(patch =>
     patch.threadId === THREAD_ID && patch.body.archived === true));
+
+  // Owner /park on an already-closed thread keeps it closed (does not reopen to guests).
+  threadMessage(workspace, THREAD_ID, "park-on-closed", "/park");
+  await waitFor(() => notices(workspace, THREAD_ID).some(notice => /already|closed/i.test(notice.content)),
+    () => "the closed refusal notice", 15000);
+  const stillClosed = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([stillClosed.state, stillClosed.close_reason], ["closed", "close-command"]);
 });
 
 test("/compact, /pause and /unpause reach only that thread's Claude session and pane", async () => {

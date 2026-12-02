@@ -80,9 +80,13 @@ class Boot:
 
 def drop(context, thread_id: str) -> Boot | None:
     """Forget a thread's boot. Its deferred events and operator stops are
-    replayed, never lost; each stop has a client waiting on its answer."""
+    replayed, never lost; each stop has a client waiting on its answer.
+    A non-live boot also removes the 👀 reaction it placed on its trigger."""
     boot = context.boots.pop(thread_id, None)
     if boot:
+        if not boot.live and boot.trigger_message_id:
+            _react(context, thread_id, boot.trigger_message_id, remove=True)
+            boot.trigger_message_id = None
         events, boot.deferred_events = boot.deferred_events, []
         stops, boot.deferred_stops = boot.deferred_stops, []
         for frame in [*events, *stops]:

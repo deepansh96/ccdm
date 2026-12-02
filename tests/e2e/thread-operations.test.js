@@ -399,6 +399,49 @@ test("threads.sh park by name stops the session without archiving and resumes on
   await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the resumed launch", 15000);
   await threadRow(workspace, THREAD_ID, current => current.state === "live");
   assert.equal(resumeArg(launches(workspace, THREAD_ID)[1]), conversationId);
+
+  // Closing the thread and then running `threads.sh park` refuses with exit 2 without unarchiving.
+  const closed = await threadsCli(workspace, "close", "fix-login");
+  assert.equal(closed.exitCode, 0, closed.stderr || closed.stdout);
+  await threadRow(workspace, THREAD_ID, current => current.state === "closed");
+  const patchesBefore = (discord(workspace).threadPatches ?? []).length;
+  const noticesBefore = notices(workspace, THREAD_ID).length;
+  const parkClosed = await threadsCli(workspace, "park", "fix-login");
+  assert.equal(parkClosed.exitCode, 2, parkClosed.stdout);
+  assert.match(parkClosed.stderr, /closed/i);
+  const stillClosed = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([stillClosed.state, stillClosed.close_reason], ["closed", "close-command"]);
+  assert.equal((discord(workspace).threadPatches ?? []).length, patchesBefore);
+  assert.equal(notices(workspace, THREAD_ID).length, noticesBefore);
+});
+
+test("a threads.sh park during a boot waits for launch exit, is not overwritten by an in-thread command, and removes 👀", async () => {
+  const workspace = operationsWorkspace();
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+  await startThreadSupervisor(workspace, { env: { CCDM_THREAD_BOOT_TIMEOUT_S: "4" } });
+  updateState(workspace.stateDir, state => {
+    state.fixtures.tmux.devChannelPrompt = "never";
+  });
+  await boundThread(workspace, THREAD_ID, "fix-login");
+  injectDiscordMessage(workspace, { id: "boot-park-msg", channelId: THREAD_ID, content: "please fix the parser",
+    author: OWNER });
+  await threadRow(workspace, THREAD_ID, row => row.state === "booting");
+  const eyes = encodeURIComponent("👀");
+  await waitFor(() => (discord(workspace).reactions ?? []).some(reaction =>
+    reaction.messageId === "boot-park-msg" && reaction.emoji === eyes), () => "the boot 👀", 15000);
+
+  const parking = threadsCommand(workspace, ["park", THREAD_ID], { timeoutMs: 90000 });
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  // An in-thread command arriving while the operator park waits must not drop the park.
+  injectDiscordMessage(workspace, { id: "competing-restart", channelId: THREAD_ID, content: "/restart", author: OWNER });
+
+  const parked = await parking;
+  assert.equal(parked.exitCode, 0, parked.stderr || parked.stdout);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "stopped" && current.stop_reason === "operator");
+  assert.deepEqual([row.state, row.stop_reason, row.close_reason], ["stopped", "operator", null]);
+  assert.ok(notices(workspace, THREAD_ID).some(notice => notice.content === "Parked this thread; send a message here to resume."));
+  await waitFor(() => (discord(workspace).reactionDeletes ?? []).some(reaction =>
+    reaction.messageId === "boot-park-msg" && reaction.emoji === eyes), () => "the 👀 removal", 15000);
 });
 
 test("every threads.sh subcommand fails clearly when the supervisor is down", async () => {

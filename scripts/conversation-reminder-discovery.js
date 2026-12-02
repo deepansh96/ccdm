@@ -17,6 +17,7 @@ const COMMAND_OUTPUTS = new Set([
 ]);
 const MANAGEMENT_COMMANDS = new Set(["/compact", "/clear", "/pause", "/unpause", "/restart"]);
 const THREAD_PARK_COMMAND = /^\/park(?:\s|$)/;
+const THREAD_PARK_NOTICE = "Parked this thread; send a message here to resume.";
 const USER_MESSAGE_TYPES = new Set([0, 19]);
 
 function mentions(content, id) {
@@ -36,7 +37,8 @@ function classify(message, found, rootUserId, isClose, isThread = false) {
   if (message.type !== undefined && !USER_MESSAGE_TYPES.has(message.type)) {
     kind = "other";
   } else if (author === found.owner_id) {
-    if (isClose(content, found.bot_app_id, rootUserId) || (isThread && THREAD_PARK_COMMAND.test(content))) kind = "owner-close";
+    if (isClose(content, found.bot_app_id, rootUserId)
+      || (isThread && !mentions(content, rootUserId) && THREAD_PARK_COMMAND.test(content))) kind = "owner-close";
     else if (MANAGEMENT_COMMANDS.has(content) || mentions(content, rootUserId)) kind = "owner-command";
     else if (content || message.attachments?.length) kind = "owner-message";
   } else if (agentReply(message, found)) {
@@ -44,6 +46,8 @@ function classify(message, found, rootUserId, isClose, isThread = false) {
       : COMMAND_OUTPUTS.has(content) ||
         /^\*\*Error:\*\* Failed to (clear|restart|compact|send message to Codex)\b/.test(content)
         ? "command-output" : "bot";
+  } else if (rootUserId && author === String(rootUserId) && !message.webhook_id && isThread && content === THREAD_PARK_NOTICE) {
+    kind = "owner-close";
   } else if (rootUserId && author === String(rootUserId) && isAgentMessageRecord(rawContent)) {
     kind = "other";
   } else if (author && !message.author?.bot) {
