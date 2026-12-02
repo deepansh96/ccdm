@@ -130,6 +130,11 @@ Root restarts itself with `scripts/ccdm restart-root` (root Claude) or `scripts/
 - macOS: `./restart-root-agent.sh` and `./restart-root-codex-agent.sh [<channel_id>]` are shims for the same command.
 - Windows: root Codex is not supported yet, so `--provider codex` is refused.
 
+`scripts/ccdm root-watchdog` (`check`, `status`, `enable`, `disable`, `preflight`) monitors root against `node scripts/router.js status --json` on both OSes: when the Router gateway is `ready` and no `root` session is connected, `check` invokes `scripts/ccdm restart-root` under a single-instance private file lock, respecting a private `disabled` marker, cooldown, and exponential failure backoff in `<state_root>/root-watchdog/state.json` (reset once root reconnects).
+
+- macOS: `scripts/install-root-watchdog.sh [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]` validates with read-only preflight and installs the secret-free `com.ccdm.root-watchdog` LaunchAgent (`StartInterval` default 60 s) with rollback on failed `launchctl load`.
+- Windows: pending (#446) — a Task Scheduler wrapper under `scripts/ccdm install-service` is not wired yet; run `scripts/ccdm root-watchdog check` directly or from a user task.
+
 ## Registration
 
 Registration creates or resolves the channel with root's REST credentials, writes the entry (`path`, `screen_name`, `channel_id`, `type`), runs `node scripts/router.js ensure-webhook <project>`, and starts the session; there is no bot to assign or rename. Deregistration stops the session (`scripts/ccdm stop-session <project> --all`, which also stops its Thread Conversations), runs `node scripts/router.js delete-webhook <project>`, and removes the entry; the Thread Supervisor then sets the project's threads `closed/deregistered`. Both then run `scripts/ccdm reminders assignment-changed --project <project>`, which retires the old reminder generation, deletes its recorded reminders at once (reporting any it cannot delete as inaccessible), and writes a fresh `assignment_generation` for a registered project; see `docs/conversation-reminders.md` and `patterns/register-project.md`.

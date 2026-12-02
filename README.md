@@ -859,6 +859,7 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations) |
 | `./restart-root-agent.sh` | Start or restart root as Claude |
 | `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex |
+| `scripts/ccdm root-watchdog check\|status\|enable\|disable\|preflight` | Monitor root via Router status and auto-restart it if disconnected (macOS and Windows) |
 | `node scripts/router.js status [--json]` | Router health, sessions, webhooks, scope violations, and Agent Messages status |
 | `scripts/ccdm agent-messages allow\|accept\|revoke\|list\|log …` | Manage [Agent Message Grants and Accepts](#agent-messages) and inspect exchange history (macOS and Windows) |
 | `scripts/ccdm peer label\|channel\|add\|remove\|list …` | Manage [Peer Machine](#across-peer-machines) label, Peer Channel and recorded peer bot IDs (macOS and Windows) |
@@ -1110,6 +1111,29 @@ Replace `/path/to/ccdm` and `/Users/YOU` with your own paths. To unload: `launch
 - Project sessions are not started automatically. After a reboot, message root with `start <project>` for each.
 - This LaunchAgent starts a detached tmux session; it does not supervise root afterwards. A successful launchd exit does not prove root is still connected. Check `node scripts/router.js status` for a live root listener when Discord is online but messages get 💤.
 
+### Automatic Root Recovery (Root Watchdog)
+
+Because the boot LaunchAgent only starts root once at login, a mid-session tmux crash or OOM leaves root offline until restarted. To recover root automatically whenever the Router is healthy and ready, install the opt-in `com.ccdm.root-watchdog` LaunchAgent:
+
+```bash
+# Claude root (default): checks every 60 s, 120 s cooldown, up to 1800 s failure backoff
+scripts/install-root-watchdog.sh
+
+# Codex root (carries ROOT_CODEX_HOME when set to an absolute path):
+ROOT_CODEX_HOME="$HOME/.codex-root" scripts/install-root-watchdog.sh --provider codex --channel <root_channel_id>
+```
+
+Manage it on macOS and Windows with `scripts/ccdm root-watchdog`:
+
+```bash
+scripts/ccdm root-watchdog status    # enabled/disabled, Router status, root connection, backoff
+scripts/ccdm root-watchdog disable   # pause auto-restarts while you keep root stopped
+scripts/ccdm root-watchdog enable    # resume auto-restarts
+scripts/ccdm root-watchdog check --dry-run
+```
+
+The watchdog holds a single-instance lock, never restarts root while the Router is down or not ready, resets exponential failure backoff once root reconnects, and writes no Discord tokens or API keys into its LaunchAgent plist.
+
 If tmux Continuum or Resurrect also restores sessions at login, add this to `~/.tmux.conf` before the plugin loader:
 
 ```tmux
@@ -1314,6 +1338,7 @@ ccdm/
     router.js                # The Router daemon and its CLI (serve, status, preflight, webhooks, probe)
     router/                  # Router modules: socket server, client library, ops, webhooks, agent-messages, emergency fallback
     install-router-service.sh # Install the com.ccdm.router LaunchAgent
+    install-root-watchdog.sh # Install the com.ccdm.root-watchdog LaunchAgent
     migrate-to-router.sh     # One-project cutover onto the Router
     retire-pool.sh           # Remove leftover pool bots, state, role, and registry fields
     registry-update.py       # Locked registry writes for shell and Python callers
