@@ -250,3 +250,71 @@ test("discovery treats Agent Message records as other and keeps reminder decisio
   assert.equal(ready.conversations.later.response_at, "2026-09-20T08:05:00Z");
   await stop(workspace, stateDir, worker);
 });
+
+test("discovery classifies all four Peer Machine Agent Message record forms as other (including labels ending in @ mac)", async () => {
+  const workspace = createBridgeWorkspace();
+  const stateDir = await setup(workspace, {
+    unanswered: "ch-unanswered",
+    answered: "ch-answered",
+    closed: "ch-closed",
+  });
+  const rootRecord = (id, timestamp, content) => ({
+    id, timestamp, content, type: 0, attachments: [],
+    author: { id: "fixture-bot-user-id", bot: true },
+  });
+  // All four peer record forms from the PRD:
+  // 1) Request to **beta-win @ win** (Project Identity / webhook)
+  // 2) Reply from **beta-win-codex @ win** (root bot)
+  // 3) Request from **alpha-claude @ mac** (root bot, label ending in " @ mac")
+  // 4) Reply to **alpha-claude @ mac** (Project Identity / webhook, label ending in " @ mac")
+  const peerRequestTo = "-# ⇄ Agent Request to **beta-win @ win** · req-111122223333 · [counterpart](https://discord.com/channels/guild-id/peer-channel/500)\ncheck peer deploy";
+  const peerReplyFrom = "-# ⇄ Agent Reply from **beta-win-codex @ win** · req-111122223333 · [counterpart](https://discord.com/channels/guild-id/beta-win-ch/501)\npeer deploy healthy";
+  const peerRequestFrom = "-# ⇄ Agent Request from **alpha-claude @ mac** · req-444455556666 · [counterpart](https://discord.com/channels/guild-id/alpha-ch/600)\nplease verify migration";
+  const peerReplyTo = "-# ⇄ Agent Reply to **alpha-claude › fix-login @ mac** · req-444455556666 · [counterpart](https://discord.com/channels/guild-id/peer-channel/601)\nmigration verified";
+
+  seedHistory(workspace, {
+    "ch-unanswered": [
+      message("1105", "2026-09-20T08:08:00Z", "hook-unanswered", peerReplyTo),
+      rootRecord("1104", "2026-09-20T08:07:00Z", peerRequestFrom),
+      rootRecord("1103", "2026-09-20T08:06:00Z", peerReplyFrom),
+      message("1102", "2026-09-20T08:05:00Z", "hook-unanswered", peerRequestTo),
+      message("1101", "2026-09-20T08:00:00Z", "owner", "Please inspect the peer deploy"),
+    ],
+    "ch-answered": [
+      message("2106", "2026-09-20T08:13:00Z", "hook-answered", peerReplyTo),
+      rootRecord("2105", "2026-09-20T08:12:00Z", peerRequestFrom),
+      rootRecord("2104", "2026-09-20T08:11:00Z", peerReplyFrom),
+      message("2103", "2026-09-20T08:10:00Z", "hook-answered", peerRequestTo),
+      message("2102", "2026-09-20T08:05:00Z", "hook-answered", "Peer deploy looks good."),
+      message("2101", "2026-09-20T08:00:00Z", "owner", "How is the peer deploy?"),
+    ],
+    "ch-closed": [
+      message("3107", "2026-09-20T08:13:00Z", "hook-closed", peerReplyTo),
+      rootRecord("3106", "2026-09-20T08:12:00Z", peerRequestFrom),
+      rootRecord("3105", "2026-09-20T08:11:00Z", peerReplyFrom),
+      message("3104", "2026-09-20T08:10:00Z", "hook-closed", peerRequestTo),
+      message("3103", "2026-09-20T08:06:00Z", "owner", "/close"),
+      message("3102", "2026-09-20T08:05:00Z", "hook-closed", "All set."),
+      message("3101", "2026-09-20T08:00:00Z", "owner", "Wrap it up"),
+    ],
+  });
+
+  await command(workspace, stateDir, "discover");
+  const worker = startWorker(workspace, stateDir, "2026-09-20T08:30:00Z");
+  const ready = await waitForStatus(workspace, stateDir, current =>
+    ["unanswered", "answered", "closed"].every(name =>
+      current.conversations[name]?.reconciliation_status === "ready"));
+
+  assert.equal(ready.conversations.unanswered.state, "open-paused");
+  assert.equal(ready.conversations.unanswered.discovery.basis, "no-answer-after-reply");
+  assert.equal(ready.conversations.unanswered.response_message_id, null);
+
+  assert.equal(ready.conversations.answered.state, "awaiting-owner");
+  assert.equal(ready.conversations.answered.response_message_id, "2102");
+  assert.equal(ready.conversations.answered.response_at, "2026-09-20T08:05:00Z");
+  assert.equal(ready.conversations.answered.due_at, "2026-09-20T09:05:00Z");
+
+  assert.equal(ready.conversations.closed.state, "closed");
+  assert.equal(ready.conversations.closed.discovery.basis, "closed-in-history");
+  await stop(workspace, stateDir, worker);
+});

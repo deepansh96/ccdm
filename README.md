@@ -491,19 +491,95 @@ The Router can refuse `agent_request`, `agent_reply` and `agent_targets` with th
 | `invalid_args` | `agent_request`, `agent_reply` | Missing or empty required field (`target`, `request_id`, `text`, `idempotency_key`), or `timeout_minutes` is not a positive integer | Nothing |
 | `forbidden` | `agent_request`, `agent_reply`, `agent_targets` | Called by a connection whose role is not `project` or `thread` (for example `root`, `observer`, `supervisor` or `status`) | Nothing |
 | `ledger_unavailable` | `agent_request`, `agent_reply` | The Router's ledger could not be read at startup or appended to | Nothing |
-| `not_granted` | `agent_request` | Sender is `remote:`, or target resolves to `root`, a `remote:` project, an unregistered project, an unresolved link, or a project not in the sender's `agent_message_targets` | Nothing |
-| `unknown_target` | `agent_request` | Inside a granted project, a thread ID or Discord link is not a public thread under that project's channel, or no live thread matches `project/<thread name>` | Nothing |
-| `ambiguous_target` | `agent_request` | Inside a granted project, two or more live threads share the requested `<thread name>` | Nothing |
-| `text_too_long` | `agent_request`, `agent_reply` | `text` exceeds `agent_message_limits.max_characters` (default `4000`) | Nothing |
+| `not_granted` | `agent_request` | Sender is `remote:`, or target resolves to `root`, a `remote:` project, an unregistered project, an unresolved link, an unknown or own peer label, or a project not in the sender's `agent_message_targets` | Nothing |
+| `not_accepted` | `agent_request` (peer) | Receiving Peer Machine has no matching `agent_message_accepts` entry (`<from_machine>:<from_project>`) for the local target project, or the target project is unknown or `remote:` on that machine | 🚫 on Peer Channel part 1; ⚠️ and failure notice on sender; nothing in target |
+| `unknown_target` | `agent_request` | Inside a granted (and, for a peer, accepted) project, a thread ID or Discord link is not a public thread under that project's channel, or no live thread matches `<project>/<thread name>`; on the sending machine, a peer thread name that is empty, contains control characters or is longer than 100 characters is refused at once | Nothing locally or on an immediate peer thread-name refusal (otherwise ❓ on Peer Channel part 1; ⚠️ and failure notice on sender) |
+| `ambiguous_target` | `agent_request` | Inside a granted (and, for a peer, accepted) project, two or more live threads share the requested `<thread name>` | Nothing locally (🔀 on Peer Channel part 1; ⚠️ and failure notice on sender) |
+| `text_too_long` | `agent_request`, `agent_reply` | `text` exceeds `agent_message_limits.max_characters` (default `4000`) | Nothing locally (📏 on Peer Channel part 1 if over the receiver's limit) |
 | `request_rate_exceeded` | `agent_request` | Sending project reached `agent_message_limits.requests_per_hour` (default `20`) in the sliding hour | Nothing |
 | `open_requests_exceeded` | `agent_request` | Sending conversation reached `agent_message_limits.open_requests` (default `5`) unanswered, unexpired requests | Nothing |
-| `depth_exceeded` | `agent_request` | Request chain depth would exceed `agent_message_limits.depth` (default `3`) | Nothing |
-| `target_closed` | `agent_request` | Target thread is archived in Discord (even if a listener is connected) | One sender-side record (`· not delivered: target_closed`) with ⚠️; nothing in target |
-| `target_offline` | `agent_request` | Target conversation has no live listener announcing `agent_messages` | One sender-side record (`· not delivered: target_offline`) with ⚠️; nothing in target |
+| `depth_exceeded` | `agent_request` | Request chain depth would exceed `agent_message_limits.depth` (default `3`) | Nothing locally (🪜 on Peer Channel part 1 if over the receiver's limit) |
+| `target_closed` | `agent_request` | Target thread is archived in Discord (even if a listener is connected) | Locally: one sender-side record (`· not delivered: target_closed`) with ⚠️; peer: 🔒 on Peer Channel part 1, ⚠️ and failure notice on sender; nothing in target |
+| `target_offline` | `agent_request` | Target conversation has no live listener announcing `agent_messages` | Locally: one sender-side record (`· not delivered: target_offline`) with ⚠️; peer: 💤 on Peer Channel part 1, ⚠️ and failure notice on sender; nothing in target |
 | `unknown_request` | `agent_reply` | No exchange has that `request_id`, or it is not addressed to the calling conversation | Nothing |
-| `request_expired` | `agent_reply` | The request's `expires_at` has passed | Nothing (expiry already reacted ⚠️ on the request posts) |
+| `request_expired` | `agent_reply` | The request's `expires_at` has passed (or, for a peer reply, the last part's Discord timestamp landed after the expiry instant) | Nothing locally (expiry already reacted ⚠️; for a late peer reply, ⚠️ on both receiver records) |
 | `already_replied` | `agent_reply` | The request was already answered | Nothing |
-| `request_failed` | `agent_reply` | The request already failed (for example its record could not be posted), or the sender or target project was deregistered or moved channels while open | No reply record (a route-change failure reacts ⚠️ on existing request posts) |
+| `request_failed` | `agent_reply`, `agent_request` (peer) | The request already failed (for example its record could not be posted, Peer Channel write was refused, or a Peer Channel envelope failed integrity checks), or the sender or target project was deregistered or moved channels while open | No reply record (⚠️ on existing request posts and, for peer failures, Peer Channel part 1) |
+
+### Across Peer Machines
+
+Agent Requests and Agent Replies can cross between two **Peer Machines** running separate CCDM stacks in the same Discord server (for example a Mac and a Windows PC; see ADR 0010). The two Routers pass them through one shared private Discord channel, the **Peer Channel**.
+
+- **Trust and isolation:** only the two Routers read the Peer Channel. No session, Conversation Reminder observer or Thread Supervisor ever receives a Peer Channel message or reaction, and owner messages posted there never get 💤. Each Router acts only on type-0, unedited, non-webhook Peer Channel messages whose author is a recorded peer's root bot (`peers.<label>.bot_user_id`), ignoring your own messages, its own posts, other bots and webhooks. Every Peer Channel post uses empty `allowed_mentions`. **Session Scope** stops at the machine: neither bot gains access to the other machine's project channels.
+- **Two-sided permission:** every cross-machine request needs an **Agent Message Grant** (`agent_message_targets`) on the sending machine and an **Agent Message Accept** (`agent_message_accepts`) on the receiving machine. An **Agent Reply** needs neither. Root and `remote:` projects take no part.
+- **Labelled target forms:** address a peer conversation with `<label>:<project>`, `<label>:<project>/<thread id>` or `<label>:<project>/<thread name>`. A target with no label stays local in every case, and a Discord thread link is always local. `list_agent_targets` lists granted peer projects as `<label>:<project> (Peer Machine)` with no live status and no thread list.
+- **Peer conversation labels:** every delivered notification, turn header, record and log line adds ` @ <label>` to the far side — for example `alpha-claude @ mac`, `alpha-claude › fix-login @ mac`, or `beta-win @ win` before the peer replies.
+- **Waiting for a sleeping machine:** `send_agent_request` to a peer target returns its `req-…` ID at once with no liveness check on the sending machine. If the other machine is asleep or off, the request waits in the Peer Channel until its expiry. When the other Router starts or its gateway resumes, it catches up from Peer Channel history in timestamp order (no periodic polling); after a Router start, liveness waits a short settle delay (default 45 s, never past expiry) so reconnecting sessions are not refused as offline. Once the receiving machine is reachable, the local live-session rule applies: no session is started and no Closed Conversation is reopened.
+- **Expiry by Discord timestamps:** a peer request's expiry instant is the Discord timestamp of its part 1 in the Peer Channel plus `timeout_minutes` (default `30`, cap `120`). A peer reply counts when the Discord timestamp of its last part is at or before that expiry instant. Both Routers judge timeliness from those Discord timestamps only, never from local machine clocks. Before expiring an open peer request, the sending Router reads the Peer Channel once for any missed timely reply or peer refusal mark. If the Peer Channel or request part 1 returns 404, the request expires at once with the reason logged; any other read failure (such as 403, 5xx or a network error) retries for up to 10 minutes from the expiry instant (`CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS`, across restarts) so a transient failure never expires a timely reply while no request stays open without end.
+
+#### Peer Channel marks
+
+Everything a receiving Router signals back about a Peer Channel message is a reaction mark on its part 1 (nothing else is posted in the Peer Channel):
+
+| Mark | Meaning | Effect on the sending machine |
+|------|---------|-------------------------------|
+| `📥` | Taken by the receiving Router | Updates peer state from `not seen` to `received` |
+| `🚫` | `not_accepted` | Closes request as failed (⚠️ + failure notice) |
+| `❓` | `unknown_target` | Closes request as failed (⚠️ + failure notice) |
+| `🔀` | `ambiguous_target` | Closes request as failed (⚠️ + failure notice) |
+| `💤` | `target_offline` | Closes request as failed (⚠️ + failure notice) |
+| `🔒` | `target_closed` | Closes request as failed (⚠️ + failure notice) |
+| `📏` | `text_too_long` | Closes request as failed (⚠️ + failure notice) |
+| `🪜` | `depth_exceeded` | Closes request as failed (⚠️ + failure notice) |
+| `⚠️` | `request_failed` | Closes request as failed (⚠️ + failure notice) |
+
+#### Setting up two Peer Machines (operator checklist)
+
+1. **Create and permission the Peer Channel by hand (once).** In Discord, create one private text channel (not a root channel or project channel). Deny `@everyone` **View Channel**, and grant both machines' root bots **View Channel**, **Send Messages**, **Read Message History** and **Add Reactions**. Never create the Peer Channel or PATCH its permissions from a script.
+2. **Configure each machine's label, Peer Channel and peer bot ID** (`label`, `channel`, then `add`; labels match `^[a-z0-9][a-z0-9-]{0,31}$`). Only root manages peer settings; never hand-edit `registry.json`:
+
+   macOS and Linux (for example on `mac`):
+   ```bash
+   scripts/ccdm peer label mac
+   scripts/ccdm peer channel <channel_id>
+   scripts/ccdm peer add win <win_bot_user_id>
+   scripts/ccdm peer list
+   ```
+
+   Windows PowerShell (for example on `win`):
+   ```powershell
+   scripts\ccdm peer label win
+   scripts\ccdm peer channel <channel_id>
+   scripts\ccdm peer add mac <mac_bot_user_id>
+   scripts\ccdm peer list
+   ```
+
+   To remove a peer later (which prints any Grants and Accepts left stale): `scripts/ccdm peer remove <label>` (Windows: `scripts\ccdm peer remove <label>`).
+3. **Permit one direction (Grant on sender, Accept on receiver).** Changes hot-reload in both Routers on the next send with no restart:
+
+   On the sending machine (macOS/Linux):
+   ```bash
+   scripts/ccdm agent-messages allow <from> <label>:<project>
+   ```
+   (Windows: `scripts\ccdm agent-messages allow <from> <label>:<project>`)
+
+   On the receiving machine (Windows):
+   ```powershell
+   scripts\ccdm agent-messages accept <label>:<project> <local_project>
+   ```
+   (macOS/Linux: `scripts/ccdm agent-messages accept <label>:<project> <local_project>`)
+
+   `accept` reminds you that this machine cannot see the other machine's guests. Repeat in the other direction only if you want two-way requests.
+4. **Send, inspect and revoke:**
+   - Have an agent on the sending machine call `send_agent_request` with `<label>:<project>`.
+   - Inspect status with `node scripts/router.js status` (Windows: `node scripts\router.js status`): the `peer:` block shows this machine's label, Peer Channel, peers, last catch-up time, and warns if the Peer Channel is missing, if root is missing any of the four required permissions, or if `@everyone` can view it. Open peer requests include their peer machine and peer state (`not seen` or `received`).
+   - Inspect history with `scripts/ccdm agent-messages log` (Windows: `scripts\ccdm agent-messages log`), which shows far-side peer labels (`<project>-<provider> @ <label>`) and peer state (`not seen`, `received`, or the refusal code).
+   - List Grants and Accepts together with `scripts/ccdm agent-messages list` (Windows: `scripts\ccdm agent-messages list`), which prints Grants as `from -> to` and Accepts as `from => to (accept)`.
+   - Revoke a peer Grant on the sender (`scripts/ccdm agent-messages revoke <from> <label>:<project>`) or a peer Accept on the receiver (`scripts/ccdm agent-messages revoke <label>:<project> <local_project>`); Windows uses `scripts\ccdm agent-messages revoke …`.
+
+#### Rollback note
+
+No peer record is written to `agent-messages.jsonl` until the first cross-machine exchange, so until then an older Router still reads the ledger. After the first cross-machine exchange, an older Router refuses the ledger (`ledger_unavailable`, as it refuses any unknown record type), so a rollback needs the ledger (`agent-messages.jsonl`) moved aside before restarting the older Router.
 
 ## Accounts and homes
 
@@ -744,7 +820,8 @@ Message the root agent in a root channel:
 | `register` / `setup` | Register a project to a channel (asks for channel, path and provider) |
 | `deregister` / `remove` / `unregister` | Stop a project and delete its webhook and registry entry (the channel stays) |
 | `router status` | Show the Router's gateway state, connected sessions and scopes, webhook health, recent scope violations, and Agent Messages ledger, open requests and recent refusals |
-| `allow / revoke / list agent messages` | Manage one-way [Agent Message Grants](#agent-messages) with `scripts/ccdm agent-messages` |
+| `allow / accept / revoke / list agent messages` | Manage one-way [Agent Message Grants and Accepts](#agent-messages) with `scripts/ccdm agent-messages` |
+| `peer` / `setup peer` / `list peers` | Configure this machine's label, Peer Channel and [Peer Machines](#across-peer-machines) with `scripts/ccdm peer` |
 | `probe <project>` | Post a test notice through a project's webhook |
 | `guest invite <project> <user_id>` | Create a project-scoped guest invite |
 | `guest revoke <project> <user_id>` | Remove project guest access |
@@ -782,7 +859,8 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `./restart-root-agent.sh` | Start or restart root as Claude |
 | `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex |
 | `node scripts/router.js status [--json]` | Router health, sessions, webhooks, scope violations, and Agent Messages status |
-| `scripts/ccdm agent-messages allow\|revoke\|list\|log …` | Manage [Agent Message Grants](#agent-messages) and inspect exchange history (macOS and Windows) |
+| `scripts/ccdm agent-messages allow\|accept\|revoke\|list\|log …` | Manage [Agent Message Grants and Accepts](#agent-messages) and inspect exchange history (macOS and Windows) |
+| `scripts/ccdm peer label\|channel\|add\|remove\|list …` | Manage [Peer Machine](#across-peer-machines) label, Peer Channel and recorded peer bot IDs (macOS and Windows) |
 | `scripts/guest-access.js invite\|grant\|revoke\|sync\|list …` | Manage [Project Guests](#project-guests) |
 | `scripts/export-discord-range.js <channel-id\|thread-id\|link\|thread-name> <start-message-id> [end-message-id]` | Export a message range with the root token (operator use) |
 | `npm test` | Run the test suite against local fakes |
@@ -1078,6 +1156,9 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `gemini_accounts` | Alias → the home agy runs under |
 | `thread_session_caps` | Live thread sessions per provider; default `{"claude": 6, "codex": 8, "gemini": 4}`. An invalid value falls back to its default |
 | `agent_message_limits` | Optional [Agent Messages](#agent-messages) caps: positive integers `depth` (3), `requests_per_hour` (20), `open_requests` (5), `max_characters` (4000). Invalid values or unknown keys keep the last good table |
+| `machine` | Optional object holding this machine's Peer Machine `label` (`^[a-z0-9][a-z0-9-]{0,31}$` whenever any peer setting is present; without peer settings a legacy Windows label such as `"Windows"` loads as no peer label until you run `scripts/ccdm peer label <label>`; extra keys such as `id` are preserved). Manage with `scripts/ccdm peer label`, never by hand |
+| `peers` | Optional object keyed by Peer Machine label, each entry holding `bot_user_id` (unique Discord ID, label distinct from `machine.label`; non-empty `peers` requires `machine.label` and `peer_channel_id`; extra keys are preserved). Manage with `scripts/ccdm peer add\|remove\|list`, never by hand |
+| `peer_channel_id` | Optional Discord channel ID of the shared private [Peer Channel](#across-peer-machines) (neither a project channel nor a root channel; requires `machine.label`). Manage with `scripts/ccdm peer channel`, never by hand |
 | `projects` | Object keyed by project name |
 
 **Project keys**
@@ -1090,7 +1171,8 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `channel_id` | The project's Discord channel. One channel per project, never a root channel |
 | `webhook_id` | Written by `ensure-webhook`; required to launch |
 | `guest_user_ids` | Users who may drive this project. `guest_role_id` and `guest_invites` are written beside it by `guest-access.js` |
-| `agent_message_targets` | List of project names this project's conversations may send [Agent Requests](#agent-messages) to (may include itself). Manage with `scripts/ccdm agent-messages allow\|revoke\|list`, never by hand |
+| `agent_message_targets` | List of local project names or peer targets (`<label>:<project>`) this project's conversations may send [Agent Requests](#agent-messages) to (may include itself). Manage with `scripts/ccdm agent-messages allow\|revoke\|list`, never by hand |
+| `agent_message_accepts` | List of peer senders (`<label>:<project>`) permitted to send cross-machine [Agent Requests](#across-peer-machines) to this local project's conversations. Manage with `scripts/ccdm agent-messages accept\|revoke\|list`, never by hand |
 | `pid`, `session_id` | Runtime state written by the launchers and cleared by `stop-session.sh` |
 | `model` | Claude `--model`; also the fallback for `codex_model` and `gemini_model` |
 | `claude_home`, `claude_effort` | Claude home and effort (`low`, `medium`, `high`, `xhigh`, `max`) |
@@ -1115,6 +1197,7 @@ Leftover Bot Pool fields (`pool`, `max_pool_size`, `project_bot_role_id`, `bot_i
 | `CCDM_ROUTER_NODE` | `node` | Node binary for the installers and wrapper scripts |
 | `CCDM_ROOT_FALLBACK_AFTER_MS` | `120000` | Router outage before root's emergency fallback |
 | `CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS` | `30000` | Longest wait on a Discord rate limit before `rate_limited` |
+| `CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS` | `600000` | Longest time past a peer request's expiry instant to retry failed pre-expiry Peer Channel reads (10 minutes) |
 | `CCDM_REGISTRY_LOCK_TIMEOUT_MS` | `30000` | Longest wait for the registry lock |
 | `ROOT_CODEX_HOME` | — | Codex Home for root Codex, above the registry |
 | `ROOT_CODEX_CHANNEL_ID` | — | Root channel for `restart-root-codex-agent.sh` |
@@ -1365,7 +1448,7 @@ Setup does this, in order:
 1. It checks the tools from step 1. For a missing tool it prints the line that installs it, and stops. Setup installs nothing itself.
 2. It checks the symlinks from step 2. If they are missing it stops and prints the fix.
 3. It asks for your Discord user ID, the server ID, the root channel ID and the category ID.
-4. It asks for a machine id and a machine label. Press Enter to keep `win` and `Windows`.
+4. It asks for a machine id and a machine label. Press Enter to keep `win` for both (labels match `^[a-z0-9][a-z0-9-]{0,31}$`).
 5. It asks for the guest mode. Press Enter to keep `member-overwrites`, or type `none` for no guests. [Guests on Windows](#guests-on-windows) explains the choice.
 6. It asks for the bot token. Now open the bot's **Bot** page in the Developer Portal, click **Reset Token** and copy the token. Paste it into the prompt and press Enter. The prompt is hidden: nothing appears while you paste. Do not save the token anywhere else.
 7. It writes three files and prints the next steps:
@@ -1388,11 +1471,11 @@ After you have pasted the token, clear the clipboard history: press Win+V, then 
 The two Windows fields at the end of `registry.json` look like this:
 
 ```json
-"machine": { "id": "win", "label": "Windows" },
+"machine": { "id": "win", "label": "win" },
 "guest_mode": "member-overwrites"
 ```
 
-`registry.example.json` is the macOS template and does not show them.
+`registry.example.json` shows `machine.label`; Windows setup also writes `machine.id` and `guest_mode`. An existing Windows install whose `registry.json` still has a legacy label such as `"Windows"` keeps working unchanged with no peer settings; run `scripts\ccdm peer label win` (or another lowercase label) only before setting up a Peer Machine.
 
 ### Step 5: Install the services
 
@@ -1508,13 +1591,25 @@ scripts\ccdm threads close <name>
 
 Give `create` its first message in a UTF-8 file with `--message-file <path>`, or on standard input with `--message-stdin`. Never type the message as arguments. The first thread that starts after you sign in waits up to 90 seconds for `ccdm-host`.
 
-**Agent Messages.** Manage one-way grants and inspect history with the same `ccdm` subcommand (see [Agent Messages](#agent-messages)):
+**Agent Messages.** Manage one-way Grants, peer Accepts and inspect history with the same `ccdm` subcommand (see [Agent Messages](#agent-messages)):
 
 ```powershell
 scripts\ccdm agent-messages allow <from> <to>
+scripts\ccdm agent-messages allow <from> <label>:<project>
+scripts\ccdm agent-messages accept <label>:<project> <local_project>
 scripts\ccdm agent-messages revoke <from> <to>
 scripts\ccdm agent-messages list
 scripts\ccdm agent-messages log
+```
+
+**Peer Machines.** Set this machine's label, the shared Peer Channel ID and each peer's root bot ID (see [Across Peer Machines](#across-peer-machines); create and permission the Peer Channel by hand in Discord first):
+
+```powershell
+scripts\ccdm peer label <label>
+scripts\ccdm peer channel <channel_id>
+scripts\ccdm peer add <label> <bot_user_id>
+scripts\ccdm peer remove <label>
+scripts\ccdm peer list
 ```
 
 **Usage report.**
@@ -1690,6 +1785,7 @@ A Mac and a Windows PC can run CCDM in the same Discord server.
 - **Mentions.** Each machine's Router answers only in its own root channel and project channels. Mentioning the Mac's bot in a Windows channel does nothing, and the other way round, even when a bot can see the other machine's channels.
 - **Resume.** A conversation is stored on the machine that ran it. `--resume` works only on that machine. You cannot continue a Mac conversation on Windows, or a Windows conversation on the Mac.
 - **Each machine works alone.** One machine keeps working while the other sleeps or is off. You set up, upgrade and restart each one by itself.
+- **Cross-machine Agent Messages.** Once you create a private Peer Channel by hand and link the two machines with `scripts\ccdm peer` and `scripts\ccdm agent-messages`, agents on one machine can send bounded text requests to agents on the other (and wait for a sleeping machine until expiry); see [Across Peer Machines](#across-peer-machines).
 - **Usage.** Both machines can use the same accounts. Only the Mac posts the usage report; Windows only collects.
 - **What the Windows bot can still do in the server.** Whatever `@everyone` may do, and read the audit log.
 

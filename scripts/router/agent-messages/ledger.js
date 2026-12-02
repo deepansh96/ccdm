@@ -15,8 +15,10 @@ const VALID_OPS = new Set(["agent_request", "agent_reply"]);
 const VALID_POST_KINDS = new Set(["request", "reply"]);
 const VALID_POST_SIDES = new Set(["sender", "receiver"]);
 const VALID_DELIVERY_KINDS = new Set(["request", "reply", "notice"]);
+const VALID_PEER_MARK_DIRECTIONS = new Set(["placed", "received"]);
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
+const isNonEmptyStringArray = value => Array.isArray(value) && value.every(isNonEmptyString);
 const isPlainObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const isValidIso = value => typeof value === "string" && Number.isFinite(Date.parse(value));
 
@@ -25,6 +27,16 @@ function isValidConversation(value) {
     && isNonEmptyString(value.project)
     && isNonEmptyString(value.provider)
     && isNonEmptyString(value.conversation_id);
+}
+
+function isValidPeerConversation(value) {
+  return isPlainObject(value)
+    && isNonEmptyString(value.project)
+    && isNonEmptyString(value.machine);
+}
+
+function isValidAnyConversation(value) {
+  return isValidConversation(value) || isValidPeerConversation(value);
 }
 
 function validateRecord(record) {
@@ -36,20 +48,25 @@ function validateRecord(record) {
   switch (record.type) {
     case "request":
       if (!isNonEmptyString(record.request_id)) return "request missing request_id";
-      if (!isValidConversation(record.from) || !isValidConversation(record.to)) return "request missing conversation";
-      if (!isNonEmptyString(record.from_launch) || !isNonEmptyString(record.to_launch)) return "request missing launch";
+      if (!isValidAnyConversation(record.from) || !isValidAnyConversation(record.to)) return "request missing conversation";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "request missing launch";
+      if (!record.to.machine && !isNonEmptyString(record.to_launch)) return "request missing launch";
       if (typeof record.text !== "string") return "request missing text";
       if (!Number.isInteger(record.depth) || record.depth < 1) return "request invalid depth";
       if (!isValidIso(record.expires_at)) return "request invalid expires_at";
       if (!isNonEmptyString(record.idempotency_key)) return "request missing idempotency_key";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "request invalid delivery_id";
+      if (record.peer_extra_part1_ids !== undefined && !isNonEmptyStringArray(record.peer_extra_part1_ids)) return "request invalid peer_extra_part1_ids";
       return null;
     case "refusal":
       if (!isNonEmptyString(record.refusal_id)) return "refusal missing refusal_id";
       if (!VALID_OPS.has(record.op)) return "refusal invalid op";
-      if (!isValidConversation(record.from)) return "refusal missing from";
+      if (!isValidAnyConversation(record.from)) return "refusal missing from";
       if (!isNonEmptyString(record.code) || typeof record.message !== "string") return "refusal missing code or message";
-      if (!isNonEmptyString(record.from_launch) || !isNonEmptyString(record.idempotency_key)) return "refusal missing key";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "refusal missing key";
+      if (!isNonEmptyString(record.idempotency_key)) return "refusal missing key";
+      if (record.peer_extra_part1_ids !== undefined && !isNonEmptyStringArray(record.peer_extra_part1_ids)) return "refusal invalid peer_extra_part1_ids";
+      if (record.peer_part_message_ids !== undefined && !isNonEmptyStringArray(record.peer_part_message_ids)) return "refusal invalid peer_part_message_ids";
       return null;
     case "post":
       if (!isNonEmptyString(record.request_id)) return "post missing request_id";
@@ -75,15 +92,18 @@ function validateRecord(record) {
       return null;
     case "reply":
       if (!isNonEmptyString(record.request_id)) return "reply missing request_id";
-      if (!isValidConversation(record.from) || !isValidConversation(record.to)) return "reply missing conversation";
-      if (!isNonEmptyString(record.from_launch) || typeof record.text !== "string") return "reply missing body";
+      if (!isValidAnyConversation(record.from) || !isValidAnyConversation(record.to)) return "reply missing conversation";
+      if (!record.from.machine && !isNonEmptyString(record.from_launch)) return "reply missing body";
+      if (typeof record.text !== "string") return "reply missing body";
       if (!isNonEmptyString(record.idempotency_key)) return "reply missing idempotency_key";
-      if (typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
+      if (record.to.machine && record.delivered_to_live_session !== null && typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
+      if (!record.to.machine && typeof record.delivered_to_live_session !== "boolean") return "reply missing delivered_to_live_session";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "reply invalid delivery_id";
       return null;
     case "expired":
       if (!isNonEmptyString(record.request_id)) return "expired missing request_id";
       if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "expired invalid delivery_id";
+      if (record.reason !== undefined && !isNonEmptyString(record.reason)) return "expired invalid reason";
       return null;
     case "failed":
       if (!isNonEmptyString(record.request_id)) return "failed missing request_id";
@@ -93,6 +113,28 @@ function validateRecord(record) {
       if (!isNonEmptyString(record.request_id)) return "mark missing request_id";
       if (!VALID_POST_SIDES.has(record.side)) return "mark invalid side";
       if (!isNonEmptyString(record.emoji)) return "mark missing emoji";
+      return null;
+    case "peer_post_part":
+      if (!isNonEmptyString(record.request_id)) return "peer_post_part missing request_id";
+      if (!VALID_POST_KINDS.has(record.kind)) return "peer_post_part invalid kind";
+      if (!isNonEmptyString(record.channel_id)) return "peer_post_part missing channel_id";
+      if (!Number.isInteger(record.part_index) || record.part_index < 0) return "peer_post_part invalid part_index";
+      if (!Number.isInteger(record.part_count) || record.part_count < 1 || record.part_index >= record.part_count) return "peer_post_part invalid part_count";
+      if (!isNonEmptyString(record.message_id)) return "peer_post_part missing message_id";
+      if (record.discord_timestamp !== undefined && record.discord_timestamp !== null && !isValidIso(record.discord_timestamp)) return "peer_post_part invalid discord_timestamp";
+      return null;
+    case "peer_expiry":
+      if (!isNonEmptyString(record.request_id)) return "peer_expiry missing request_id";
+      if (!isValidIso(record.expires_at)) return "peer_expiry invalid expires_at";
+      if (!isNonEmptyString(record.part1_message_id)) return "peer_expiry missing part1_message_id";
+      if (!isValidIso(record.part1_timestamp)) return "peer_expiry invalid part1_timestamp";
+      return null;
+    case "peer_mark":
+      if (!isNonEmptyString(record.request_id)) return "peer_mark missing request_id";
+      if (!isNonEmptyString(record.channel_id)) return "peer_mark missing channel_id";
+      if (!isNonEmptyString(record.message_id)) return "peer_mark missing message_id";
+      if (!isNonEmptyString(record.emoji)) return "peer_mark missing emoji";
+      if (!VALID_PEER_MARK_DIRECTIONS.has(record.direction)) return "peer_mark invalid direction";
       return null;
     default:
       return `unknown record type: ${record.type}`;

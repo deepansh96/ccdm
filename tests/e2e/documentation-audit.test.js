@@ -309,6 +309,7 @@ const runbookFiles = [
   ".mex/patterns/setup-chatgpt-codex-account.md",
   ".mex/patterns/setup-deepseek-codex.md",
   ".mex/patterns/setup-mimo-codex.md",
+  ".mex/patterns/setup-peer-machines.md",
 ];
 
 // Descriptive history, which records what was built and decided and is never
@@ -772,7 +773,7 @@ test("CLAUDE.md.example names POSIX-only commands only under macOS:, in the whol
 // Root's command entries, with the usage entry, "Discord Polls" and "Voice
 // Messages": the lines from "Commands" up to "Channel Routing Rules". They are
 // final. A change that rewrites one on purpose updates this hash with it.
-const ROOT_ENTRIES_SHA256 = "2fe86b3d82b8730522105ac8e440e74bcea3a8ecaee20cc0281cbfa4d92f1e41";
+const ROOT_ENTRIES_SHA256 = "0d38e2846b48c5ff3840948adbc16b92c56358ada59dbd19132cba7c010414b7";
 
 test("root's command, usage and voice entries in CLAUDE.md.example are unchanged", () => {
   const { lines } = wholeFile(ROOT_ENTRIES.file);
@@ -784,6 +785,7 @@ test("root's command, usage and voice entries in CLAUDE.md.example are unchanged
     "#### 11. Usage report",
     "#### 12. Self-restart",
     "#### 13. Agent Message Grants",
+    "#### 14. Peer Machines",
     "### Discord Polls",
     "### Voice Messages",
   ]) {
@@ -797,18 +799,38 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   const commands = listedCommands();
   assert.ok(commands.has("agent-messages"), "agent-messages is missing from scripts/ccdm --help");
   const verbs = listedCommands("agent-messages");
-  for (const verb of ["allow", "revoke", "list", "log"]) {
+  for (const verb of ["allow", "accept", "revoke", "list", "log"]) {
     assert.ok(verbs.has(verb), `agent-messages ${verb} is missing from scripts/ccdm agent-messages --help`);
   }
 
   const agents = fs.readFileSync("AGENTS.md", "utf8");
-  assert.match(agents, /Agent Message Grants[^\n]*never edited by project sessions[^\n]*scripts\/ccdm agent-messages allow\|revoke\|list/);
+  assert.match(
+    agents,
+    /Agent Message Grants[^\n]*Agent Message Accepts[^\n]*never edited by project sessions[^\n]*never hand-edited in `registry\.json`[^\n]*scripts\/ccdm agent-messages allow\|accept\|revoke\|list/,
+  );
+
+  const claudeExample = fs.readFileSync("CLAUDE.md.example", "utf8");
+  for (const phrase of [
+    "agent_message_accepts",
+    "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
+    "scripts/ccdm agent-messages revoke <from> <to>",
+    "scripts/ccdm agent-messages list [<project>] [--json]",
+    "(accept)",
+  ]) {
+    assert.match(claudeExample, new RegExp(escape(phrase)), `CLAUDE.md.example is missing "${phrase}"`);
+  }
 
   const rootCommands = fs.readFileSync(".mex/patterns/root-commands.md", "utf8");
   for (const phrase of [
     "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
     "scripts/ccdm agent-messages revoke <from> <to>",
     "scripts/ccdm agent-messages list [<project>] [--json]",
+    "agent_message_accepts",
+    "(accept)",
   ]) {
     assert.match(rootCommands, new RegExp(escape(phrase)), `root-commands.md is missing "${phrase}"`);
   }
@@ -816,8 +838,12 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   const grantPattern = fs.readFileSync(".mex/patterns/manage-agent-message-grants.md", "utf8");
   for (const phrase of [
     "scripts/ccdm agent-messages allow <from> <to>",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
     "scripts/ccdm agent-messages revoke <from> <to>",
     "scripts/ccdm agent-messages list",
+    "agent_message_accepts",
+    "from => to (accept)",
     "(stale)",
   ]) {
     assert.match(grantPattern, new RegExp(escape(phrase)), `manage-agent-message-grants.md is missing "${phrase}"`);
@@ -828,6 +854,65 @@ test("root's Agent Message Grant instructions name scripts/ccdm agent-messages a
   assert.match(registerPattern, /scripts\/ccdm agent-messages list/);
   assert.match(registerPattern, /scripts\/ccdm agent-messages revoke/);
   assert.match(registerPattern, /inherits a stale grant/i);
+});
+
+test("root's Peer Machine instructions name scripts/ccdm peer verbs and the hand-granted Peer Channel permissions rule", () => {
+  const commands = listedCommands();
+  assert.ok(commands.has("peer"), "peer is missing from scripts/ccdm --help");
+  const verbs = listedCommands("peer");
+  for (const verb of ["label", "channel", "add", "remove", "list"]) {
+    assert.ok(verbs.has(verb), `peer ${verb} is missing from scripts/ccdm peer --help`);
+  }
+
+  const agents = fs.readFileSync("AGENTS.md", "utf8");
+  assert.match(
+    agents,
+    /Peer Machine settings[^\n]*never edited by project sessions[^\n]*never hand-edited in `registry\.json`[^\n]*scripts\/ccdm peer label\|channel\|add\|remove\|list/,
+  );
+  assert.match(
+    agents,
+    /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*(?:PATCH|changed)[^\n]*script/i,
+  );
+
+  const claudeExample = fs.readFileSync("CLAUDE.md.example", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label <label>",
+    "scripts/ccdm peer channel <channel_id>",
+    "scripts/ccdm peer add <label> <bot_user_id>",
+    "scripts/ccdm peer remove <label>",
+    "scripts/ccdm peer list [--json]",
+  ]) {
+    assert.match(claudeExample, new RegExp(escape(phrase)), `CLAUDE.md.example is missing "${phrase}"`);
+  }
+  assert.match(claudeExample, /never hand-edit[^\n]*registry\.json/i);
+  assert.match(claudeExample, /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+
+  const rootCommands = fs.readFileSync(".mex/patterns/root-commands.md", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label <label>",
+    "scripts/ccdm peer channel <channel_id>",
+    "scripts/ccdm peer add <label> <bot_user_id>",
+    "scripts/ccdm peer remove <label>",
+    "scripts/ccdm peer list [--json]",
+  ]) {
+    assert.match(rootCommands, new RegExp(escape(phrase)), `root-commands.md is missing "${phrase}"`);
+  }
+  assert.match(rootCommands, /Peer Channel is created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+
+  const peerPattern = fs.readFileSync(".mex/patterns/setup-peer-machines.md", "utf8");
+  for (const phrase of [
+    "scripts/ccdm peer label",
+    "scripts/ccdm peer channel",
+    "scripts/ccdm peer add",
+    "scripts/ccdm peer remove",
+    "scripts/ccdm peer list",
+    "Peer Channel",
+  ]) {
+    assert.match(peerPattern, new RegExp(escape(phrase)), `setup-peer-machines.md is missing "${phrase}"`);
+  }
+  assert.match(peerPattern, /created and permissioned[^\n]*by hand[^\n]*never[^\n]*script/i);
+  assert.match(peerPattern, /both machines/i);
+  assert.match(fs.readFileSync(".mex/patterns/INDEX.md", "utf8"), /\[setup-peer-machines\.md\]\(setup-peer-machines\.md\)/);
 });
 
 test("every scripts/ccdm command in the skills and CLAUDE.md.example exists, with the variables the skills read", () => {
@@ -1201,5 +1286,147 @@ test("owner documentation, scaffold, and reminder/thread docs cover Agent Messag
       /(?:use|via|through)\s+tmux\s+(?:relay|send-keys)[^\n]*(?:message|talk to|ask)\s+another\s+(?:agent|session)/i,
       `${file} presents tmux relay as agent-to-agent messaging`,
     );
+  }
+});
+
+test("owner documentation, scaffold, registry template, and scenario matrix cover Peer Machine Agent Messages (#412)", () => {
+  const readmeLines = operatorReadme.split(/\r?\n/);
+
+  // 1. README Agent Messages section covers Peer Machines end to end for macOS and Windows.
+  const agentRange = sectionRange(readmeLines, "## Agent Messages");
+  assert.ok(agentRange, 'README.md has no "## Agent Messages" section');
+  const agentSection = readmeLines.slice(agentRange[0], agentRange[1]).join("\n");
+  for (const phrase of [
+    "Peer Machine",
+    "Peer Channel",
+    "Agent Message Grant",
+    "Agent Message Accept",
+    "<label>:<project>",
+    "<label>:<project>/<thread id>",
+    "<label>:<project>/<thread name>",
+    "alpha-claude @ mac",
+    "View Channel",
+    "Send Messages",
+    "Read Message History",
+    "Add Reactions",
+    "by hand",
+    "scripts/ccdm peer label",
+    "scripts/ccdm peer channel",
+    "scripts/ccdm peer add",
+    "scripts/ccdm peer remove",
+    "scripts/ccdm peer list",
+    "scripts\\ccdm peer label",
+    "scripts\\ccdm peer channel",
+    "scripts\\ccdm peer add",
+    "scripts/ccdm agent-messages allow <from> <label>:<project>",
+    "scripts/ccdm agent-messages accept <label>:<project> <local_project>",
+    "scripts/ccdm agent-messages revoke",
+    "scripts\\ccdm agent-messages accept",
+    "📥",
+    "🚫",
+    "❓",
+    "🔀",
+    "💤",
+    "🔒",
+    "📏",
+    "🪜",
+    "⚠️",
+    "not_accepted",
+    "Discord timestamp",
+    "sleeping",
+    "@everyone",
+    "not seen",
+    "received",
+    "older Router",
+    "moved aside",
+  ]) {
+    assert.ok(agentSection.includes(phrase), `README.md Agent Messages section is missing "${phrase}"`);
+  }
+
+  // Refusal table includes not_accepted.
+  const refusalLines = agentSection.split(/\r?\n/).filter((line) => line.startsWith("| `not_accepted` |"));
+  assert.equal(refusalLines.length, 1, "README.md refusal table must have one row for `not_accepted`");
+
+  // 2. README Configuration reference covers machine.label, peers, peer_channel_id, and agent_message_accepts.
+  const configRange = sectionRange(readmeLines, "## Configuration reference");
+  assert.ok(configRange, 'README.md has no "## Configuration reference" section');
+  const configSection = readmeLines.slice(configRange[0], configRange[1]).join("\n");
+  for (const field of ["`machine`", "`peers`", "`peer_channel_id`", "`agent_message_accepts`"]) {
+    assert.ok(configSection.includes(field), `README.md Configuration reference is missing ${field}`);
+  }
+
+  // 3. README Windows section names scripts\ccdm peer and scripts\ccdm agent-messages accept.
+  const winSection = windowsSection().join("\n");
+  for (const phrase of [
+    "scripts\\ccdm peer label",
+    "scripts\\ccdm peer channel",
+    "scripts\\ccdm peer add",
+    "scripts\\ccdm peer list",
+    "scripts\\ccdm agent-messages accept",
+  ]) {
+    assert.ok(winSection.includes(phrase), `README.md Windows section is missing "${phrase}"`);
+  }
+
+  // 4. Scaffold files and registry.example.json match shipped Peer Machine behaviour.
+  const scaffoldChecks = {
+    ".mex/ROUTER.md": ["scripts/ccdm", "agent_message_accepts", "Peer Channel", "not_accepted"],
+    ".mex/context/architecture.md": ["scripts/router/peer-channel/", "Peer Channel", "ADR 0010"],
+    ".mex/context/discord-security.md": [
+      "Peer Channel", "bot_user_id", "agent_message_accepts", "by hand", "@everyone", "ADR 0010",
+    ],
+    ".mex/context/session-management.md": [
+      "machine.label", "peer_channel_id", "agent_message_accepts", "scripts/ccdm peer",
+    ],
+    ".mex/patterns/manage-agent-message-grants.md": [
+      "agent_message_accepts", "not_accepted", "from => to (accept)",
+    ],
+    ".mex/patterns/setup-peer-machines.md": [
+      "scripts/ccdm peer label", "scripts/ccdm peer channel", "scripts/ccdm peer add",
+      "View Channel", "Send Messages", "Read Message History", "Add Reactions", "@everyone",
+    ],
+    ".mex/patterns/root-commands.md": [
+      "scripts/ccdm peer label", "scripts/ccdm agent-messages accept", "by hand",
+    ],
+    "CLAUDE.md.example": [
+      "agent_message_targets", "agent_message_accepts", "peer_channel_id", "scripts/ccdm peer label",
+    ],
+  };
+  for (const [file, phrases] of Object.entries(scaffoldChecks)) {
+    const source = fs.readFileSync(file, "utf8");
+    for (const phrase of phrases) {
+      assert.ok(source.includes(phrase), `${file} is missing "${phrase}"`);
+    }
+  }
+
+  // 5. No document says a script creates the Peer Channel or sets/PATCHes its permissions.
+  const peerDocs = new Set([
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md.example",
+    "tests/e2e/README.md",
+    ...runbookFiles,
+  ]);
+  for (const file of peerDocs) {
+    const source = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(
+      source,
+      /(?:script|ccdm(?:\s+peer)?|router(?:\.js)?)\s+(?:creates?|sets?|patches?|grants?)\s+(?:the\s+)?Peer Channel(?:\s+permissions)?/i,
+      `${file} says a script creates the Peer Channel or sets its permissions`,
+    );
+  }
+
+  // 6. Scenario matrix maps every PRD #412 acceptance scenario to existing passing test file(s).
+  const matrixLines = matrix.split(/\r?\n/);
+  const peerAuditRange = sectionRange(matrixLines, "## Peer Agent Messages Acceptance Audit (#412)");
+  assert.ok(peerAuditRange, 'SCENARIO_MATRIX.md has no "## Peer Agent Messages Acceptance Audit (#412)" section');
+  const peerAuditRows = matrixLines.slice(peerAuditRange[0], peerAuditRange[1]).filter((line) => line.startsWith("| PAM-"));
+  assert.equal(peerAuditRows.length, 14, `expected 14 PRD #412 acceptance rows (PAM-1..PAM-14), found ${peerAuditRows.length}`);
+  for (const row of peerAuditRows) {
+    assert.match(row, /\| Covered \|/, `peer acceptance row is not Covered: ${row}`);
+    const testFiles = [...row.matchAll(/tests\/e2e\/[a-z0-9-]+\.test\.js/g)].map(([match]) => match);
+    assert.ok(testFiles.length > 0, `peer acceptance row names no test file: ${row}`);
+    for (const testFile of testFiles) {
+      assert.ok(fs.existsSync(testFile), `peer acceptance row names missing test file ${testFile}: ${row}`);
+    }
   }
 });

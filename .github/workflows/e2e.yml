@@ -90,8 +90,8 @@ jobs:
 
   windows-required:
     runs-on: windows-latest
-    # The list grows with every ported suite; the run took 18 to 30 minutes at 64 files.
-    timeout-minutes: 60
+    # The list grows with every ported suite; the run took 55 to 60 minutes at 123 files in December 2026.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 

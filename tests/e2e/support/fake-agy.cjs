@@ -110,7 +110,7 @@ const update = (sessionId, body) => send({ method: "session/update", params: { s
 function startMcp(server) {
   const env = { ...process.env };
   for (const { name, value } of server.env || []) env[name] = value;
-  const child = spawn(server.command, server.args || [], { env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(server.command, server.args || [], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let buffer = "";
   let nextId = 1;
   const pending = new Map();
@@ -139,7 +139,12 @@ function startMcp(server) {
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-agy", version: "0" } });
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
     const tools = await request("tools/list", {});
-    log({ event: "mcp-tools", server: server.name, tools: (tools.result?.tools || []).map((tool) => tool.name) });
+    log({
+      event: "mcp-tools",
+      server: server.name,
+      tools: (tools.result?.tools || []).map((tool) => tool.name),
+      toolDefs: tools.result?.tools || [],
+    });
   })();
   return {
     name: server.name,
@@ -341,3 +346,4 @@ function exitSoon(reason) {
 }
 process.stdin.on("end", () => exitSoon("stdin closed"));
 process.on("SIGTERM", () => exitSoon("SIGTERM"));
+process.on("SIGINT", () => exitSoon("SIGINT"));

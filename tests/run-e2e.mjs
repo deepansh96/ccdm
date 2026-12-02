@@ -118,7 +118,7 @@ function windowsProcessSnapshot() {
 }
 
 // Kill the process the runner spawned for one file, and its tree, and nothing else.
-async function killFileProcess(child, spawnWindow) {
+async function killFileProcess(child, spawnWindow, initialSignal = "SIGTERM") {
   if (WIN) {
     if (child.exitCode !== null || child.signalCode !== null) return;
     const processes = await windowsProcessSnapshot();
@@ -134,7 +134,7 @@ async function killFileProcess(child, spawnWindow) {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     return;
   }
-  // On POSIX a file with a deadline runs as the leader of its own process group.
+  // On POSIX every file runs as the leader of its own process group.
   const signalGroup = signal => {
     try {
       process.kill(-child.pid, signal);
@@ -143,7 +143,7 @@ async function killFileProcess(child, spawnWindow) {
       return false;
     }
   };
-  if (!signalGroup("SIGTERM")) return;
+  if (!signalGroup(initialSignal)) return;
   const deadline = Date.now() + KILL_GRACE_MS;
   while (Date.now() < deadline && signalGroup(0)) await sleep(100);
   signalGroup("SIGKILL");
@@ -197,12 +197,12 @@ function runFile(file, settings, live) {
     const { NODE_TEST_CONTEXT, ...env } = process.env;
     const child = spawn(process.execPath, ["--test", "--test-reporter=tap", file], {
       cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"],
-      detached: deadline && !WIN, windowsHide: true,
+      detached: !WIN, windowsHide: true,
     });
     // One second either side covers the granularity of the two clocks.
     const spawnWindow = { earliest: started - 1000, latest: Date.now() + 1000 };
-    live.add(child);
-    let output = "";
+    const entry = { child, spawnWindow, output: "" };
+    live.add(entry);
     let timedOut = false;
     let killing = null;
     let finished = false;
@@ -211,15 +211,16 @@ function runFile(file, settings, live) {
       timedOut = true;
       killing = killFileProcess(child, spawnWindow);
     }, settings.fileTimeoutMs) : null;
-    child.stdout.on("data", chunk => { output += chunk; });
-    child.stderr.on("data", chunk => { output += chunk; });
+    child.stdout.on("data", chunk => { entry.output += chunk; });
+    child.stderr.on("data", chunk => { entry.output += chunk; });
     const finish = async (code, signal) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       clearTimeout(closeTimer);
       await killing;
-      live.delete(child);
+      live.delete(entry);
+      const output = entry.output;
       const count = key => Number([...output.matchAll(new RegExp(`^# ${key} (\\d+)\\r?$`, "gm"))].at(-1)?.[1] ?? 0);
       const result = { file, label: labelOf(file), code, signal, output, ms: Date.now() - started, timedOut,
         tests: count("tests"), pass: count("pass"), fail: count("fail"), skipped: count("skipped") };
@@ -236,7 +237,7 @@ function runFile(file, settings, live) {
     });
     child.on("close", finish);
     child.on("error", error => {
-      output += `\n${error.stack}\n`;
+      entry.output += `\n${error.stack}\n`;
       finish(null, null);
     });
   });
@@ -276,39 +277,51 @@ async function main() {
   const started = Date.now();
   const timings = readTimings(timingsFile);
   const live = new Set();
-  if (settings.fileTimeoutMs > 0 && !WIN) {
-    // Files with a deadline run in their own process groups, which no longer get
-    // the terminal's Ctrl-C, so pass it on before stopping.
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      process.once(signal, () => {
-        for (const child of live) {
-          try {
-            process.kill(-child.pid, signal);
-          } catch {
-            // Already gone.
-          }
-        }
-        process.kill(process.pid, signal);
-      });
-    }
-  }
-
   // Unknown files count as slow so they start early.
   const queue = testFiles(process.argv.slice(2))
     .sort((a, b) => (timings[labelOf(b)] ?? 1e9) - (timings[labelOf(a)] ?? 1e9));
   const results = new Map();
   const attempts = [];
+  let interrupted = null;
+  // Every file runs in its own process group on POSIX; forward SIGINT/SIGTERM,
+  // wait for each file's own teardown to finish (up to KILL_GRACE_MS), then
+  // sweep any announced workspaces that survived before exiting.
+  const handleSignal = async (signal) => {
+    if (interrupted) return;
+    interrupted = signal;
+    queue.length = 0;
+    const active = [...live];
+    await Promise.all(active.map(entry => killFileProcess(entry.child, entry.spawnWindow, signal)));
+    const dirs = new Set();
+    for (const attempt of attempts) {
+      for (const dir of attempt.workspaces) dirs.add(dir);
+    }
+    for (const entry of active) {
+      for (const dir of workspaceDirs(entry.output)) dirs.add(dir);
+    }
+    removeDirs([...dirs]);
+    if (WIN) {
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    }
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+  };
+  const shutdownSignals = WIN ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
+  for (const signal of shutdownSignals) {
+    process.on(signal, () => { void handleSignal(signal); });
+  }
   const record = result => {
     attempts.push(result);
     if (settings.reportDir) writeTap(settings.reportDir, result);
   };
   await Promise.all(Array.from({ length: Math.min(settings.jobs, queue.length) }, async () => {
-    while (queue.length) {
+    while (queue.length && !interrupted) {
       const result = await runFile(queue.shift(), settings, live);
       record(result);
       results.set(result.file, result);
     }
   }));
+  if (interrupted) return;
 
   // A file that hangs would only hang again, so timed-out files are not rerun.
   const flaky = [];

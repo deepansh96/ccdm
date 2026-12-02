@@ -123,7 +123,7 @@ const SYSTEM_INSTRUCTION = [
   `Every Discord write call (\`reply\`, \`edit_message\`, \`react\`, \`send_agent_request\`, or \`send_agent_reply\`) must include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share this scope token with subagents; tell any subagent not to use Discord tools and to return only to you.`,
   "Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment" +
     (THREAD_MODE ? "" : ", create_thread") +
-    ", send_agent_request, send_agent_reply, list_agent_targets. Use `reply` with the `files` parameter to send file attachments.",
+    ", send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>; no label means local), send_agent_reply, list_agent_targets. Use `reply` with the `files` parameter to send file attachments.",
   AGENT_MESSAGE_TRUST_NOTE,
   "You don't have to reply for every little thing: reply when you're done, or when something must be confirmed with the user. Use simple language.",
   "Never reconstruct the Discord transport through shell commands, read its credentials, or launch a replacement MCP server to send a reply.",

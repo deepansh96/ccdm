@@ -17,7 +17,7 @@ edges:
     condition: when granting, syncing, listing, or revoking guest access
   - target: patterns/debug-discord-session.md
     condition: when a session cannot read or reply in its channel
-last_updated: 2026-11-25
+last_updated: 2026-11-30
 ---
 
 # Discord Security
@@ -29,6 +29,15 @@ The Router enforces isolation in software. Every operation names a `channel_id`:
 Project replies post through the project's own webhook, and a project may edit only its own webhook messages; reactions and typing show as the root bot. Provenance is `webhook_id` only, never an application ID or display name.
 
 The `project-bot` role and per-channel override model is obsolete: Discord permissions are no longer the isolation boundary, and the pool retirement script deletes the role. The root bot needs Send Messages, Read Message History, Add Reactions, and Manage Messages in every project channel, plus Manage Webhooks; `router status` and reminder readiness name each missing permission. Isolation between local sessions is software-enforced, not an OS sandbox (ADR 0004).
+
+## Peer Machines and the Peer Channel
+
+Cross-machine Agent Messages travel between two Peer Machines' Routers through one shared private Discord channel, the **Peer Channel** (ADR 0010, amending ADR 0006 and ADR 0009). **Session Scope** stops at the machine: no session reads the Peer Channel, and neither machine's bot gains access to the other machine's project channels.
+
+- **Hand-granted permissions:** the Peer Channel is created and permissioned once by hand in Discord — private to the owner and the Peer Machines' root bots (`@everyone` denied View Channel; each root bot granted View Channel, Send Messages, Read Message History, and Add Reactions). Never create the Peer Channel or PATCH its permissions from a script. `router status` reports whether the channel exists, lists missing permissions, and warns when `@everyone` can view it.
+- **Ingress isolation:** the Router intercepts `peer_channel_id` messages and reactions before rule 1 of inbound classification and handles them only inside the Peer Channel module. No session, root, Conversation Reminder observer, or Thread Supervisor ever receives a Peer Channel event, and owner messages there never get 💤.
+- **Bot identity trust:** each Router acts on a Peer Channel message only when it is type 0, unedited, not a webhook message, authored by a recorded peer's `bot_user_id` (never this Router's own bot, the owner, or a third bot), carries a valid v1 envelope with matching `from_machine` and own `to_machine`, and passes `chars`/`sha256` integrity checks. No shared secret is used. Peer Channel reaction marks are honoured only on part 1 of this Router's open exchange from that exchange's recorded peer bot. Every Peer Channel post and record uses empty `allowed_mentions`.
+- **Two-sided permission:** an outbound peer Agent Request requires an **Agent Message Grant** (`agent_message_targets`) on the sending machine, and inbound delivery requires an **Agent Message Accept** (`agent_message_accepts`) on the receiving machine; replies need neither. Root and `remote:` projects take no part. Only root manages Peer Machine settings (`scripts/ccdm peer`) and Grants/Accepts (`scripts/ccdm agent-messages`); project sessions never edit them, and neither is hand-edited in `registry.json`.
 
 ## Thread Conversations
 

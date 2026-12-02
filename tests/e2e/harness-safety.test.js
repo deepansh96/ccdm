@@ -21,6 +21,7 @@ import {
   spawnWithCtrlBreak,
   withoutGitBashTmpWarning,
 } from "./support/platform.js";
+import { createPeerWorkspace, createRouterWorkspace } from "./support/router.js";
 import { createWorkspace, runNodeEntrypoint, runnerInternals, runScript } from "./support/runner.js";
 import {
   readState,
@@ -1214,4 +1215,169 @@ test("the Router live smoke test is skipped and touches nothing without the Live
   assert.match(result.stdout, /^# pass 0$/m);
   assert.deepEqual(readState(workspace.stateDir).fixtures, fixturesBefore);
   assert.deepEqual(fs.readdirSync(workspace.tmpDir), []);
+});
+
+test("multiple workspaces in one test (including a peer pair) are all removed on pass and failure", async () => {
+  const workspaceA = createRouterWorkspace();
+  const workspaceB = createPeerWorkspace(workspaceA);
+  const owned = startSleeper([workspaceA.tmpRoot]);
+  const exited = exitOf(owned);
+  try {
+    seedOwnedRow(workspaceA, owned.pid);
+    assert.equal(fs.existsSync(workspaceA.tmpRoot), true);
+    assert.equal(fs.existsSync(workspaceB.tmpRoot), true);
+
+    await cleanup();
+    await exited;
+
+    assert.equal(fs.existsSync(workspaceA.tmpRoot), false, "workspaceA was left behind");
+    assert.equal(fs.existsSync(workspaceB.tmpRoot), false, "workspaceB was left behind");
+  } finally {
+    owned.kill();
+  }
+
+  // Also verify a failing test under node --test cleans up every workspace it created.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ccdm-fail-cleanup-"));
+  registerTeardownCallback(() => fs.rmSync(scratch, { force: true, recursive: true }));
+  const routerUrl = new URL("./support/router.js", import.meta.url).href;
+  const teardownUrl = new URL("./support/teardown.js", import.meta.url).href;
+  const failingFile = path.join(scratch, "fail-pair.test.mjs");
+  fs.writeFileSync(failingFile, [
+    'import assert from "node:assert/strict";',
+    'import test from "node:test";',
+    `import { createPeerWorkspace, createRouterWorkspace } from ${JSON.stringify(routerUrl)};`,
+    `import { cleanup } from ${JSON.stringify(teardownUrl)};`,
+    "test.afterEach(cleanup);",
+    'test("fails after creating a peer pair", () => {',
+    "  const a = createRouterWorkspace();",
+    "  createPeerWorkspace(a);",
+    "  assert.equal(1, 2);",
+    "});",
+    "",
+  ].join("\n"));
+  const { CCDM_E2E_KEEP_FAILED, NODE_TEST_CONTEXT, ...env } = process.env;
+  const run = spawnSync(process.execPath, ["--test", failingFile], { encoding: "utf8", env, windowsHide: true });
+  assert.notEqual(run.status, 0);
+  const announced = [...(`${run.stdout}\n${run.stderr}`).matchAll(/ccdm-e2e-workspace ([^\r\n]+)/g)]
+    .map((match) => match[1].trim());
+  assert.equal(announced.length, 2, run.stderr || run.stdout);
+  for (const dir of announced) {
+    assert.equal(fs.existsSync(dir), false, `failing test left workspace ${dir}`);
+  }
+});
+
+test("concurrent cleanup waits for in-flight teardown instead of returning early", async () => {
+  let finished = false;
+  registerTeardownCallback(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    finished = true;
+  });
+
+  const first = cleanup();
+  const second = cleanup();
+  await second;
+
+  assert.equal(finished, true, "second cleanup() returned before in-flight teardown finished");
+  await first;
+});
+
+test("abrupt process exit cleans up workspaces and owned processes via sync fallback", async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ccdm-sync-cleanup-"));
+  registerTeardownCallback(() => fs.rmSync(scratch, { force: true, recursive: true }));
+  const runnerUrl = new URL("./support/runner.js", import.meta.url).href;
+  const stateUrl = new URL("./support/state.js", import.meta.url).href;
+  const script = path.join(scratch, "abrupt.mjs");
+  fs.writeFileSync(script, [
+    'import { spawn } from "node:child_process";',
+    `import { createWorkspace } from ${JSON.stringify(runnerUrl)};`,
+    `import { seedFixtureProcess } from ${JSON.stringify(stateUrl)};`,
+    'const wsA = createWorkspace({ excludeFixtures: ["sleep"] });',
+    'const wsB = createWorkspace({ excludeFixtures: ["sleep"] });',
+    'const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", wsA.tmpRoot], { detached: true, stdio: "ignore", windowsHide: true });',
+    "sleeper.unref();",
+    'seedFixtureProcess({ command: "sleeper", owned: true, ownerStateDir: wsA.stateDir, pid: sleeper.pid, ppid: process.pid }, { stateDir: wsA.stateDir });',
+    "console.log(JSON.stringify({ dirs: [wsA.tmpRoot, wsB.tmpRoot], pid: sleeper.pid }));",
+    "process.exit(0);",
+    "",
+  ].join("\n"));
+  const { CCDM_E2E_KEEP_FAILED, ...env } = process.env;
+  const result = spawnSync(process.execPath, [script], { encoding: "utf8", env, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  const { dirs, pid } = JSON.parse(result.stdout.trim().split("\n").at(-1));
+  try {
+    await waitUntilGone(pid);
+    for (const dir of dirs) {
+      assert.equal(fs.existsSync(dir), false, `sync exit cleanup left ${dir}`);
+    }
+  } finally {
+    if (processAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* Already gone. */ }
+    }
+    for (const dir of dirs) fs.rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("interrupting node --test cleans up peer workspaces and detached processes even when the parent closes stdout", async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ccdm-signal-cleanup-"));
+  registerTeardownCallback(() => fs.rmSync(scratch, { force: true, recursive: true }));
+  const routerUrl = new URL("./support/router.js", import.meta.url).href;
+  const teardownUrl = new URL("./support/teardown.js", import.meta.url).href;
+  const stateUrl = new URL("./support/state.js", import.meta.url).href;
+  const probeFile = path.join(scratch, "interrupt-pair.test.mjs");
+  const readyFile = path.join(scratch, "ready.json");
+  fs.writeFileSync(probeFile, [
+    'import { spawn } from "node:child_process";',
+    'import fs from "node:fs";',
+    'import test from "node:test";',
+    `import { createPeerWorkspace, createRouterWorkspace } from ${JSON.stringify(routerUrl)};`,
+    `import { seedFixtureProcess } from ${JSON.stringify(stateUrl)};`,
+    `import { cleanup, registerTeardownCallback } from ${JSON.stringify(teardownUrl)};`,
+    "test.afterEach(cleanup);",
+    'test("holds workspaces and detached process until interrupted", async () => {',
+    "  const wsA = createRouterWorkspace();",
+    "  const wsB = createPeerWorkspace(wsA);",
+    '  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", wsA.tmpRoot], { detached: true, stdio: "ignore", windowsHide: true });',
+    "  sleeper.unref();",
+    '  seedFixtureProcess({ command: "sleeper", owned: true, ownerStateDir: wsA.stateDir, pid: sleeper.pid, ppid: process.pid }, { stateDir: wsA.stateDir });',
+    "  let rejectPending;",
+    "  const pending = new Promise((_, reject) => { rejectPending = reject; });",
+    "  // Simulate a test whose in-flight op rejects during teardown, causing node:test to write to the closed stdout pipe (EPIPE).",
+    "  registerTeardownCallback(async () => {",
+    '    rejectPending(new Error("stopped by teardown"));',
+    "    await new Promise((resolve) => setTimeout(resolve, 150));",
+    "  });",
+    `  fs.writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ dirs: [wsA.tmpRoot, wsB.tmpRoot], pid: sleeper.pid }));`,
+    "  await pending;",
+    "});",
+    "",
+  ].join("\n"));
+
+  const { CCDM_E2E_KEEP_FAILED, NODE_TEST_CONTEXT, ...env } = process.env;
+  const signals = process.platform === "win32" ? ["SIGBREAK"] : ["SIGTERM", "SIGINT"];
+  for (const signal of signals) {
+    fs.rmSync(readyFile, { force: true });
+    const child = process.platform === "win32"
+      ? spawnWithCtrlBreak(process.execPath, [probeFile], { env })
+      : spawn(process.execPath, ["--test", probeFile], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const { dirs, pid } = JSON.parse(await waitForFile(readyFile));
+    try {
+      if (process.platform === "win32") sendCtrlBreak(child);
+      else child.kill(signal);
+      await closed;
+      await waitUntilGone(pid);
+      const deadline = Date.now() + 10000;
+      while (dirs.some((dir) => fs.existsSync(dir)) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      for (const dir of dirs) {
+        assert.equal(fs.existsSync(dir), false, `${signal} left workspace ${dir}`);
+      }
+    } finally {
+      if (processAlive(pid)) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* Already gone. */ }
+      }
+      for (const dir of dirs) fs.rmSync(dir, { force: true, recursive: true });
+    }
+  }
 });

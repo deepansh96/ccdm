@@ -152,7 +152,7 @@ const BREAKS = {
   "windows does not rerun a failed file": [WINDOWS, "CCDM_E2E_JOBS: 4", 'CCDM_E2E_JOBS: 4\n          CCDM_E2E_NO_RERUN: "0"'],
 
   "required list runs on windows": [REQUIRED, "windows-latest", "ubuntu-latest"],
-  "required list can fail the PR": [REQUIRED, "    timeout-minutes: 60", "    timeout-minutes: 60\n    continue-on-error: true"],
+  "required list can fail the PR": [REQUIRED, "    timeout-minutes: 120", "    timeout-minutes: 120\n    continue-on-error: true"],
   "required list reads windows-required.txt": [REQUIRED, "tests/e2e/windows-required.txt", "tests/e2e/other.txt"],
   "required list runs only the listed files": [REQUIRED, 'node tests/run-e2e.mjs "${files[@]}"', "npm test"],
   "required list refuses an empty list": [REQUIRED, "lists no files", "is fine"],

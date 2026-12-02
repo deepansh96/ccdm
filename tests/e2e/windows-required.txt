@@ -85,6 +85,15 @@ tests/e2e/usage-stats-poster.test.js
 tests/e2e/windows-installer-thread-supervisor.test.js
 tests/e2e/windows-installer-reminders.test.js
 tests/e2e/setup.test.js
+tests/e2e/peer-harness-contract.test.js
+tests/e2e/ccdm-peer.test.js
+tests/e2e/router-peer-agent-receive.test.js
+tests/e2e/router-peer-agent-reply.test.js
+tests/e2e/router-peer-agent-refusals.test.js
+tests/e2e/router-peer-agent-threads.test.js
+tests/e2e/router-peer-agent-catchup.test.js
+tests/e2e/router-peer-agent-restart.test.js
+tests/e2e/router-peer-agent-limits.test.js
 tests/e2e/agent-messages-fix-e-session.test.js
 tests/e2e/agent-messages-fix-f-docs.test.js
 tests/e2e/agent-messages-fix-f-log.test.js
