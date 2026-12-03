@@ -3079,17 +3079,18 @@ test("poster reports a DeepSeek balance and local-session coverage without quota
   const post = api.requests.find((request) => request.method === "POST");
   assert.ok(post);
   const payload = JSON.parse(post.body);
-  const codexField = payload.embeds[0].fields.find(({ name }) => name === "Codex");
-  assert.ok(codexField, "DeepSeek note should appear in the Codex field");
-  assert.match(codexField.value, /\*\*deepseek-flash\*\* \(API\)\nBalance: \*\*\$12\.34\*\*\nPaid: \$12\.34 · Granted: \$0\.00\n/);
-  assert.match(codexField.value, /\*Balance: whole account · Usage: local Codex\*/);
+  const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
+  assert.ok(othersField, "DeepSeek note should appear in the Others field");
+  assert.equal(payload.embeds[0].fields.find(({ name }) => name === "Codex"), undefined);
+  assert.match(othersField.value, /\*\*deepseek-flash\*\* \(API\)\nBalance: \*\*\$12\.34\*\*\nPaid: \$12\.34 · Granted: \$0\.00\n/);
+  assert.match(othersField.value, /\*Balance: whole account · Usage: local Codex\*/);
   // No reference is configured here, so there is no percentage or inline bar.
-  assert.doesNotMatch(codexField.value, /% left|\[[#.]+\]/);
-  assert.doesNotMatch(codexField.value, /Coverage:/);
+  assert.doesNotMatch(othersField.value, /% left|\[[#.]+\]/);
+  assert.doesNotMatch(othersField.value, /Coverage:/);
   // The fixture rollout carries the full live token split, so the local totals
   // are exact: one DeepSeek session with 1300 tokens this UTC month.
-  assert.match(codexField.value, /This month: \*\*1\.3k tokens\*\* · 1 session/);
-  assert.match(codexField.value, /Tokens: in 900 · out 400 · cached 100/);
+  assert.match(othersField.value, /This month: \*\*1\.3k tokens\*\* · 1 session/);
+  assert.match(othersField.value, /Tokens: in 900 · out 400 · cached 100/);
 
   assert.equal(balance.requests.length, 1);
   assert.equal(balance.requests[0].method, "GET");
@@ -3141,17 +3142,17 @@ test("DeepSeek coverage reports unavailable without hiding the real balance", as
   const result = await runPoster(workspace);
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   const payload = JSON.parse(api.requests.find((request) => request.method === "POST").body);
-  const codexField = payload.embeds[0].fields.find(({ name }) => name === "Codex");
-  assert.ok(codexField);
-  assert.match(codexField.value, /\*\*deepseek-flash\*\* \(API\)/);
-  assert.match(codexField.value, /Balance: \*\*\$12\.34\*\*/);
-  assert.match(codexField.value, /Paid: \$12\.34 · Granted: \$0\.00/);
+  const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
+  assert.ok(othersField);
+  assert.match(othersField.value, /\*\*deepseek-flash\*\* \(API\)/);
+  assert.match(othersField.value, /Balance: \*\*\$12\.34\*\*/);
+  assert.match(othersField.value, /Paid: \$12\.34 · Granted: \$0\.00/);
   assert.match(
-    codexField.value,
+    othersField.value,
     /This month: \*unavailable \(Local DeepSeek usage collector unavailable\)\*/,
   );
-  assert.match(codexField.value, /\*Balance: whole account · Usage: local Codex\*/);
-  assert.doesNotMatch(codexField.value, /This month: \*\*/);
+  assert.match(othersField.value, /\*Balance: whole account · Usage: local Codex\*/);
+  assert.doesNotMatch(othersField.value, /This month: \*\*/);
 });
 
 test("DeepSeek key grouping issues one balance request per distinct key", async () => {
@@ -3193,14 +3194,14 @@ test("DeepSeek key grouping issues one balance request per distinct key", async 
   const authorizations = balance.requests.map((request) => request.authorization).sort();
   assert.deepEqual(authorizations, ["Bearer sk-distinct-key-value", "Bearer sk-shared-key-value"]);
   const payload = JSON.parse(api.requests.find((request) => request.method === "POST").body);
-  const codexField = payload.embeds[0].fields.find(({ name }) => name === "Codex");
-  assert.match(codexField.value, /deepseek-mirror \+ deepseek-primary \(shared key\)/);
-  assert.match(codexField.value, /\*\*deepseek-other\*\*/);
-  assert.doesNotMatch(codexField.value, /sk-(?:shared|distinct)-key-value/);
+  const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
+  assert.match(othersField.value, /deepseek-mirror \+ deepseek-primary \(shared key\)/);
+  assert.match(othersField.value, /\*\*deepseek-other\*\*/);
+  assert.doesNotMatch(othersField.value, /sk-(?:shared|distinct)-key-value/);
   // The copied rollout is deduplicated, so the shared-key note reports the
   // exact single-copy total for this UTC month rather than double-counting it.
   assert.match(
-    codexField.value,
+    othersField.value,
     /\*\*deepseek-mirror \+ deepseek-primary \(shared key\)\*\* \(API\)\nBalance: \*\*\$12\.34\*\*\nPaid: \$12\.34 · Granted: \$0\.00\nThis month: \*\*1\.3k tokens\*\* · 1 session\nTokens: in 900 · out 400 · cached 100\n\*Balance: whole account · Usage: local Codex\*\n/,
   );
 });
@@ -3254,13 +3255,13 @@ test("malformed or redirecting DeepSeek balance responses stay unavailable and u
     const result = await runPoster(workspace);
     assert.equal(result.exitCode, 0, `${testCase.name}: ${result.stderr || result.stdout}`);
     const payload = api.requests.find((request) => request.method === "POST");
-    const codexField = JSON.parse(payload.body).embeds[0].fields.find(({ name }) => name === "Codex");
-    assert.match(codexField.value, /Balance: \*unavailable/, testCase.name);
-    assert.doesNotMatch(codexField.value, /leaked-secret/, testCase.name);
+    const othersField = JSON.parse(payload.body).embeds[0].fields.find(({ name }) => name === "Others");
+    assert.match(othersField.value, /Balance: \*unavailable/, testCase.name);
+    assert.doesNotMatch(othersField.value, /leaked-secret/, testCase.name);
     assert.doesNotMatch(result.stdout + result.stderr, /leaked-secret/, testCase.name);
     assert.ok(!(result.stdout + result.stderr).includes(home), testCase.name);
     if (testCase.expect) {
-      assert.match(codexField.value, testCase.expect, testCase.name);
+      assert.match(othersField.value, testCase.expect, testCase.name);
     }
     assert.equal(balance.requests.filter((request) => request.path === "/leaked-secret-body").length, 0, testCase.name);
   }
@@ -3656,9 +3657,9 @@ test("scheduled poster posts a referenced DeepSeek block with the inline used-ba
   assert.equal(posts[0].contentType, "application/json");
   assert.doesNotMatch(posts[0].body, /multipart\/form-data/);
   assert.doesNotMatch(posts[0].body, /filename="[^"]*\.png"/);
-  const codexField = JSON.parse(posts[0].body).embeds[0].fields.find(({ name }) => name === "Codex");
+  const othersField = JSON.parse(posts[0].body).embeds[0].fields.find(({ name }) => name === "Others");
   assert.equal(
-    codexField.value,
+    othersField.value,
     [
       "**deepseek-flash** (API)",
       "Balance: `[###########....]` **75% used · 25% left** · $12.34 of $50.00 ref",
@@ -3670,6 +3671,141 @@ test("scheduled poster posts a referenced DeepSeek block with the inline used-ba
   );
   assert.equal(balance.requests.length, 1);
   assert.doesNotMatch(result.stdout + result.stderr, /sk-fixture-deepseek-key/);
+});
+
+test("poster places DeepSeek and OpenRouter in a separate Others section after Antigravity while keeping pure Codex in Codex", async () => {
+  const workspace = createWorkspace();
+  const api = await startPosterApi();
+  const deepseekApi = await startDeepseekBalanceApi();
+  const openrouterRequests = [];
+  const openrouterServer = http.createServer((req, res) => {
+    openrouterRequests.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
+    if (req.url === "/api/v1/credits") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: { total_credits: 20, total_usage: 2 } }));
+      return;
+    }
+    if (req.url === "/api/v1/key") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: { usage: 0.4, usage_daily: 0.09, usage_weekly: 0.4, usage_monthly: 0.36 } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => openrouterServer.listen(0, "127.0.0.1", resolve));
+  const openrouterBaseUrl = `http://127.0.0.1:${openrouterServer.address().port}`;
+  try {
+    installDeepseekUsageHelper(workspace);
+    const codexHome = path.join(workspace.homeDir, ".codex-main");
+    fs.mkdirSync(codexHome, { recursive: true });
+    const deepseekHome = seedDeepseekHome(workspace, "deepseek", {
+      marker: { version: 1, provider: "deepseek" },
+      key: "sk-fixture-deepseek-key",
+      session: true,
+    });
+    const openrouterHome = path.join(workspace.homeDir, ".codex-openrouter");
+    fs.mkdirSync(openrouterHome, { recursive: true });
+    fs.chmodSync(openrouterHome, 0o700);
+    fs.writeFileSync(
+      path.join(openrouterHome, "ccdm-openrouter.json"),
+      `${JSON.stringify({ version: 1, provider: "openrouter", model: "~openai/gpt-luna-latest" })}\n`,
+    );
+    fs.writeFileSync(path.join(openrouterHome, "api-key"), "sk-or-v1-fixture-openrouter-key\n", { mode: 0o600 });
+    fs.chmodSync(path.join(openrouterHome, "api-key"), 0o600);
+
+    seedPosterWorkspace(workspace, api.baseUrl, {
+      deepseek_base_url: deepseekApi.baseUrl,
+      openrouter_base_url: openrouterBaseUrl,
+    });
+    fs.writeFileSync(
+      path.join(workspace.repoDir, "registry.json"),
+      `${JSON.stringify({
+        projects: {},
+        default_codex_account: "codex-main",
+        codex_accounts: {
+          "codex-main": codexHome,
+          deepseek: deepseekHome,
+          openrouter: openrouterHome,
+        },
+      }, null, 2)}\n`,
+    );
+
+    const result = await runPoster(workspace, {
+      env: {
+        CCDM_FIXTURE_CODEX_RATE_LIMITS: JSON.stringify({
+          planType: "chatgpt",
+          primary: { usedPercent: 18, windowDurationMins: 10080 },
+        }),
+      },
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+    const payload = JSON.parse(api.requests.find((request) => request.method === "POST").body);
+    assert.deepEqual(
+      payload.embeds[0].fields.map(({ name }) => name),
+      ["Claude Code", "Codex", "Others"],
+    );
+    const codexField = payload.embeds[0].fields.find(({ name }) => name === "Codex");
+    const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
+    assert.match(codexField.value, /\*\*codex-main\*\*/);
+    assert.doesNotMatch(codexField.value, /deepseek|openrouter/i);
+    assert.match(othersField.value, /\*\*deepseek\*\* \(API\)/);
+    assert.match(
+      othersField.value,
+      /\*\*openrouter\*\* \(API\)\nBalance: `\[#\.\.\.\.\.\.\.\.\.\.\.\.\.\.\]` \*\*10% used · 90% left\*\* · \$18\.00 of \$20\.00\nKey spend: \$0\.09 today · \$0\.40 7d · \$0\.36 month\n\*Balance: whole account · Key spend: this API key\*/,
+    );
+    assert.equal(readState(workspace.stateDir).fixtures.codex.stdioInvocations.length, 1);
+    assert.deepEqual(
+      openrouterRequests.map(({ path: reqPath, authorization }) => [reqPath, authorization]),
+      [
+        ["/api/v1/credits", "Bearer sk-or-v1-fixture-openrouter-key"],
+        ["/api/v1/key", "Bearer sk-or-v1-fixture-openrouter-key"],
+      ],
+    );
+    assert.doesNotMatch(result.stdout + result.stderr + othersField.value, /sk-or-v1-fixture-openrouter-key/);
+  } finally {
+    await new Promise((resolve) => openrouterServer.close(resolve));
+  }
+});
+
+test("OpenRouter balance responses refuse redirects, malformed payloads, and non-loopback overrides without leaking keys", async () => {
+  const workspace = createWorkspace();
+  const api = await startPosterApi();
+  const openrouterRequests = [];
+  const openrouterServer = http.createServer((req, res) => {
+    openrouterRequests.push(req.url);
+    res.writeHead(302, { Location: "/leaked-openrouter-redirect" });
+    res.end("sk-or-v1-leaked-body");
+  });
+  await new Promise((resolve) => openrouterServer.listen(0, "127.0.0.1", resolve));
+  const openrouterBaseUrl = `http://127.0.0.1:${openrouterServer.address().port}`;
+  try {
+    const openrouterHome = path.join(workspace.homeDir, ".codex-openrouter");
+    fs.mkdirSync(openrouterHome, { recursive: true });
+    fs.chmodSync(openrouterHome, 0o700);
+    fs.writeFileSync(
+      path.join(openrouterHome, "ccdm-openrouter.json"),
+      `${JSON.stringify({ version: 1, provider: "openrouter" })}\n`,
+    );
+    fs.writeFileSync(path.join(openrouterHome, "api-key"), "sk-or-v1-secret-test-key\n", { mode: 0o600 });
+    fs.chmodSync(path.join(openrouterHome, "api-key"), 0o600);
+    seedPosterWorkspace(workspace, api.baseUrl, { openrouter_base_url: openrouterBaseUrl });
+    fs.writeFileSync(
+      path.join(workspace.repoDir, "registry.json"),
+      `${JSON.stringify({ projects: {}, codex_accounts: { openrouter: openrouterHome } }, null, 2)}\n`,
+    );
+
+    const result = await runPoster(workspace);
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+    const payload = JSON.parse(api.requests.find((request) => request.method === "POST").body);
+    const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
+    assert.ok(othersField);
+    assert.match(othersField.value, /Balance: \*unavailable/);
+    assert.doesNotMatch(othersField.value + result.stdout + result.stderr, /sk-or-v1-secret-test-key|leaked-body/);
+    assert.equal(openrouterRequests.includes("/leaked-openrouter-redirect"), false);
+  } finally {
+    await new Promise((resolve) => openrouterServer.close(resolve));
+  }
 });
 
 test("scheduled poster never renders or attaches images even when the renderer is missing", async () => {

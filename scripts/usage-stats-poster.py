@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post a text-only Claude, Codex and Antigravity Usage Report to one Discord channel."""
+"""Post a text-only Claude, Codex, Antigravity and Others Usage Report to one Discord channel."""
 
 import argparse
 import contextlib
@@ -80,6 +80,19 @@ DEEPSEEK_AMOUNT_PATTERN = re.compile(r"^\d{1,24}(?:\.\d{1,8})?$")
 # balance row in any other currency is treated as malformed rather than shown.
 DEEPSEEK_CURRENCIES = ("CNY", "USD")
 DEEPSEEK_KEY_PATTERN = re.compile(r"^sk-[A-Za-z0-9_-]+$")
+OPENROUTER_MARKER_NAME = "ccdm-openrouter.json"
+OPENROUTER_KEY_NAME = "api-key"
+OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai"
+OPENROUTER_CREDITS_ENDPOINT = "/api/v1/credits"
+OPENROUTER_KEY_ENDPOINT = "/api/v1/key"
+OPENROUTER_MARKER_MAX_BYTES = 4 * 1024
+OPENROUTER_KEY_MAX_BYTES = 4 * 1024
+OPENROUTER_RESPONSE_MAX_BYTES = 64 * 1024
+OPENROUTER_KEY_PATTERN = re.compile(r"^sk-or-v1-[A-Za-z0-9_-]+$")
+OPENROUTER_FOOTER = "*Balance: whole account · Key spend: this API key*"
+OPENROUTER_BALANCE_ONLY_FOOTER = "*Balance: whole account*"
+OTHERS_FIELD_NAME = "Others"
+OTHERS_SOURCES = frozenset({"deepseek", "openrouter"})
 HISTORY_SCHEMA_VERSION = 1
 CLAUDE_PRICES = {
     "claude-haiku-4-5": (1.0, 5.0),
@@ -582,6 +595,11 @@ def parse_config(raw):
     deepseek_base_url = _parse_loopback_base_url(deepseek_base_url, "deepseek_base_url") or DEEPSEEK_DEFAULT_BASE_URL
     deepseek_balance_references = _parse_deepseek_balance_references(raw.get("deepseek_balance_references"))
 
+    openrouter_base_url = raw.get("openrouter_base_url")
+    if openrouter_base_url is None:
+        openrouter_base_url = os.environ.get("CCDM_OPENROUTER_BASE_URL")
+    openrouter_base_url = _parse_loopback_base_url(openrouter_base_url, "openrouter_base_url") or OPENROUTER_DEFAULT_BASE_URL
+
     history_value = raw.get(
         "history_db_path",
         raw.get("history_path", raw.get("usage_history_path", raw.get("usage_history_db"))),
@@ -607,6 +625,7 @@ def parse_config(raw):
         or "https://discord.com",
         "deepseek_base_url": deepseek_base_url,
         "deepseek_balance_references": deepseek_balance_references,
+        "openrouter_base_url": openrouter_base_url,
         "claude_api_accounts": normalized_accounts,
         "history_db_path": history_db_path,
     }
@@ -1295,6 +1314,8 @@ def get_codex_home_stats(codex_home, label):
         # A DeepSeek-backed root Codex session still runs through the Codex
         # app-server; only this rate-limit query is skipped.
         return _deepseek_home_report(codex_home, label)
+    if is_openrouter_home(codex_home):
+        return _openrouter_home_report(codex_home, label)
     live = read_codex_rate_limits(codex_home)
     if isinstance(live, dict):
         return format_codex_rate_limits(live, label)
@@ -2458,23 +2479,283 @@ def _deepseek_home_report(home, label, now=None, usage_module=_DEEPSEEK_USAGE_UN
     return "\n".join([f"**{label}** (API)"] + text_lines)
 
 
+def is_openrouter_home(home):
+    """Return True only for a home carrying the CCDM OpenRouter setup marker."""
+    if not isinstance(home, Path):
+        return False
+    try:
+        if not home.is_dir():
+            return False
+    except OSError:
+        return False
+    text = _read_bounded_regular_text(home / OPENROUTER_MARKER_NAME, OPENROUTER_MARKER_MAX_BYTES)
+    if text is None:
+        return False
+    try:
+        marker = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return isinstance(marker, dict) and marker.get("version") == 1 and marker.get("provider") == "openrouter"
+
+
+def read_openrouter_key(home):
+    """Return a validated private API key from an OpenRouter home, else ``None``."""
+    if not isinstance(home, Path):
+        return None
+    text = _read_bounded_regular_text(home / OPENROUTER_KEY_NAME, OPENROUTER_KEY_MAX_BYTES, private=True)
+    if text is None:
+        return None
+    key = text.strip()
+    if not OPENROUTER_KEY_PATTERN.fullmatch(key):
+        return None
+    return key
+
+
+def _openrouter_account_groups(accounts):
+    """Group configured OpenRouter homes by their private key digest (memory-only)."""
+    groups = []
+    by_digest = {}
+    for account in accounts:
+        home = account.get("home")
+        label = _safe_label(account.get("label"), "OpenRouter")
+        if not is_openrouter_home(home):
+            continue
+        key = read_openrouter_key(home)
+        if key is None:
+            groups.append({
+                "label": label,
+                "aliases": [label],
+                "homes": [home],
+                "key": None,
+                "digest": None,
+            })
+            continue
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        group = by_digest.get(digest)
+        if group is None:
+            group = {"label": label, "aliases": [label], "homes": [home], "key": key, "digest": digest}
+            by_digest[digest] = group
+            groups.append(group)
+            continue
+        group["homes"].append(home)
+        if label not in group["aliases"]:
+            group["aliases"].append(label)
+
+    for group in groups:
+        aliases = sorted(group["aliases"])
+        if not aliases:
+            group["label"] = "OpenRouter"
+        elif len(aliases) == 1:
+            group["label"] = aliases[0]
+        elif len(aliases) <= 3:
+            group["label"] = " + ".join(aliases) + " (shared key)"
+        else:
+            group["label"] = f"{aliases[0]} +{len(aliases) - 1} more (shared key)"
+    return groups
+
+
+def _openrouter_request_origin(base_url):
+    """Allow only the fixed official OpenRouter origin or a literal loopback test origin."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise PosterError("OpenRouter endpoint was not a supported origin")
+    candidate = base_url.strip().rstrip("/")
+    if candidate == OPENROUTER_DEFAULT_BASE_URL:
+        return OPENROUTER_DEFAULT_BASE_URL
+    loopback = _parse_loopback_base_url(candidate, "openrouter_base_url")
+    if loopback is None:
+        raise PosterError("OpenRouter endpoint was not a supported origin")
+    return loopback
+
+
+def _openrouter_non_negative_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def parse_openrouter_credits(payload):
+    """Return sanitized OpenRouter credits data or raise ``PosterError``."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise PosterError("OpenRouter credits response was malformed")
+    total_credits = _openrouter_non_negative_number(data.get("total_credits"))
+    total_usage = _openrouter_non_negative_number(data.get("total_usage"))
+    if total_credits is None or total_usage is None:
+        raise PosterError("OpenRouter credits response was malformed")
+    remaining = max(0.0, total_credits - total_usage)
+    return {
+        "total_credits": total_credits,
+        "total_usage": total_usage,
+        "remaining": remaining,
+    }
+
+
+def parse_openrouter_key_info(payload):
+    """Return sanitized OpenRouter key spend data, or ``None`` when malformed."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    spend = {}
+    for field in ("usage", "usage_daily", "usage_weekly", "usage_monthly", "limit", "limit_remaining"):
+        value = _openrouter_non_negative_number(data.get(field))
+        if value is not None:
+            spend[field] = value
+    return spend or None
+
+
+def _openrouter_get_json(origin, endpoint, key, label, opener=None, timeout=10):
+    request = Request(
+        f"{origin}{endpoint}",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": "ccdm-usage-stats-poster/1.0",
+        },
+        method="GET",
+    )
+    client = opener or _deepseek_opener()
+    try:
+        with client.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            if not 200 <= status < 300:
+                raise PosterHTTPError(label, status)
+            raw = response.read(OPENROUTER_RESPONSE_MAX_BYTES + 1)
+    except HTTPError as error:
+        raise PosterHTTPError(label, error.code) from None
+    except (URLError, TimeoutError, OSError):
+        raise PosterError(f"{label} request failed; check the endpoint and try again") from None
+    if len(raw) > OPENROUTER_RESPONSE_MAX_BYTES:
+        raise PosterError(f"{label} response was too large")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        raise PosterError(f"{label} response was malformed") from None
+
+
+def fetch_openrouter_balance(key, base_url, opener=None, timeout=10):
+    """Fetch OpenRouter account credits and best-effort key spend."""
+    origin = _openrouter_request_origin(base_url)
+    credits_data = parse_openrouter_credits(
+        _openrouter_get_json(origin, OPENROUTER_CREDITS_ENDPOINT, key, "OpenRouter credits", opener=opener, timeout=timeout)
+    )
+    key_info = None
+    try:
+        key_info = parse_openrouter_key_info(
+            _openrouter_get_json(origin, OPENROUTER_KEY_ENDPOINT, key, "OpenRouter key", opener=opener, timeout=timeout)
+        )
+    except PosterError:
+        key_info = None
+    return {**credits_data, "key_info": key_info}
+
+
+def _openrouter_balance_state(key, base_url, fetcher):
+    if key is None:
+        return {"status": "unavailable", "reason": "OpenRouter API key unavailable"}
+    try:
+        return {"status": "available", **fetcher(key, base_url)}
+    except PosterHTTPError as error:
+        return {"status": "unavailable", "reason": f"OpenRouter balance unavailable (HTTP {error.status})"}
+    except PosterError:
+        return {"status": "unavailable", "reason": "OpenRouter balance unavailable"}
+
+
+def _fmt_usd(amount):
+    return f"${amount:.2f}"
+
+
+def _openrouter_display(balance):
+    """Return (note_lines, text_lines) for one OpenRouter key group."""
+    text_lines = []
+    has_key_spend = False
+    if isinstance(balance, dict) and balance.get("status") == "available":
+        total = balance["total_credits"]
+        remaining = balance["remaining"]
+        if total > 0:
+            used_pct = max(0.0, min(100.0, (1.0 - remaining / total) * 100.0))
+            left_pct = max(0.0, min(100.0, (remaining / total) * 100.0))
+            filled = int(round(used_pct / 100.0 * 15))
+            bar = f"`[{'#' * filled}{'.' * (15 - filled)}]`"
+            text_lines.append(
+                f"Balance: {bar} **{used_pct:.0f}% used · {left_pct:.0f}% left**"
+                f" · {_fmt_usd(remaining)} of {_fmt_usd(total)}"
+            )
+        else:
+            text_lines.append(f"Balance: **{_fmt_usd(remaining)}**")
+        key_info = balance.get("key_info") if isinstance(balance.get("key_info"), dict) else {}
+        spend_parts = []
+        if "usage_daily" in key_info:
+            spend_parts.append(f"{_fmt_usd(key_info['usage_daily'])} today")
+        if "usage_weekly" in key_info:
+            spend_parts.append(f"{_fmt_usd(key_info['usage_weekly'])} 7d")
+        if "usage_monthly" in key_info:
+            spend_parts.append(f"{_fmt_usd(key_info['usage_monthly'])} month")
+        if not spend_parts and "usage" in key_info:
+            spend_parts.append(f"{_fmt_usd(key_info['usage'])} total")
+        if spend_parts:
+            has_key_spend = True
+            text_lines.append("Key spend: " + " · ".join(spend_parts))
+    else:
+        reason = _safe_label(balance.get("reason") if isinstance(balance, dict) else None, "not reported")
+        text_lines.append(f"Balance: *unavailable ({reason})*")
+    text_lines.append(OPENROUTER_FOOTER if has_key_spend else OPENROUTER_BALANCE_ONLY_FOOTER)
+    return list(text_lines), list(text_lines)
+
+
+def collect_openrouter_metrics(config, registry, balance_fetcher=None):
+    """Return display-only OpenRouter balance notes without quota/history cards."""
+    config = config if isinstance(config, dict) else {}
+    base_url = config.get("openrouter_base_url") or OPENROUTER_DEFAULT_BASE_URL
+    fetcher = balance_fetcher or fetch_openrouter_balance
+    metrics = []
+    for group in _openrouter_account_groups(discover_codex_accounts(registry)):
+        label = group["label"]
+        balance = _openrouter_balance_state(group.get("key"), base_url, fetcher)
+        note_lines, text_lines = _openrouter_display(balance)
+        metrics.append({
+            "provider": "openrouter",
+            "account": label,
+            "limits": [],
+            "source": "openrouter",
+            "dashboard_note": {"title": f"{label} · API", "lines": note_lines},
+            "text": "\n".join([f"**{label}** (API)"] + text_lines),
+            "status": "available" if balance.get("status") == "available" else "unavailable",
+            "reason": None if balance.get("status") == "available" else balance.get("reason"),
+            "balance": balance,
+        })
+    return metrics
+
+
+def _openrouter_home_report(home, label, balance_fetcher=None):
+    fetcher = balance_fetcher or fetch_openrouter_balance
+    balance = _openrouter_balance_state(read_openrouter_key(home), OPENROUTER_DEFAULT_BASE_URL, fetcher)
+    _, text_lines = _openrouter_display(balance)
+    return "\n".join([f"**{label}** (API)"] + text_lines)
+
+
 def collect_codex_metrics(
-    registry, config=None, now=None, deepseek_usage=_DEEPSEEK_USAGE_UNSET, deepseek_balance=None, credit_history=None
+    registry,
+    config=None,
+    now=None,
+    deepseek_usage=_DEEPSEEK_USAGE_UNSET,
+    deepseek_balance=None,
+    openrouter_balance=None,
+    credit_history=None,
 ):
     """Return structured current Codex metrics without retaining source paths.
 
-    DeepSeek homes bypass the subscription rate-limit request: their live
-    balance comes from the DeepSeek HTTP API and their local totals from the
-    sibling collector, so no Codex rate-limit websocket/stdio call is made for
-    them.  A DeepSeek-backed root Codex session still runs through the Codex
-    app-server; only this rate-limit query is skipped.
+    DeepSeek and OpenRouter homes bypass the subscription rate-limit request:
+    their live balances come from their own HTTP APIs and render under the
+    separate ``Others`` section of the Usage Report.
     """
     metrics = []
     credit_now = now or _utc_now()
     for account in discover_codex_accounts(registry):
         home = account["home"]
         label = account["label"]
-        if is_deepseek_home(home):
+        if is_deepseek_home(home) or is_openrouter_home(home):
             continue
         if home is None or not home.is_dir() or not os.access(home, os.R_OK | os.X_OK):
             metrics.append({
@@ -2509,12 +2790,20 @@ def collect_codex_metrics(
                 "status": "unavailable", "reason": "No recent usage data",
             }], "text": "\n".join(text),
         })
-    return metrics + collect_deepseek_metrics(
-        config,
-        registry,
-        now=now,
-        usage_module=deepseek_usage,
-        balance_fetcher=deepseek_balance,
+    return (
+        metrics
+        + collect_deepseek_metrics(
+            config,
+            registry,
+            now=now,
+            usage_module=deepseek_usage,
+            balance_fetcher=deepseek_balance,
+        )
+        + collect_openrouter_metrics(
+            config,
+            registry,
+            balance_fetcher=openrouter_balance,
+        )
     )
 
 
@@ -2864,18 +3153,29 @@ def _pack_field_values(blocks):
 
 
 def _usage_report_values(claude_metrics, codex_metrics):
-    """Build the bounded text field values used by manual and scheduled reports.
+    """Build the bounded text field values for Claude Code and pure Codex accounts.
 
-    Returns ``(claude_values, codex_values)``: lists of field values, one field
-    per list item, with ``codex_values`` ``None`` when there is no Codex text.
+    Third-party API providers (DeepSeek, OpenRouter) are split into the
+    separate ``Others`` section via ``_others_report_values``.
     """
     def blocks(metrics):
         return [metric["text"] for metric in metrics if isinstance(metric.get("text"), str) and metric["text"]]
 
-    return _pack_field_values(blocks(claude_metrics)) or [""], _pack_field_values(blocks(codex_metrics)) or None
+    pure_codex = [metric for metric in codex_metrics if metric.get("source") not in OTHERS_SOURCES]
+    return _pack_field_values(blocks(claude_metrics)) or [""], _pack_field_values(blocks(pure_codex)) or None
 
 
-def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
+def _others_report_values(codex_metrics):
+    """Return the Others field values (DeepSeek, OpenRouter), or ``None`` when empty."""
+    blocks = [
+        metric["text"]
+        for metric in codex_metrics or []
+        if metric.get("source") in OTHERS_SOURCES and isinstance(metric.get("text"), str) and metric["text"]
+    ]
+    return _pack_field_values(blocks) or None
+
+
+def _usage_report_embed(claude_value, codex_value=None, agy_value=None, others_value=None):
     """Return the original text-only Usage Report embed.
 
     Each value may be one string or a list of field values; a provider's
@@ -2892,7 +3192,12 @@ def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
         "footer": {"text": timestamp},
     }
     providers = []
-    for name, values in (("Claude Code", claude_value), ("Codex", codex_value), (AGY_FIELD_NAME, agy_value)):
+    for name, values in (
+        ("Claude Code", claude_value),
+        ("Codex", codex_value),
+        (AGY_FIELD_NAME, agy_value),
+        (OTHERS_FIELD_NAME, others_value),
+    ):
         if values is not None:
             providers.append([
                 {"name": name if index == 0 else f"{name} (cont.)", "value": value, "inline": True}
@@ -2916,9 +3221,9 @@ def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
     return embed
 
 
-def post_to_discord(config, bot_token, claude_value, codex_value=None, agy_value=None):
+def post_to_discord(config, bot_token, claude_value, codex_value=None, agy_value=None, others_value=None):
     """Post the existing text-only Usage Report and return the Discord message id."""
-    embed = _usage_report_embed(claude_value, codex_value, agy_value)
+    embed = _usage_report_embed(claude_value, codex_value, agy_value, others_value)
     request = Request(
         f"{config['discord_base_url'].rstrip('/')}/api/v10/channels/{config['discord_channel_id']}/messages",
         data=json.dumps({"embeds": [embed]}).encode("utf-8"),
@@ -3010,6 +3315,26 @@ def _deepseek_history_card(metric):
     return card
 
 
+def _openrouter_history_card(metric):
+    """The OpenRouter balance card a Windows collect-only snapshot records."""
+    balance = metric.get("balance") if isinstance(metric.get("balance"), dict) else {}
+    available = balance.get("status") == "available"
+    card = {
+        "provider": "openrouter",
+        "account": _safe_label(metric.get("account"), "unknown"),
+        "window": "balance",
+        "available": available,
+        "status": "available" if available else "unavailable",
+    }
+    if available:
+        card["total_credits"] = round(float(balance.get("total_credits", 0.0)), 6)
+        card["total_usage"] = round(float(balance.get("total_usage", 0.0)), 6)
+        card["remaining"] = round(float(balance.get("remaining", 0.0)), 6)
+    else:
+        card["reason"] = _safe_label(metric.get("reason"), "OpenRouter balance unavailable")[:200]
+    return card
+
+
 def _safe_history_cards(metrics):
     cards = []
     for metric in metrics:
@@ -3017,6 +3342,9 @@ def _safe_history_cards(metrics):
             continue
         if COLLECT_ONLY_PLATFORM and metric.get("source") == "deepseek":
             cards.append(_deepseek_history_card(metric))
+            continue
+        if COLLECT_ONLY_PLATFORM and metric.get("source") == "openrouter":
+            cards.append(_openrouter_history_card(metric))
             continue
         provider = _safe_label(metric.get("provider"), "usage").lower()
         account = _safe_label(metric.get("account"), "unknown")
@@ -3602,7 +3930,13 @@ def main(argv=None):
                 registry, config, credit_history=_codex_credit_history(config, _utc_now())
             )
             claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
-            embed = _usage_report_embed(claude_value, codex_value, _agy_report_values(collect_agy_metrics(registry=registry)))
+            others_value = _others_report_values(codex_metrics)
+            embed = _usage_report_embed(
+                claude_value,
+                codex_value,
+                _agy_report_values(collect_agy_metrics(registry=registry)),
+                others_value,
+            )
             print("\n\n".join(f"## {field['name']}\n{field['value']}" for field in embed["fields"]))
             print("\n(dry run: nothing was posted or recorded)")
             return 0
@@ -3627,7 +3961,8 @@ def main(argv=None):
             )
             claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
             agy_value = _agy_report_values(collect_agy_metrics(registry=registry))
-            message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
+            others_value = _others_report_values(codex_metrics)
+            message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value, others_value)
             print(f"Posted (message ID: {message_id})")
             return 0
 
@@ -3640,6 +3975,7 @@ def main(argv=None):
         metrics = claude_metrics + codex_metrics + agy_metrics
         claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
         agy_value = _agy_report_values(agy_metrics)
+        others_value = _others_report_values(codex_metrics)
         current_payload = {
             "schema_version": 1,
             "generated_at": _iso_utc(_floor_utc(now, 10)),
@@ -3666,7 +4002,7 @@ def main(argv=None):
                 # produced.  The retired renderer/upload helpers stay defined
                 # for API back-compat but are never invoked here.
                 try:
-                    message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
+                    message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value, others_value)
                 except AmbiguousPostError:
                     # Prefer a possibly missed slot over a duplicate report:
                     # later runs in this slot must not post again.
