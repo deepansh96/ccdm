@@ -31,7 +31,7 @@ A 3-minute captioned walkthrough for a first setup: create the root bot once on 
 - **Setup:** [Prerequisites](#prerequisites) · [Creating the root bot](#creating-the-root-bot) · [Quick Start](#quick-start) · [Manual Setup](#manual-setup) · [Registering a New Project](#registering-a-new-project)
 - **Concepts:** [How It Works](#how-it-works) · [The Router](#the-router) · [Session Scope](#session-scope) · [Project sessions](#project-sessions) · [Thread Conversations](#thread-conversations) · [Agent Messages](#agent-messages) · [Accounts and homes](#accounts-and-homes) · [Project Guests](#project-guests) · [Project Conversation state](#project-conversation-state) · [Usage Report](#usage-report)
 - **Operations:** [Commands](#commands) · [Resuming a conversation](#resuming-a-conversation) · [Router operations](#router-operations) · [Cutover and retirement](#cutover-and-retirement) · [Scheduled Usage Stats Poster](#scheduled-usage-stats-poster) · [Auto-Start on Reboot](#auto-start-on-reboot-macos) · [Preventing Sleep](#preventing-sleep) · [Running on Windows](#running-on-windows)
-- **Reference:** [Configuration reference](#configuration-reference) · [Security Note](#security-note) · [Troubleshooting](#troubleshooting) · [Limitations](#limitations) · [File Structure](#file-structure) · [Global Skills](#global-skills)
+- **Reference:** [Configuration reference](#configuration-reference) · [Security Note](#security-note) · [Troubleshooting](#troubleshooting) · [Limitations](#limitations) · [File Structure](#file-structure) · [Custom Discord Desktop Setup (Optional)](#custom-discord-desktop-setup-optional) · [Global Skills](#global-skills)
 
 ## How It Works
 
@@ -1385,6 +1385,7 @@ ccdm/
   skills/
     restart-self.md          # /restart-self skill — agent self-restart
     check-context.md         # /check-context skill — context window usage check
+  custom-discord-setup/      # Optional BetterDiscord theme, 8 plugins, exporters & macOS LaunchAgents
   tests/                     # E2E suite against local fakes (npm test); see tests/e2e/README.md
 ```
 
@@ -1822,6 +1823,13 @@ A Mac and a Windows PC can run CCDM in the same Discord server.
 - **Cross-machine Agent Messages.** Once you create a private Peer Channel by hand and link the two machines with `scripts\ccdm peer` and `scripts\ccdm agent-messages`, agents on one machine can send bounded text requests to agents on the other (and wait for a sleeping machine until expiry); see [Across Peer Machines](#across-peer-machines).
 - **Usage.** Both machines can use the same accounts. Only the Mac posts the usage report; Windows only collects.
 - **What the Windows bot can still do in the server.** Whatever `@everyone` may do, and read the audit log.
+
+## Custom Discord Desktop Setup (Optional)
+
+> [!WARNING]
+> BetterDiscord and Discord client modifications violate Discord's Terms of Service; account action is possible. This folder is completely optional, independent of CCDM itself, and not affiliated with or endorsed by Discord, BetterDiscord, or the theme author.
+
+`custom-discord-setup/` bundles an optional BetterDiscord setup built around CCDM: a rebuilt Frosted Glass theme and eight desktop plugins (Usage panel, Health panel, Controls panel, Agents inbox/header/command bar, Reply reader, Channel panes, Pinned channels, and Prompt pad) plus macOS LaunchAgent exporters (`com.ccdm.bd-*`). See [custom-discord-setup/README.md](custom-discord-setup/README.md) for installation, usage, and removal.
 
 ## Global Skills
 

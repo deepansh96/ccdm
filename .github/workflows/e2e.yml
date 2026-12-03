@@ -43,6 +43,11 @@ jobs:
 
       - run: npm test
 
+      - name: Run custom-discord-setup Python tests
+        run: |
+          python3 -I custom-discord-setup/harness/test_export.py
+          python3 -I custom-discord-setup/agents/test_ccdm_state.py
+
   windows-e2e:
     name: windows-e2e (Node ${{ matrix.node }}, shard ${{ matrix.shard }})
     runs-on: windows-latest
@@ -147,6 +152,7 @@ jobs:
         run: |
           "$(/usr/bin/python3 -m site --user-base)/bin/vermin" --target=3.9- --eval-annotations --violations scripts/
           /usr/bin/python3 tests/e2e/support/python_floor.py annotations scripts
+          /usr/bin/python3 tests/e2e/support/python_floor.py annotations custom-discord-setup
 
       - name: Import every ccdmlib module
         run: /usr/bin/python3 tests/e2e/support/python_floor.py imports scripts
@@ -157,6 +163,12 @@ jobs:
           /usr/bin/python3 scripts/conversation-reminder-service.py --help > /dev/null
           /usr/bin/python3 scripts/usage-stats-poster.py --help > /dev/null
           /usr/bin/python3 -c "import runpy; runpy.run_path('scripts/resolve-codex-home.py', run_name='floor_check')"
+
+      - name: Run custom-discord-setup Python tests
+        run: |
+          /usr/bin/python3 -I custom-discord-setup/harness/test_export.py
+          /usr/bin/python3 -I custom-discord-setup/agents/test_ccdm_state.py
+          /usr/bin/python3 -I custom-discord-setup/harness/test_install.py
 
       - run: npm ci --omit=optional
 

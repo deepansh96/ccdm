@@ -1,0 +1,178 @@
+[
+  {
+    "name": "emoji-ab-basic",
+    "messages": [
+      {"id": "s1", "content": "Which caching strategy fits best?\n🇦 Keep in-memory LRU\n🇧 Write through to Redis"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B"], "question": "Which caching strategy fits best?"}
+  },
+  {
+    "name": "emoji-five-options-a-to-e",
+    "messages": [
+      {"id": "s2", "content": "Pick a schedule window:\n🇦 02:00 UTC\n🇧 06:00 UTC\n🇨 10:00 UTC\n🇩 14:00 UTC\n🇪 18:00 UTC"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C", "D", "E"], "question": ""}
+  },
+  {
+    "name": "emoji-six-options-a-to-f",
+    "messages": [
+      {"id": "s3", "content": "Which region should host the canary?\n🇦 us-east\n🇧 us-west\n🇨 eu-central\n🇩 eu-west\n🇪 ap-south\n🇫 ap-northeast"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C", "D", "E", "F"], "question": "Which region should host the canary?"}
+  },
+  {
+    "name": "bold-letter-parens",
+    "messages": [
+      {"id": "s4", "content": "How should I format the export?\n**A) Compact JSON**\n**B) Pretty-printed JSON**\n**C) NDJSON stream**"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C"], "question": "How should I format the export?"}
+  },
+  {
+    "name": "bold-letter-dots",
+    "messages": [
+      {"id": "s5", "content": "Ready to switch the default?\n**A. Keep old default**\n**B. Enable new default**"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B"], "question": "Ready to switch the default?"}
+  },
+  {
+    "name": "options-with-unindented-explanation-lines",
+    "messages": [
+      {"id": "s6", "content": "Which retry design do you prefer?\n🇦 Fixed backoff with cap\n- Simplest to reason about\n- Predictable queue depth\nLow risk for existing tenants.\n🇧 Exponential backoff with jitter\n- Spreads load during outages\n- Matches the payment worker\nSlightly harder to test.\n🇨 Dead-letter queue only\n- Zero automatic retries"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C"], "question": "Which retry design do you prefer?"}
+  },
+  {
+    "name": "options-with-single-blank-line-and-paragraphs",
+    "messages": [
+      {"id": "s7", "content": "Choose the migration path:\n**A) Online dual-write**\nWrites go to both tables during the window.\nBackfill runs in small batches.\n\n**B) Brief read-only maintenance**\nPauses writes for 30 seconds.\nZero dual-write complexity."}
+    ],
+    "expect": {"shown": true, "options": ["A", "B"], "question": ""}
+  },
+  {
+    "name": "options-closed-by-two-blank-lines",
+    "messages": [
+      {"id": "s8", "content": "Note:\nA) Only one item here\n\n\nB) Unrelated item far below"}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "options-closed-by-heading",
+    "messages": [
+      {"id": "s9", "content": "Which logger should I keep?\nA) Structured JSON\nB) Plain text\n## Extra notes\nC) Ignored after heading"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B"], "question": "Which logger should I keep?"}
+  },
+  {
+    "name": "lettered-options-followed-by-numbered-steps",
+    "messages": [
+      {"id": "s10", "content": "Which rollout should we use?\n**A) Canary 5%**\n**B) Canary 25%**\n**C) Full rollout**\n\nOnce you pick, I will:\n1. Update the feature flag\n2. Watch error rates for 10 minutes\n3. Post the summary here"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C"], "question": "Which rollout should we use?"}
+  },
+  {
+    "name": "emoji-options-followed-by-numbered-steps-with-question",
+    "messages": [
+      {"id": "s11", "content": "🇦 Patch in place\n🇧 Rebuild container\n\nShould I run these checks afterwards?\n1. Smoke test login\n2. Verify webhook signature"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B"], "question": "Should I run these checks afterwards?"}
+  },
+  {
+    "name": "split-reply-question-in-part1-options-in-part2",
+    "messages": [
+      {"id": "s12a", "content": "I checked both branches and found a schema mismatch.\nWhich resolution should I apply?"},
+      {"id": "s12b", "content": "🇦 Rebase onto main and regenerate the migration\n🇧 Keep the current migration and add a shim\n🇨 Split the schema change into a separate PR"}
+    ],
+    "expect": {"shown": true, "options": ["A", "B", "C"], "question": "Which resolution should I apply?"}
+  },
+  {
+    "name": "numbered-options-with-question-right-above",
+    "messages": [
+      {"id": "s13", "content": "Which environment should I deploy to?\n1. Staging US\n2. Staging EU\n3. Sandbox"}
+    ],
+    "expect": {"shown": true, "options": ["1", "2", "3"], "question": "Which environment should I deploy to?"}
+  },
+  {
+    "name": "numbered-options-with-question-right-below",
+    "messages": [
+      {"id": "s14", "content": "1. Keep polling at 10 s\n2. Switch to 30 s\nWhich interval do you prefer?"}
+    ],
+    "expect": {"shown": true, "options": ["1", "2"], "question": "Which interval do you prefer?"}
+  },
+  {
+    "name": "plain-numbered-progress-list-with-cue-word-must-not-trigger",
+    "messages": [
+      {"id": "s15", "content": "Finished cleaning up the option parser which caused the flaky test:\n1. Removed stale fallback branch\n2. Updated unit test fixtures\n3. Verified all checks pass"}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "bold-numbered-progress-list-must-not-trigger",
+    "messages": [
+      {"id": "s16", "content": "Completed the approach we discussed:\n**1.** Rebuilt the index\n**2.** Pruned old snapshots\n**3.** Confirmed latency dropped"}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "numbered-list-far-from-question-shows-question-only",
+    "messages": [
+      {"id": "s17", "content": "Did you want the logs archived?\nI cleaned up the temp folder.\nAlso checked disk space on the worker.\nHere is what ran:\n1. Pruned build cache\n2. Rotated old logs"}
+    ],
+    "expect": {"shown": true, "options": [], "question": "Did you want the logs archived?"}
+  },
+  {
+    "name": "numbered-5-item-list-disqualified",
+    "messages": [
+      {"id": "s18", "content": "Should I bundle these five patches?\n1. Auth token check\n2. Rate limit header\n3. Retry timeout\n4. Metric label\n5. Docs typo"}
+    ],
+    "expect": {"shown": true, "options": [], "question": "Should I bundle these five patches?"}
+  },
+  {
+    "name": "midline-question-within-last-6-non-empty-lines",
+    "messages": [
+      {"id": "s19", "content": "All 42 unit tests are passing on the branch.\nShould I push the commit now? I can also squash the WIP commits first.\nLet me know."}
+    ],
+    "expect": {"shown": true, "options": [], "question": "Should I push the commit now?"}
+  },
+  {
+    "name": "midline-question-beyond-last-6-lines-ignored",
+    "messages": [
+      {"id": "s20", "content": "Thought about a timeout? Turns out it was just a stale lock.\nLine 1 of summary.\nLine 2 of summary.\nLine 3 of summary.\nLine 4 of summary.\nLine 5 of summary.\nLine 6 of summary.\nEverything is green now."}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "question-mark-in-urls-and-inline-code-ignored",
+    "messages": [
+      {"id": "s21", "content": "Updated the ternary `ready ? run() : wait()` in worker.js.\nDiff is at https://example.test/org/repo/pull/42?w=1 and [the logs](https://example.test/logs?tail=50).\nAll checks passed."}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "midline-question-containing-inline-code",
+    "messages": [
+      {"id": "s22", "content": "Build finished cleanly.\nWant me to remove `legacy_worker`? I left it untouched for now."}
+    ],
+    "expect": {"shown": true, "options": [], "question": "Want me to remove legacy_worker?"}
+  },
+  {
+    "name": "code-fence-options-and-question-ignored",
+    "messages": [
+      {"id": "s23", "content": "Saved the sample prompt:\n```markdown\nWhich one?\nA) Fake choice one\nB) Fake choice two\n```\nDone."}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "instruction-without-question-mark-ignored",
+    "messages": [
+      {"id": "s24", "content": "Staging looks clean. Say go whenever you want me to kick off the release."}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  },
+  {
+    "name": "plain-progress-reply-ignored",
+    "messages": [
+      {"id": "s25", "content": "Refactored the queue consumer and verified memory usage stays flat under load."}
+    ],
+    "expect": {"shown": false, "options": [], "question": ""}
+  }
+]
