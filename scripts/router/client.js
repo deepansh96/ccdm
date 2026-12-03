@@ -20,7 +20,9 @@
 // After the Router goes away the client says hello again on its own and emits
 // `reconnect` with the scope. While disconnected every request fails at once
 // with `router_unavailable`; nothing is queued. A `revoked` event, a refused
-// hello on reconnect, or close() ends the client for good (`end`).
+// hello on reconnect (except `not_ready`, from a Router whose gateway is
+// still starting, which is retried with the backoff), or close() ends the
+// client for good (`end`).
 //
 // `beforeHello`, if given, is awaited each time the Router is reachable again
 // after a lost connection, before the hello goes out (root closes its
@@ -42,12 +44,14 @@
 const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const net = require("node:net");
-const { requestTimeoutMs } = require("./deadlines.js");
+const { envMs, requestTimeoutMs } = require("./deadlines.js");
 const { readIpcSecret, verifyServerProof } = require("../platform/ipc.js");
 const { routerEndpoint, stateDir } = require("./paths.js");
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_RECONNECT_BACKOFF = Object.freeze({ minMs: 500, maxMs: 30000 });
+// Hello refusals a reconnecting client retries rather than ending on.
+const RETRYABLE_HELLO_ERRORS = new Set(["not_ready"]);
 
 function routerError(code, message = code) {
   return Object.assign(new Error(message), { code });
@@ -55,12 +59,8 @@ function routerError(code, message = code) {
 
 // Backoff bounds, overridable by environment so tests can shorten them.
 function reconnectBackoff(env = process.env) {
-  const bound = (value, fallback) => {
-    const number = Number(value);
-    return value !== undefined && value !== "" && Number.isFinite(number) && number > 0 ? number : fallback;
-  };
-  const minMs = bound(env.CCDM_ROUTER_RECONNECT_MIN_MS, DEFAULT_RECONNECT_BACKOFF.minMs);
-  return { minMs, maxMs: Math.max(minMs, bound(env.CCDM_ROUTER_RECONNECT_MAX_MS, DEFAULT_RECONNECT_BACKOFF.maxMs)) };
+  const minMs = envMs("CCDM_ROUTER_RECONNECT_MIN_MS", DEFAULT_RECONNECT_BACKOFF.minMs, { env });
+  return { minMs, maxMs: Math.max(minMs, envMs("CCDM_ROUTER_RECONNECT_MAX_MS", DEFAULT_RECONNECT_BACKOFF.maxMs, { env })) };
 }
 
 // `endpoint` is a resolver returning `{ path, secret }`, or a fixed path. On
@@ -72,11 +72,12 @@ function endpointResolver(endpoint) {
 
 class RouterClient extends EventEmitter {
   constructor({ endpoint, socketPath, project, key, role = "project", listener = true, timeoutMs = 10000,
-    reconnect = role !== "status", beforeHello = null, threadId = null, provider = null, env = process.env } = {}) {
+    reconnect = role !== "status", beforeHello = null, threadId = null, provider = null, capabilities = null,
+    env = process.env } = {}) {
     super();
     this.resolveEndpoint = endpointResolver(endpoint ?? socketPath ?? routerEndpoint);
     Object.assign(this, { project, key, role, listener, timeoutMs, reconnect, beforeHello, threadId, provider,
-      backoff: reconnectBackoff(env) });
+      capabilities, backoff: reconnectBackoff(env) });
     this.socket = null;
     this.ready = false;
     this.connectedOnce = false;
@@ -92,7 +93,7 @@ class RouterClient extends EventEmitter {
   validScope(scope) {
     return Boolean(this.role === "project" && scope && typeof scope === "object" && !Array.isArray(scope)
       && scope.project === this.project && typeof scope.channel_id === "string" && scope.channel_id
-      && (scope.type === "claude" || scope.type === "codex"));
+      && ["claude", "codex", "gemini"].includes(scope.type));
   }
 
   // Adopts a validated scope; `scope_changed` fires only when it moved.
@@ -151,6 +152,7 @@ class RouterClient extends EventEmitter {
       this.write({ type: "hello", v: PROTOCOL_VERSION, role: this.role,
         ...(this.project ? { project: this.project } : {}), ...(this.key ? { key: this.key } : {}),
         ...(this.role === "thread" ? { thread_id: this.threadId, provider: this.provider } : {}),
+        ...(Array.isArray(this.capabilities) && this.capabilities.length ? { capabilities: this.capabilities } : {}),
         ...(this.listener ? {} : { listener: false }) });
     };
     socket.once("connect", () => {
@@ -191,7 +193,10 @@ class RouterClient extends EventEmitter {
           if (reconnected) this.emit("reconnect", frame.scope);
         } else if (frame.type === "hello_error") {
           const error = routerError(frame.error?.code, frame.error?.message);
-          if (this.connectedOnce) this.end(error);
+          // A Router still starting refuses with `not_ready`: the socket
+          // closes and the reconnect backoff says hello again. Any other
+          // refusal after the first connect ends the client.
+          if (this.connectedOnce && !RETRYABLE_HELLO_ERRORS.has(error.code)) this.end(error);
           settle(reject, error);
         } else if (frame.type === "response") this.settleRequest(frame);
         else if (frame.type === "event" && frame.event === "scope_changed") {

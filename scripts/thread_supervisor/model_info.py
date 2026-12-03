@@ -21,7 +21,13 @@ from .link import LinkError
 
 
 RESOLVER = Path(__file__).resolve().parents[1] / "resolve-codex-home.py"
+GEMINI_RESOLVER = Path(__file__).resolve().parents[1] / "resolve-gemini-home.py"
 DEFAULT_CLAUDE_HOME = "~/.claude"
+# agy keeps its conversations here, under the home it runs with; the Gemini
+# bridge pins its own defaults.
+GEMINI_DATA_DIR = os.path.join(".gemini", "antigravity-cli")
+GEMINI_DEFAULTS = {"model": "gemini-4-neon", "effort": "high"}
+GEMINI_LEVEL_SUFFIX = re.compile(r"^(.+)-(low|medium|high|xhigh)$")
 # A top-level `key = "value"` in config.toml, before its first [table].
 TOML_STRING = re.compile(r'^\s*([A-Za-z0-9_-]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$')
 TOML_TABLE = re.compile(r"^\s*\[")
@@ -70,11 +76,34 @@ def claude_home_defaults(home: str) -> dict:
     return {"model": pick("model"), "effort": pick("effortLevel")}
 
 
-def _resolver():
-    spec = importlib.util.spec_from_file_location("ccdm_resolve_codex_home", RESOLVER)
+def _resolver(path: Path = RESOLVER, name: str = "ccdm_resolve_codex_home"):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def gemini_home(current: dict, project: str, account: str | None) -> str | None:
+    """agy's data directory for a session of ``project``, under the home its launcher resolves."""
+    try:
+        home = _resolver(GEMINI_RESOLVER, "ccdm_resolve_gemini_home").resolve_gemini_home(current, project, account)
+    except Exception as error:  # A broken home is reported as unknown, not raised.
+        _log(f"{project}: resolving the Gemini home failed: {error}")
+        return None
+    return os.path.join(home, GEMINI_DATA_DIR)
+
+
+def gemini_alias(current: dict, entry: dict, account: str | None, data_dir: str | None) -> str | None:
+    """The `gemini_accounts` alias in use: the thread's, the project's, or the one naming the home."""
+    if account:
+        return account
+    alias = entry.get("gemini_account")
+    if isinstance(alias, str) and alias:
+        return alias
+    for alias, path in registry.accounts(current, "gemini").items():
+        if data_dir and isinstance(path, str) and path and _expand(os.path.join(path, GEMINI_DATA_DIR)) == _expand(data_dir):
+            return alias
+    return None
 
 
 def codex_home(current: dict, project: str, account: str | None) -> str | None:
@@ -114,14 +143,24 @@ def describe(current: dict, project: str, entry: dict, overrides: dict | None = 
     # The project's own values for the provider in use, as the launcher reads them.
     project_settings = registry.resolved_settings(entry, {"provider": provider, "account": None, "model": None,
                                                           "effort": None})
+    gemini = provider == "gemini"
     if provider_home:
         home = provider_home
+    elif gemini:
+        home = gemini_home(current, project, resolved["account"])
     elif codex:
         home = codex_home(current, project, resolved["account"])
     else:
         named = registry.accounts(current, "claude").get(resolved["account"]) if resolved["account"] else None
         home = named or entry.get("claude_home") or DEFAULT_CLAUDE_HOME
-    defaults = (codex_home_defaults(home) if codex else claude_home_defaults(home)) if home else {}
+    defaults = GEMINI_DEFAULTS if gemini else (
+        (codex_home_defaults(home) if codex else claude_home_defaults(home)) if home else {})
+
+    if gemini and (overrides.get("model") or project_settings["model"]):
+        # As the bridge: a configured model brings no default thinking level,
+        # only the one its id may end with (gemini-4-neon-xhigh).
+        suffixed = GEMINI_LEVEL_SUFFIX.match(overrides.get("model") or project_settings["model"])
+        defaults = {"effort": suffixed.group(2)} if suffixed else {}
 
     def pick(field: str) -> tuple[str | None, str | None]:
         if overrides.get(field):
@@ -129,13 +168,18 @@ def describe(current: dict, project: str, entry: dict, overrides: dict | None = 
         if project_settings[field]:
             return project_settings[field], "project"
         if defaults.get(field):
-            return defaults[field], "home config"
+            return defaults[field], "bridge default" if gemini else "home config"
         return None, None
 
     model, model_source = pick("model")
     effort, effort_source = pick("effort")
-    alias = codex_alias(current, entry, resolved["account"]) if codex else (
-        resolved["account"] or (claude_alias(current, home) if home else None))
+    if gemini:
+        # A resumed conversation's home may be another account's than the project's now.
+        alias = (gemini_alias(current, {}, None, home) if provider_home
+                 else gemini_alias(current, entry, resolved["account"], home))
+    else:
+        alias = codex_alias(current, entry, resolved["account"]) if codex else (
+            resolved["account"] or (claude_alias(current, home) if home else None))
     return {
         "provider": provider,
         "provider_override": bool(overrides.get("provider")),

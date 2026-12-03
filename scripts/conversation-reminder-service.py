@@ -107,6 +107,7 @@ PROVIDER_COMPONENTS = {
     "codex": ("scripts/codex-bridge.js", "scripts/discord-mcp-server.js", "scripts/conversation-reminder-adapter.js"),
     "claude": ("scripts/ccdm-channel-server.js", "scripts/claude-reminder-hook.js",
                "scripts/conversation-reminder-adapter.js"),
+    "gemini": ("scripts/gemini-bridge.js", "scripts/discord-mcp-server.js", "scripts/conversation-reminder-adapter.js"),
 }
 
 
@@ -652,7 +653,7 @@ def apply_payload(db: sqlite3.Connection, registry: dict, event: dict, commit_or
         changes.update(state="open-paused", current_interaction_id=None, response_message_id=None,
                        response_at=None, due_at=None)
     elif kind == "conversation_closed":
-        # An owner archive or the thread's /close: only this thread closes.
+        # The thread's /close, /park, or operator close/park: only this thread closes.
         changes.update(state="closed", due_at=None, current_interaction_id=None)
     elif kind == "work_resumed" and current["state"] == "awaiting-owner":
         if event.get("interaction_id") == current["current_interaction_id"]:
@@ -818,7 +819,7 @@ def cleanup_retired_now(project_root: Path, state_dir: Path, name: str) -> dict:
               "pending": pending_retired_cleanup(state_dir, name)}
     if result["pending"]:
         result["guidance"] = ("Retired cleanup could not run now. Start the worker, or run recover with the worker "
-                              "stopped, to retry it with the retired bot; or delete the listed messages in Discord.")
+                              "stopped, to retry it as root; or delete the listed messages in Discord.")
     return result
 
 
@@ -868,7 +869,7 @@ def router_prerequisites(registry: dict) -> dict:
     try:
         completed = subprocess.run([os.environ.get("CCDM_REMINDER_NODE", "node"),
                                     str(Path(__file__).with_name("router.js")), "status", "--json"],
-                                   capture_output=True, text=True, timeout=15,
+                                   capture_output=True, text=True, timeout=45,
                                    creationflags=exe.child_console_flags())
         router = json.loads(completed.stdout) if completed.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
@@ -1143,8 +1144,8 @@ def status(state_dir: Path, project_root: Path | None = None) -> dict:
                                       "resend or reset state. Observation/history gaps remain a separate delivery gate."
                                       if unresolved else "No unresolved delivery intents."),
                 "retired_cleanup_guidance": ("Messages under retired_assignments[].cleanup.inaccessible could not be "
-                                             "deleted with the retired assignment's own bot. CCDM never borrows "
-                                             "another bot or widens permissions; delete them manually in Discord."
+                                             "deleted by root (it needs Manage Messages in that channel). CCDM never "
+                                             "widens permissions; delete them manually in Discord."
                                              if any(row["cleanup"]["inaccessible"] for row in retired) else None)}
     finally:
         db.close()

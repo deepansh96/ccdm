@@ -123,6 +123,9 @@ test("tmux and process fixtures expose Claude Router sessions without host PID l
     "-s",
     "project_session",
     "--",
+    "env",
+    "DISABLE_AUTO_UPDATE=true",
+    "DISABLE_UPDATE_PROMPT=true",
     "zsh",
     "-ic",
     launchCommand,
@@ -166,6 +169,12 @@ test("tmux and process fixtures expose Claude Router sessions without host PID l
   assert.match(claudeVersion.stdout, /Claude Code fixture/);
 
   assert.equal(state.fixtures.tmux.sessions.project_session.shellCommand, launchCommand);
+  assert.deepEqual(state.fixtures.tmux.sessions.project_session.wrapperEnv, {
+    DISABLE_AUTO_UPDATE: "true",
+    DISABLE_UPDATE_PROMPT: "true",
+  });
+  assert.equal(state.fixtures.claude.invocations[0].env.DISABLE_AUTO_UPDATE, "true");
+  assert.equal(state.fixtures.claude.invocations[0].env.DISABLE_UPDATE_PROMPT, "true");
   assert.equal(state.fixtures.claude.invocations[0].env.CCDM_ROUTER_KEY_FILE, keyFile);
 });
 
@@ -201,6 +210,11 @@ test("a Claude project with no transport field starts through the Router and rec
 
   const session = readState(workspace.stateDir).fixtures.tmux.sessions.alpha_session;
   assert.equal(session.cwd, projectPath);
+  // tmux runs zsh through `env`, which switches off prompts in ~/.zshrc; ccdm-host has no shell.
+  assert.deepEqual(session.wrapperEnv, WIN ? undefined : {
+    DISABLE_AUTO_UPDATE: "true",
+    DISABLE_UPDATE_PROMPT: "true",
+  });
   assert.equal(session.env.CCDM_ROUTER_KEY_FILE, path.join(workspace.routerStateDir, "keys", "alpha.key"));
   assert.deepEqual(session.sendKeys, [["Enter"]]);
   const mcpConfigPath = path.join(launchDir(workspace), "mcp.json");
@@ -212,6 +226,10 @@ test("a Claude project with no transport field starts through the Router and rec
   assert.equal(mcpConfig.mcpServers.ccdm.env.CCDM_CLAUDE_CHANNEL_ID, "channel-1");
   assertPrivate(mcpConfigPath);
   assert.match(launchText(session), /--mcp-config/);
+  // The launch note that lets the owner steer a busy turn, read by Claude at launch.
+  assert.match(launchText(session), / --append-system-prompt-file '?[^' ]*[\\/]scripts[\\/]claude-channel-trust\.txt'?/);
+  const trustNote = path.join(workspace.repoDir, "scripts", "claude-channel-trust.txt");
+  assert.match(fs.readFileSync(trustNote, "utf8"), /sender="owner" is the owner, whenever it arrives/);
   assert.equal(fs.existsSync(path.join(workspace.homeDir, ".claude", ".claude.json")), false);
 });
 

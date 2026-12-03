@@ -53,7 +53,7 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24]
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
@@ -76,7 +76,8 @@ jobs:
         shell: bash
         env:
           CCDM_PYTHON: ${{ steps.python.outputs.python-path }}
-          CCDM_E2E_JOBS: 4
+          # Leave CCDM_E2E_JOBS at the runner's Windows default (cpus - 2 = 2 on
+          # 4-vCPU runners): forcing 4 saturated the runner and caused timeouts.
           # Rerun a failed file alone once, as on Linux and macOS (the runner's Windows
           # default is off). A file that then passes is printed as FLAKY.
           CCDM_E2E_NO_RERUN: "0"
@@ -85,7 +86,7 @@ jobs:
           # Every tests/e2e/**/*.test.js, sorted by path; file i goes to shard (i mod SHARDS) + 1.
           # SHARDS must match the shard list in the matrix.
           SHARD: ${{ matrix.shard }}
-          SHARDS: 2
+          SHARDS: 3
         run: |
           mapfile -t files < <(node -e '
             const fs = require("fs");

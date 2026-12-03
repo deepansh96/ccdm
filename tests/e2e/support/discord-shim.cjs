@@ -2,10 +2,22 @@ const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { resolveBotUser } = require("./fake-discord-bots.cjs");
 const { replaceStateFile, withStateLock } = require("./state-lock.cjs");
 
-const stateDir = process.env.CCDM_TEST_STATE;
+const stateDir = process.env.CCDM_TEST_DISCORD_STATE || process.env.CCDM_TEST_STATE;
 const stateFile = stateDir ? path.join(stateDir, "state.json") : null;
+let clientCounter = 0;
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
 
 function readState() {
   if (!stateFile || !fs.existsSync(stateFile)) return {};
@@ -32,22 +44,43 @@ function fixtureChannel(id, overrides = {}) {
   const discord = readState().fixtures?.discord ?? {};
   const raw = { ...(discord.channels ?? []).find(channel => channel.id === id),
     ...discord.threads?.[id], ...overrides };
+  const guildId = raw.guildId ?? raw.guild_id ?? "guild-id";
   return {
     type: raw.type ?? 0,
+    guildId,
+    guild: {
+      id: guildId,
+      roles: {
+        everyone: { id: guildId, name: "@everyone" },
+      },
+    },
     parentId: raw.parentId ?? raw.parent_id ?? null,
     isThread() { return [10, 11, 12].includes(this.type); },
     ...([10, 11, 12].includes(raw.type) ? fixtureThread({ ...raw, id }) : {}),
     id,
     name: raw.name ?? `channel-${id}`,
     permissionsFor(member) {
-      const discord = readState().fixtures?.discord || {};
-      if (discord.guildUnavailable) {
+      const current = readState().fixtures?.discord || {};
+      if (current.guildUnavailable) {
         // Mirrors discord.js when the guild's roles are not cached.
         throw new TypeError("Cannot read properties of undefined (reading 'permissions')");
       }
       const userId = typeof member === "string" ? member : member?.id;
+      const denied = [
+        ...(current.permissionDenials?.[userId] || []),
+        ...(current.channelPermissionDenials?.[id]?.[userId] || []),
+      ];
+      if (userId === guildId) {
+        const canView = (current.everyoneCanViewChannels || []).includes(id) || Boolean(raw.everyoneCanView);
+        return {
+          has(permission) {
+            if (permission === "ViewChannel") return canView && !denied.includes(permission);
+            return !denied.includes(permission);
+          },
+        };
+      }
       return { has(permission) {
-        return !(readState().fixtures?.discord?.permissionDenials?.[userId] || []).includes(permission);
+        return !denied.includes(permission);
       } };
     },
     async send(content) {
@@ -92,12 +125,19 @@ function repliedUser(client, raw) {
   const injected = (discord.injectedMessages ?? []).find(message => message.id === raw.replyTo);
   if (injected) return { id: injected.webhookId ?? injected.author?.id, bot: Boolean(injected.webhookId || injected.author?.bot) };
   const sent = (discord.messages ?? []).find(message => message.id === raw.replyTo);
-  if (sent) return { id: sent.webhookId ?? client.user.id, bot: true };
+  if (sent) return { id: sent.webhookId ?? sent.authorId ?? client.user.id, bot: true };
   for (const history of Object.values(discord.history ?? {})) {
     const seeded = Array.isArray(history) && history.find(message => message.id === raw.replyTo);
     if (seeded) return { id: seeded.webhook_id ?? seeded.author?.id, bot: Boolean(seeded.author?.bot) };
   }
   return null;
+}
+
+function discordClockNowMs(state = null) {
+  const discord = (state ?? readState()).fixtures?.discord;
+  if (Number.isFinite(discord?.clockNowMs)) return discord.clockNowMs;
+  if (Number.isFinite(discord?.clockOffsetMs)) return Date.now() + discord.clockOffsetMs;
+  return Date.now();
 }
 
 function fixtureMessage(client, raw) {
@@ -115,7 +155,8 @@ function fixtureMessage(client, raw) {
     channelId: raw.channelId,
     client,
     content: raw.content ?? "",
-    createdTimestamp: raw.createdTimestamp ?? Date.now(),
+    createdTimestamp: raw.createdTimestamp ?? discordClockNowMs(),
+    editedTimestamp: raw.editedTimestamp ?? null,
     id: raw.id,
     type: raw.type ?? 0,
     reference: raw.replyTo ? { channelId: raw.channelId, messageId: raw.replyTo } : null,
@@ -212,8 +253,12 @@ class Client extends EventEmitter {
   constructor(options = {}) {
     super();
     this.options = options;
-    this.user = { id: "fixture-bot-user-id", tag: "fixture-bot#0001" };
+    this.user = { id: "fixture-bot-user-id", username: "fixture-bot", tag: "fixture-bot#0001", bot: true };
     this._poller = null;
+    this._ready = false;
+    this._destroyed = false;
+    this._token = null;
+    this._clientId = null;
     this.channels = {
       cache: {
         get: (id) => {
@@ -229,9 +274,16 @@ class Client extends EventEmitter {
       fetch: async (id) => {
         updateState((state) => {
           state.fixtures.discord.channelFetches ||= [];
-          state.fixtures.discord.channelFetches.push({ id });
+          state.fixtures.discord.channelFetches.push({ id, ready: this._ready });
         });
+        // Like discord.js before ready: with no guild cached yet, a thread
+        // channel cannot be built, and the fetch answers null.
+        if (!this._ready) return null;
         const state = readState();
+        // `missingChannels`: Discord answers Unknown Channel, as discord.js raises it.
+        if ((state.fixtures?.discord?.missingChannels ?? []).includes(id)) {
+          throw Object.assign(new Error("Unknown Channel"), { status: 404, code: 10003 });
+        }
         const failure = state.fixtures?.discord?.failures?.channelFetch;
         if (failure) throw new Error(failure);
         if (state.fixtures?.discord?.channelFetchNull) return null;
@@ -241,76 +293,185 @@ class Client extends EventEmitter {
   }
 
   login(token) {
+    if (typeof token !== "string" || !token.trim()) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          op: "gateway.login",
+          reason: "token must be a non-empty string",
+        });
+      });
+      return Promise.reject(new Error("Invalid token"));
+    }
+    let botUser;
     updateState((state) => {
       state.fixtures.discord.logins ||= [];
       state.fixtures.discord.logins.push({ token });
+      botUser = resolveBotUser(state, token);
+      this.user = { ...botUser };
+      this._token = token;
+      this._destroyed = false;
+      this._clientId = `${botUser.id}#${process.pid}-${++clientCounter}`;
+
+      state.fixtures.discord.activeClients ||= {};
+      const live = (state.fixtures.discord.activeClients[botUser.id] ?? []).filter((entry) => isPidAlive(entry.pid));
+      const hadLiveSession = live.length > 0;
+      const currentSeq = Number(state.fixtures.discord.eventSeq) || 0;
+      state.fixtures.discord.clientCursors ||= {};
+      if (!state.fixtures.discord.clientCursors[botUser.id]) {
+        // First login of this bot user: receive pre-seeded injected events,
+        // and only bot-to-bot events posted from this point onward.
+        state.fixtures.discord.clientCursors[botUser.id] = {
+          injectedSinceSeq: 0,
+          botSinceSeq: currentSeq,
+        };
+      } else if (!hadLiveSession) {
+        // Re-login after this bot had no live client (restart): do not replay
+        // gateway events that occurred while offline.
+        state.fixtures.discord.clientCursors[botUser.id] = {
+          injectedSinceSeq: currentSeq,
+          botSinceSeq: currentSeq,
+        };
+      }
+      live.push({ pid: process.pid, clientId: this._clientId });
+      state.fixtures.discord.activeClients[botUser.id] = live;
     });
     const failure = readState().fixtures?.discord?.failures?.login;
-    if (failure) return Promise.reject(new Error(failure));
+    if (failure) {
+      updateState((state) => {
+        const list = state.fixtures.discord.activeClients?.[botUser.id];
+        if (Array.isArray(list)) {
+          state.fixtures.discord.activeClients[botUser.id] = list.filter((entry) => entry.clientId !== this._clientId);
+        }
+      });
+      return Promise.reject(new Error(failure));
+    }
+    // `readyDelayMs`: how long the gateway takes to be ready after login
+    // (a real one takes seconds; a restarted Router listens meanwhile).
+    const delay = Number(readState().fixtures?.discord?.readyDelayMs) || 5;
     setTimeout(() => {
+      if (this._destroyed) return;
       updateState((state) => {
         state.fixtures.discord.ready ||= [];
-        state.fixtures.discord.ready.push({ tag: this.user.tag });
+        state.fixtures.discord.ready.push({ tag: this.user.tag, userId: this.user.id });
       });
+      this._ready = true;
+      // discord.js 14.22+ emits both names; v15 drops `ready`.
       this.emit("ready");
+      this.emit("clientReady");
       this._startPolling();
-    }, 5);
+    }, delay);
     return Promise.resolve(token);
   }
 
   // A logged-in client going away is recorded with when it happened, so tests
   // can order it against other events (root's Router hello, say).
   destroy() {
-    if (this._poller) {
-      updateState((state) => {
-        state.fixtures.discord.destroys ||= [];
-        state.fixtures.discord.destroys.push({ pid: process.pid, at: new Date().toISOString() });
-      });
-    }
+    this._destroyed = true;
+    const hadPoller = Boolean(this._poller);
     if (this._poller) clearInterval(this._poller);
     this._poller = null;
+    if (hadPoller || this._clientId) {
+      updateState((state) => {
+        if (hadPoller) {
+          state.fixtures.discord.destroys ||= [];
+          state.fixtures.discord.destroys.push({ pid: process.pid, at: new Date().toISOString() });
+        }
+        if (this._clientId && state.fixtures.discord.activeClients?.[this.user.id]) {
+          state.fixtures.discord.activeClients[this.user.id] = state.fixtures.discord.activeClients[this.user.id]
+            .filter((entry) => entry.clientId !== this._clientId);
+        }
+      });
+    }
   }
 
   _startPolling() {
     if (this._poller) return;
+    const userId = this.user.id;
+    const isEligible = (entry, sinceSeq) => {
+      if (!entry) return false;
+      if (entry.excludeUserId === userId) return false;
+      if (entry.targetUserId && entry.targetUserId !== userId) return false;
+      if (Array.isArray(entry.deliveredTo)) {
+        if (entry.deliveredTo.includes(userId)) return false;
+      } else if (entry.delivered) {
+        return false;
+      }
+      return entry.seq === undefined || entry.seq > sinceSeq;
+    };
     this._poller = setInterval(() => {
       let delivered = null;
+      let deliveredUpdate = null;
       let deliveredReaction = null;
       let deliveredGateway = null;
       let deliveredThread = null;
       updateState((state) => {
-        const thread = (state.fixtures.discord.injectedThreads ?? []).find(entry => !entry.delivered);
-        if (thread) {
-          thread.delivered = true;
-          (state.fixtures.discord.deliveredThreads ||= []).push({ id: thread.id, event: thread.event ?? "create" });
-          deliveredThread = { ...thread };
-          if (thread.event === "delete") delete (state.fixtures.discord.threads ||= {})[thread.id];
-          else (state.fixtures.discord.threads ||= {})[thread.id] = { ...thread };
-          return;
+        const discord = state.fixtures.discord;
+        if (discord.gatewayDown?.[userId]) return false;
+        const cursor = discord.clientCursors?.[userId] ?? { injectedSinceSeq: 0, botSinceSeq: 0 };
+        const queues = [
+          { kind: "thread", items: discord.injectedThreads ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
+          { kind: "message", items: discord.injectedMessages ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
+          { kind: "message", items: discord.gatewayBotMessages ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
+          { kind: "messageUpdate", items: discord.gatewayBotMessageUpdates ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
+          { kind: "reaction", items: discord.injectedReactions ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
+          { kind: "reaction", items: discord.gatewayBotReactions ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
+          { kind: "gateway", items: discord.injectedGatewayEvents ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
+        ];
+        let best = null;
+        for (const queue of queues) {
+          const entry = queue.items.find((item) => isEligible(item, queue.sinceSeq));
+          if (!entry) continue;
+          const seq = entry.seq ?? 0;
+          if (!best || seq < best.seq) {
+            best = { queue, entry, seq };
+          }
         }
-        const messages = state.fixtures?.discord?.injectedMessages ?? [];
-        const next = messages.find((message) => !message.delivered);
-        if (next) {
-          next.delivered = true;
-          state.fixtures.discord.deliveredMessages ||= [];
-          state.fixtures.discord.deliveredMessages.push({ id: next.id });
-          delivered = { ...next };
-          return;
+        if (!best) return false;
+        const { queue, entry } = best;
+        (entry.deliveredTo ||= []).push(userId);
+        if (queue.injected) entry.delivered = true;
+
+        if (queue.kind === "thread") {
+          (discord.deliveredThreads ||= []).push({
+            id: entry.id,
+            event: entry.event ?? "create",
+            clientUserId: userId,
+          });
+          deliveredThread = { ...entry };
+          if (!entry._threadApplied) {
+            entry._threadApplied = true;
+            if (entry.event === "delete") delete (discord.threads ||= {})[entry.id];
+            else (discord.threads ||= {})[entry.id] = { ...entry };
+          }
+        } else if (queue.kind === "message") {
+          (discord.deliveredMessages ||= []).push({
+            id: entry.id,
+            clientUserId: userId,
+            channelId: entry.channelId,
+            authorId: entry.author?.id ?? null,
+            webhookId: entry.webhookId ?? null,
+          });
+          delivered = { ...entry };
+        } else if (queue.kind === "messageUpdate") {
+          deliveredUpdate = { ...entry };
+        } else if (queue.kind === "reaction") {
+          (discord.deliveredReactions ||= []).push({
+            id: entry.id,
+            clientUserId: userId,
+            channelId: entry.channelId,
+            messageId: entry.messageId,
+            emoji: entry.emoji,
+            userId: entry.user?.id ?? null,
+          });
+          deliveredReaction = { ...entry };
+        } else if (queue.kind === "gateway") {
+          (discord.deliveredGatewayEvents ||= []).push({
+            event: entry.event,
+            clientUserId: userId,
+          });
+          deliveredGateway = entry.event;
         }
-        const reactions = state.fixtures?.discord?.injectedReactions ?? [];
-        const nextReaction = reactions.find((reaction) => !reaction.delivered);
-        if (!nextReaction) {
-          // Scripted Gateway lifecycle events, such as a disconnect and a new session.
-          const gateway = (state.fixtures?.discord?.injectedGatewayEvents ?? []).find((event) => !event.delivered);
-          if (!gateway) return false;
-          gateway.delivered = true;
-          deliveredGateway = gateway.event;
-          return;
-        }
-        nextReaction.delivered = true;
-        state.fixtures.discord.deliveredReactions ||= [];
-        state.fixtures.discord.deliveredReactions.push({ id: nextReaction.id });
-        deliveredReaction = { ...nextReaction };
       });
       if (deliveredThread?.event === "update") {
         this.emit("threadUpdate", fixtureThread(deliveredThread.previous), fixtureThread(deliveredThread));
@@ -320,6 +481,10 @@ class Client extends EventEmitter {
         this.emit("threadCreate", fixtureThread(deliveredThread), deliveredThread.newlyCreated ?? true);
       } else if (delivered) {
         this.emit("messageCreate", fixtureMessage(this, delivered));
+      } else if (deliveredUpdate) {
+        const oldMsg = fixtureMessage(this, { ...deliveredUpdate, content: deliveredUpdate.oldContent ?? "", editedTimestamp: null });
+        const newMsg = fixtureMessage(this, deliveredUpdate);
+        this.emit("messageUpdate", oldMsg, newMsg);
       } else if (deliveredReaction) {
         const { reaction, user } = fixtureReaction(this, deliveredReaction);
         this.emit("messageReactionAdd", reaction, user);

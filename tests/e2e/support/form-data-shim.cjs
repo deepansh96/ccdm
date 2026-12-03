@@ -5,28 +5,44 @@ const { PassThrough } = require("node:stream");
 const { replaceStateFile, withStateLock } = require("./state-lock.cjs");
 
 const stateDir = process.env.CCDM_TEST_STATE;
+const discordStateDir = process.env.CCDM_TEST_DISCORD_STATE || stateDir;
 const stateFile = stateDir ? path.join(stateDir, "state.json") : null;
+const discordStateFile = discordStateDir ? path.join(discordStateDir, "state.json") : null;
 
-function readState() {
-  if (!stateFile || !fs.existsSync(stateFile)) return {};
-  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+function readStateFrom(file) {
+  if (!file || !fs.existsSync(file)) return {};
+  return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function writeState(state) {
-  if (!stateDir || !stateFile) return;
-  const tmp = path.join(stateDir, `.state.${process.pid}.${Date.now()}.tmp`);
+function writeStateTo(dir, file, state) {
+  if (!dir || !file) return;
+  const tmp = path.join(dir, `.state.${process.pid}.${Date.now()}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  replaceStateFile(tmp, stateFile);
+  replaceStateFile(tmp, file);
+}
+
+function readState() {
+  return readStateFrom(discordStateFile);
 }
 
 function updateState(updater) {
-  withStateLock(stateDir, () => {
-    const state = readState();
+  withStateLock(discordStateDir, () => {
+    const state = readStateFrom(discordStateFile);
     state.fixtures ||= {};
     state.fixtures.discord ||= {};
     state.fixtures.network ||= { blocked: [] };
     updater(state);
-    writeState(state);
+    writeStateTo(discordStateDir, discordStateFile, state);
+  });
+}
+
+function updateLocalState(updater) {
+  withStateLock(stateDir, () => {
+    const state = readStateFrom(stateFile);
+    state.fixtures ||= {};
+    state.fixtures.network ||= { blocked: [] };
+    updater(state);
+    writeStateTo(stateDir, stateFile, state);
   });
 }
 
@@ -68,7 +84,7 @@ class FormData {
     const target = targetFromOptions(options);
     const messageMatch = /^\/api\/v10\/channels\/([^/]+)\/messages$/.exec(target.path);
     if (target.host !== "discord.com" || target.method !== "POST" || !messageMatch) {
-      updateState((state) => {
+      updateLocalState((state) => {
         state.fixtures.network.blocked ||= [];
         state.fixtures.network.blocked.push({ kind: "form-data", target: target.href });
       });

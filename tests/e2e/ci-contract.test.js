@@ -160,7 +160,7 @@ const BREAKS = {
   "windows can fail the PR": [WINDOWS, "    timeout-minutes: 45", "    timeout-minutes: 45\n    continue-on-error: ${{ matrix.node == 22 }}"],
   "windows stops each shard at 45 minutes": [WINDOWS, "timeout-minutes: 45", "timeout-minutes: 90"],
   "windows runs every shard to the end": [WINDOWS, "fail-fast: false", "fail-fast: true"],
-  "windows shards match SHARDS": [WINDOWS, "SHARDS: 2", "SHARDS: 3"],
+  "windows shards match SHARDS": [WINDOWS, "SHARDS: 3", "SHARDS: 4"],
   "windows names each shard's check": [WINDOWS, ", shard ${{ matrix.shard }})", ")"],
   "windows runs only its shard's files": [WINDOWS, 'node tests/run-e2e.mjs "${files[@]}"', "npm test"],
   "windows refuses an empty shard": [WINDOWS, "has no test files", "is fine"],
@@ -278,10 +278,10 @@ test("the shard check fails when a file is left out or runs twice", () => {
   assert.deepEqual(shardProblems(dropsFirst, expected), [`${expected[0]} is in no shard`]);
 
   const secondTwice = job.replace(pick, "if (index % shards === shard - 1 || index === 1) console.log(file);");
-  assert.deepEqual(shardProblems(secondTwice, expected), [`${expected[1]} is in shards 1, 2`]);
+  assert.deepEqual(shardProblems(secondTwice, expected), [`${expected[1]} is in shards 1, 2, 3`]);
 
   assert.deepEqual(shardProblems(job, [...expected, "tests/e2e/planted.test.js"]), ["tests/e2e/planted.test.js is in no shard"]);
-  assert.deepEqual(shardProblems(job.replace("shard: [1, 2]", "shard: [1]"), expected), ["the shard setup is unreadable"]);
+  assert.deepEqual(shardProblems(job.replace("shard: [1, 2, 3]", "shard: [1, 2]"), expected), ["the shard setup is unreadable"]);
 });
 
 // The closed list of skip categories decided on #258. windows-skip-budget.test.js

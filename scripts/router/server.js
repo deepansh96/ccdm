@@ -11,7 +11,10 @@ const net = require("node:net");
 const path = require("node:path");
 const { createIpcListener, publishPipe, serverProof, unpublishPipe } = require("../platform/ipc.js");
 const { ensurePrivateDir } = require("../platform/privacy.js");
+const { envMs } = require("./deadlines.js");
 const { withDeadline } = require("./discord-rest.js");
+const { createAgentMessages } = require("./agent-messages/index.js");
+const { createPeerChannel } = require("./peer-channel/index.js");
 const { threadRoute } = require("./inbound.js");
 const { OpError, ScopeViolation } = require("./ops/errors.js");
 const { OPERATIONS } = require("./ops/index.js");
@@ -26,8 +29,17 @@ const ROOT_KEY_FILE = ".root.key";
 const OBSERVER_KEY_FILE = ".observer.key";
 // The Thread Supervisor's key, named apart the same way.
 const SUPERVISOR_KEY_FILE = ".supervisor.key";
-const PROVIDERS = new Set(["claude", "codex"]);
+const PROVIDERS = new Set(["claude", "codex", "gemini"]);
 const PUBLIC_THREAD = 11;
+// How long a hello whose check needs Discord waits for the gateway after a
+// Router start, before it is refused as `not_ready` (which a client retries).
+const DEFAULT_HELLO_READY_WAIT_MS = 60000;
+// Discord answers that settle a thread check: the channel is gone, or root cannot see it.
+const CHANNEL_GONE = new Set([403, 404]);
+
+function helloReadyWaitMs(env = process.env) {
+  return envMs("CCDM_ROUTER_HELLO_READY_WAIT_MS", DEFAULT_HELLO_READY_WAIT_MS, { env, allowZero: true });
+}
 
 function send(socket, frame) {
   if (!socket.destroyed) socket.write(`${JSON.stringify(frame)}\n`);
@@ -39,6 +51,15 @@ function keysMatch(expected, actual) {
   const a = Buffer.from(expected);
   const b = Buffer.from(String(actual ?? ""));
   return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// One-way fingerprint of a launch key; the ledger never holds a key.
+function keyFingerprint(key) {
+  return crypto.createHash("sha256").update(String(key)).digest("hex");
+}
+
+function parseCapabilities(raw) {
+  return new Set(Array.isArray(raw) ? raw.filter(item => typeof item === "string") : []);
 }
 
 // The nonce of a server_proof frame: see scripts/platform/ipc.js.
@@ -109,6 +130,31 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   let keysWatcher = null;
   // This start's secret on Windows; POSIX has no server proof.
   let proofSecret = null;
+
+  const peerChannel = createPeerChannel({ context, getTable, log });
+  const agentMessages = createAgentMessages({
+    stateDir,
+    context,
+    getTable,
+    peerChannel,
+    log,
+    findListener(conversation) {
+      if (conversation.thread_id) {
+        const connection = threadSessions.get(conversation.thread_id);
+        return connection && connection.route.project === conversation.project ? connection : null;
+      }
+      const connection = sessions.get(conversation.project);
+      return connection && connection.route.channel_id === conversation.conversation_id ? connection : null;
+    },
+    listThreadListeners(project) {
+      return [...threadSessions.values()].filter(connection => connection.route.project === project);
+    },
+    deliver(connection, event) {
+      if (!connection || connection.socket.destroyed) return false;
+      send(connection.socket, { type: "event", ...event });
+      return true;
+    },
+  });
 
   async function readKey(file) {
     try {
@@ -273,20 +319,44 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       return reject("unauthorized", "unknown project or key");
     }
     if (frame.listener === false) {
-      Object.assign(connection, { role: "project", listener: false, route, key: frame.key, connectedAt: new Date().toISOString() });
+      Object.assign(connection, {
+        role: "project", listener: false, route, key: frame.key, keyFingerprint: keyFingerprint(frame.key),
+        connectedAt: new Date().toISOString(),
+      });
       opConnections.add(connection);
       return send(connection.socket, { type: "hello_ok", v: PROTOCOL_VERSION, scope: projectScope(route) });
     }
     // One listener per project: a newer hello replaces whoever held the project.
     const previous = sessions.get(route.project);
     if (previous) revoke(previous, "replaced");
-    Object.assign(connection, { role: "project", route, key: frame.key, connectedAt: new Date().toISOString() });
+    Object.assign(connection, {
+      role: "project", route, key: frame.key, keyFingerprint: keyFingerprint(frame.key),
+      capabilities: parseCapabilities(frame.capabilities), connectedAt: new Date().toISOString(),
+    });
     sessions.set(route.project, connection);
     send(connection.socket, { type: "hello_ok", v: PROTOCOL_VERSION, scope: projectScope(route) });
+    agentMessages.onListenerHello(connection);
+  }
+
+  // Whether the gateway is ready, waiting up to `helloReadyWaitMs()` for it.
+  async function gatewayReady() {
+    if (!context.gatewayReady) return true;
+    let timer;
+    const timedOut = new Promise(resolve => { timer = setTimeout(() => resolve(false), helloReadyWaitMs()); });
+    try {
+      return await Promise.race([context.gatewayReady.then(() => true), timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // A thread session: its own key, and a public thread under its registered,
-  // non-`remote:` project's channel. The thread is checked once, here.
+  // non-`remote:` project's channel. The thread is checked once, here, and
+  // only once the gateway is ready: right after a Router start the socket
+  // already listens, and every live thread session says hello again at once.
+  // Refused then, a client of any version would end for good, so the hello
+  // waits instead; past the wait it is refused as `not_ready`, which current
+  // clients retry.
   async function threadHello(connection, frame, reject) {
     const threadId = String(frame.thread_id ?? "");
     const route = getTable().projects.get(String(frame.project));
@@ -294,7 +364,21 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       !keysMatch(await threadKey(threadId), frame.key)) {
       return reject("unauthorized", "unknown project, thread or key");
     }
-    const channel = await context.discord?.client?.channels.fetch(threadId).catch(() => null);
+    if (!(await gatewayReady())) {
+      return reject("not_ready", "the Router's Discord gateway is not ready yet; say hello again");
+    }
+    if (connection.socket.destroyed) return;  // The client gave up while it waited.
+    let channel = null;
+    try {
+      channel = await context.discord?.client?.channels.fetch(threadId);
+    } catch (error) {
+      // Only Discord's own answer settles it; a failed lookup is retried.
+      if (!CHANNEL_GONE.has(error?.status)) {
+        log(`thread_hello_check_failed thread=${threadId} error=${error?.message ?? error}`);
+        return reject("not_ready", `${threadId} could not be checked yet; say hello again`);
+      }
+    }
+    if (connection.socket.destroyed) return;
     if (route.remote || channel?.type !== PUBLIC_THREAD || String(channel.parentId) !== route.channel_id) {
       return reject("not_a_project_thread", `${threadId} is not a public thread in ${route.project}'s channel`);
     }
@@ -302,7 +386,11 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       project: route.project, type: frame.provider, channel_id: threadId, parent_channel_id: route.channel_id,
       thread_id: threadId, webhook_id: route.webhook_id,
     };
-    Object.assign(connection, { role: "thread", route: threadRoute, key: frame.key, connectedAt: new Date().toISOString() });
+    Object.assign(connection, {
+      role: "thread", route: threadRoute, key: frame.key, keyFingerprint: keyFingerprint(frame.key),
+      ...(frame.listener === false ? {} : { capabilities: parseCapabilities(frame.capabilities) }),
+      connectedAt: new Date().toISOString(),
+    });
     if (frame.listener === false) {
       connection.listener = false;
       threadOps.add(connection);
@@ -317,6 +405,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     }
     const { webhook_id: _webhook, ...scope } = threadRoute;
     send(connection.socket, { type: "hello_ok", v: PROTOCOL_VERSION, scope });
+    if (frame.listener !== false) agentMessages.onListenerHello(connection);
   }
 
   async function request(connection, frame) {
@@ -346,7 +435,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       // Discord calls stop once the client's own timeout has passed.
       const result = await withDeadline(frame.deadline_at, () => operation.run({ ...context, session, sessions: listSessions,
         supervisor: () => supervisorSession && { connectedAt: supervisorSession.connectedAt },
-        threadRequests: threadRequestsContext, revokeThread,
+        threadRequests: threadRequestsContext, revokeThread, agentMessages, peerChannel,
         violations: () => [...violations], table: getTable(), gateway, registry }, args));
       respond({ ok: true, result });
     } catch (error) {
@@ -419,6 +508,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   return {
     async listen() {
       await ensurePrivateDir(stateDir);
+      await agentMessages.load();
       await (process.platform === "win32" ? listenOnPipe() : listenOnSocket());
       await mkdir(keysDir, { recursive: true, mode: 0o700 });
       if (process.platform === "win32") await ensurePrivateDir(keysDir);
@@ -454,6 +544,18 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       send(observerSession.socket, { type: "event", ...event });
       return true;
     },
+    handlePeerMessage(message) {
+      return peerChannel.handleMessage(message);
+    },
+    handlePeerReaction(reaction, user) {
+      return peerChannel.handleReaction(reaction, user);
+    },
+    catchUpPeerChannel(trigger) {
+      return peerChannel.catchUp(trigger);
+    },
+    onPeerStartupReady() {
+      agentMessages.onPeerStartupReady();
+    },
     // A reloaded registry can move a connected project's channel or webhook,
     // or deregister the project, which revokes its connections. A moved
     // channel (or changed type) is pushed to each of the project's
@@ -486,9 +588,15 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
           send(connection.socket, { type: "event", event: "scope_changed", scope });
         }
       }
+      agentMessages.onRoutesRefreshed();
+      if (getTable().peerChannelId && !peerChannel.hasClockSample()) {
+        peerChannel.syncClock();
+      }
     },
     close() {
       keysWatcher?.close();
+      peerChannel.close();
+      agentMessages.close();
       for (const connection of [...sessions.values(), ...opConnections, ...threadSessions.values(), ...threadOps]) {
         connection.socket.destroy();
       }

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { runnerSettings, windowsTreeToStop } from "../run-e2e.mjs";
+import { sendCtrlBreak, spawnWithCtrlBreak } from "./support/platform.js";
 import { createWorkspace, runNodeEntrypoint, runScript } from "./support/runner.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 import {
@@ -273,5 +274,29 @@ test("createWorkspace announces its workspace on stderr and keeps it under CCDM_
     process.stderr.write = write;
     if (saved === undefined) delete process.env.CCDM_E2E_KEEP_FAILED;
     else process.env.CCDM_E2E_KEEP_FAILED = saved;
+  }
+});
+
+test("interrupting run-e2e.mjs stops live test files and leaves no announced workspaces behind", async t => {
+  const signals = process.platform === "win32" ? ["SIGBREAK"] : ["SIGTERM", "SIGINT"];
+  for (const signal of signals) {
+    const dirs = nestedRunDir(t);
+    const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CCDM_E2E_")));
+    Object.assign(childEnv, { TMPDIR: dirs.tmp, TEMP: dirs.tmp, TMP: dirs.tmp, CCDM_RUNNER_FIXTURE_LOG: dirs.log });
+    const child = process.platform === "win32"
+      ? spawnWithCtrlBreak(process.execPath, [RUNNER, fixture("hang")], { cwd: ROOT, env: childEnv })
+      : spawn(process.execPath, [RUNNER, fixture("hang")], { cwd: ROOT, env: childEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const closed = new Promise(resolve => child.once("close", (code, sig) => resolve({ code, sig })));
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && leftoverWorkspaces(dirs.tmp).length === 0) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(leftoverWorkspaces(dirs.tmp).length > 0, `${signal}: hang fixture never created a workspace`);
+
+    if (process.platform === "win32") sendCtrlBreak(child);
+    else child.kill(signal);
+    await closed;
+
+    assert.deepEqual(leftoverWorkspaces(dirs.tmp), [], `${signal}: run-e2e.mjs left workspaces behind`);
   }
 });

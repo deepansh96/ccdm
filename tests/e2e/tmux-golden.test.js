@@ -23,11 +23,11 @@ const THREAD_ID = "1700000000000123456";
 // `<NAME>` placeholders stand for the workspace's paths and port.
 const GOLDEN = {
   "claude-project":
-    "cd '<PROJECT>' && CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/demo.key' CCDM_REMINDER_PROJECT_ROOT='<REPO>' CCDM_REMINDER_STATE_DIR='<HOME>/.local/state/ccdm/conversation-reminders' CCDM_REMINDER_RECEIPTS_DIR='<HOME>/.local/state/ccdm/conversation-reminders/claude-receipts' CCDM_CLAUDE_PROJECT='demo' CCDM_CLAUDE_CHANNEL_ID='demo-channel' CCDM_CLAUDE_LAUNCH_ID='<LAUNCH_ID>' CCDM_CLAUDE_HOOK_SETTINGS='<ROUTER>/launches/demo/settings.json' claude --dangerously-load-development-channels server:ccdm --dangerously-skip-permissions --mcp-config '<ROUTER>/launches/demo/mcp.json' --settings '<ROUTER>/launches/demo/settings.json'",
+    "cd '<PROJECT>' && CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/demo.key' CCDM_REMINDER_PROJECT_ROOT='<REPO>' CCDM_REMINDER_STATE_DIR='<HOME>/.local/state/ccdm/conversation-reminders' CCDM_REMINDER_RECEIPTS_DIR='<HOME>/.local/state/ccdm/conversation-reminders/claude-receipts' CCDM_CLAUDE_PROJECT='demo' CCDM_CLAUDE_CHANNEL_ID='demo-channel' CCDM_CLAUDE_LAUNCH_ID='<LAUNCH_ID>' CCDM_CLAUDE_HOOK_SETTINGS='<ROUTER>/launches/demo/settings.json' claude --dangerously-load-development-channels server:ccdm --dangerously-skip-permissions --mcp-config '<ROUTER>/launches/demo/mcp.json' --settings '<ROUTER>/launches/demo/settings.json' --append-system-prompt-file '<REPO>/scripts/claude-channel-trust.txt'",
   "codex-project":
     "cd '<REPO>' && CODEX_HOME='<HOME>/.codex' CCDM_CODEX_PROJECT='codexdemo' CCDM_ROUTER_STATE_DIR='<ROUTER>' CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/codexdemo.key' CCDM_CHANNEL_READY_FILE='<ROUTER>/launches/codexdemo/ready.json' CHANNEL_ID='codex-channel' PROJECT_DIR='<PROJECT>' WS_PORT='<PORT>' ALLOWED_USER_IDS='owner-id,guest-id' CODEX_SERVICE_TIER='default' CODEX_RESUME_THREAD_ID='' node scripts/codex-bridge.js",
   "claude-thread":
-    "cd '<PROJECT>' && CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/.thread-1700000000000123456.key' CCDM_REMINDER_PROJECT_ROOT='<REPO>' CCDM_REMINDER_STATE_DIR='<HOME>/.local/state/ccdm/conversation-reminders' CCDM_REMINDER_RECEIPTS_DIR='<HOME>/.local/state/ccdm/conversation-reminders/claude-receipts' CCDM_CLAUDE_PROJECT='demo' CCDM_CLAUDE_CHANNEL_ID='demo-channel' CCDM_CLAUDE_CONVERSATION_ID='1700000000000123456' CCDM_CLAUDE_LAUNCH_ID='<LAUNCH_ID>' claude --dangerously-load-development-channels server:ccdm --dangerously-skip-permissions --mcp-config '<ROUTER>/launches/demo/threads/1700000000000123456/mcp.json' --settings '<ROUTER>/launches/demo/threads/1700000000000123456/settings.json'",
+    "cd '<PROJECT>' && CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/.thread-1700000000000123456.key' CCDM_REMINDER_PROJECT_ROOT='<REPO>' CCDM_REMINDER_STATE_DIR='<HOME>/.local/state/ccdm/conversation-reminders' CCDM_REMINDER_RECEIPTS_DIR='<HOME>/.local/state/ccdm/conversation-reminders/claude-receipts' CCDM_CLAUDE_PROJECT='demo' CCDM_CLAUDE_CHANNEL_ID='demo-channel' CCDM_CLAUDE_CONVERSATION_ID='1700000000000123456' CCDM_CLAUDE_LAUNCH_ID='<LAUNCH_ID>' claude --dangerously-load-development-channels server:ccdm --dangerously-skip-permissions --mcp-config '<ROUTER>/launches/demo/threads/1700000000000123456/mcp.json' --settings '<ROUTER>/launches/demo/threads/1700000000000123456/settings.json' --append-system-prompt-file '<REPO>/scripts/claude-channel-trust.txt'",
   "codex-thread":
     "cd '<REPO>' && CODEX_HOME='<HOME>/.codex' CCDM_CODEX_PROJECT='demo' CCDM_ROUTER_STATE_DIR='<ROUTER>' CCDM_ROUTER_KEY_FILE='<ROUTER>/keys/.thread-1700000000000123456.key' CCDM_CHANNEL_READY_FILE='<ROUTER>/launches/demo/threads/1700000000000123456/ready.json' CHANNEL_ID='1700000000000123456' PROJECT_DIR='<PROJECT>' WS_PORT='<PORT>' ALLOWED_USER_IDS='owner-id,guest-id' CCDM_THREAD_ID='1700000000000123456' CCDM_THREAD_PROVIDER='codex' CCDM_THREAD_BOOTSTRAP_FILE='<ROUTER>/launches/demo/threads/1700000000000123456/bootstrap.json' CCDM_THREAD_ACTIVITY_FILE='<ROUTER>/launches/demo/threads/1700000000000123456/activity.json' CODEX_SERVICE_TIER='default' node scripts/codex-bridge.js",
   "claude-root":
@@ -105,8 +105,10 @@ test("the six launchers issue today's exact tmux new-session strings", platformG
     const result = await runScript(workspace, launcher.script, { args: launcher.args, env: routerEnv(workspace, launcher.env?.(port) ?? {}), timeoutMs: 30000 });
     const calls = tmuxCalls(workspace).slice(before).filter(args => args[0] === "new-session");
     assert.equal(calls.length, 1, `${launcher.key} issued ${calls.length} new-session calls: ${result.stderr || result.stdout}`);
-    const [, , , name, separator, shell, flag, command] = calls[0];
-    assert.deepEqual([calls[0][0], calls[0][1], calls[0][2], name, separator, shell, flag], ["new-session", "-d", "-s", launcher.session, "--", "zsh", "-ic"]);
+    const [, , , name, separator, ...wrapper] = calls[0];
+    const command = wrapper.pop();
+    assert.deepEqual([calls[0][0], calls[0][1], calls[0][2], name, separator, ...wrapper],
+      ["new-session", "-d", "-s", launcher.session, "--", "env", "DISABLE_AUTO_UPDATE=true", "DISABLE_UPDATE_PROMPT=true", "zsh", "-ic"]);
     seen[launcher.key] = withoutSessionName(normalized(workspace, command), launcher.session);
   }
   assert.deepEqual(seen, GOLDEN);
