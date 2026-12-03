@@ -873,6 +873,7 @@ async function startCompaction(channelId, autoInfo = null) {
   if (bridgeStopping || sessionResetting || !sessionId || sessionId !== targetSessionId) {
     turnActive = false;
     turnIsCompaction = false;
+    if (!bridgeStopping && !sessionResetting && sessionId && sessionId !== targetSessionId) processQueue();
     return;
   }
   const outcome = await new Promise((resolve) => {
