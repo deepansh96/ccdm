@@ -309,6 +309,7 @@ scripts/ccdm start-gemini-session my-project
 - **Messages during a turn:** ACP cannot steer a running turn. A message sent while Gemini works gets ⏳, and every waiting message goes into the next turn together.
 - **Tools:** agy's tool permission requests are approved automatically (`agy acp --dangerously-skip-permissions`), the way Codex sessions run with approvals off.
 - **Text replies:** a turn that ends with text but no successful `reply` call posts that text, so an answer is never lost. Set `"text_reply_fallback": false` in the project entry to turn this off, for the project and its Gemini threads.
+- **Auto-compaction:** after a completed turn whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (queueing any incoming messages with ⏳). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable; `GEMINI_AUTO_COMPACT_PCT`). You can also set an explicit token cap (`gemini_auto_compact_tokens` / `GEMINI_AUTO_COMPACT_TOKENS`); if both are set, the stricter limit applies. Both can be set top-level in `registry.json` or per project.
 - **`/clear` and `/restart`:** `/clear` cancels any turn and opens a fresh agy session. A turn that ignores the cancel for 15 s stops the session (restart it) rather than leaving it stuck. `/restart` waits for agy itself to exit before relaunching.
 - **Other binary:** `CCDM_AGY_BIN` names another agy binary. Under an account home it must be agy itself, not a bash or zsh wrapper script; the launch refuses one.
 
@@ -1209,6 +1210,7 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `codex_model`, `codex_reasoning_effort`, `codex_service_tier` | Codex runtime overrides |
 | `gemini_account` | Alias in `gemini_accounts` |
 | `gemini_model`, `gemini_effort` | Gemini model and thinking level (`low`, `medium`, `high`, `xhigh`) |
+| `gemini_auto_compact_pct`, `gemini_auto_compact_tokens` | Gemini auto-compaction threshold (percentage `1`–`99`, default `50`, `0` disables; and/or explicit token count). May also be set top-level in `registry.json` |
 | `text_reply_fallback` | `false` stops a Gemini session posting a turn's plain text when it made no `reply` call. A Codex project has this fallback off unless it is set to `true` |
 
 Leftover Bot Pool fields (`pool`, `max_pool_size`, `project_bot_role_id`, `bot_id`, `bot_display_name`, `transport`) are ignored for routing and removed by `scripts/retire-pool.sh`.

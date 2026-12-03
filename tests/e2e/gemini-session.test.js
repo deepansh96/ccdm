@@ -503,3 +503,149 @@ test("Windows refuses a gemini_account whose home is not the user's own, before 
   assert.match(refused.stderr, /Gemini account 'agy-work' home '.*agy-work-home' is not your own home; agy on Windows does not take its account from HOME/);
   assert.deepEqual(agyEvents(workspace), []);
 });
+
+test("gemini_auto_compact_tokens (70% of 512k = 358400) auto-compacts after crossing threshold, ignores /compact usage, queues mid-compact input, and re-arms after drop", async () => {
+  const THRESHOLD_70_OF_512K = 358400;
+  const workspace = await geminiSession({
+    compactDelayMs: 600,
+    // Real agy acp reports the summarizer's pre-compaction tokens during /compact;
+    // the bridge must ignore them so auto-compaction never loops.
+    compactUsage: { used: 362000, size: 1048576 },
+    turns: [
+      // Even if cumulative prompt totalTokens across tool steps exceeds the threshold,
+      // only usage_update.used (live context occupancy) triggers auto-compaction.
+      { usage: { used: 350000, size: 1048576 }, promptUsage: { totalTokens: 700000 }, reply: "under threshold" },
+      { usage: { used: THRESHOLD_70_OF_512K, size: 1048576 }, reply: "hit threshold" },
+      { usage: { used: 45000, size: 1048576 }, reply: "post compact turn" },
+      { usage: { used: 370000, size: 1048576 }, reply: "hit threshold again" },
+    ],
+  }, { gemini_auto_compact_tokens: THRESHOLD_70_OF_512K });
+
+  ownerMessage(workspace, "owner-1", "turn one");
+  await waitForState(workspace, (next) => webhookContents(next).includes("under threshold"), 15000);
+  assert.deepEqual(promptTexts(workspace), ["turn one"]);
+
+  ownerMessage(workspace, "owner-2", "turn two");
+  await waitForState(workspace, (next) => webhookContents(next).some((content) => content.startsWith("Auto-compaction started")), 15000);
+  // A message arriving during auto-compaction queues with ⏳ and runs right after.
+  ownerMessage(workspace, "owner-3", "turn three");
+  await waitForState(workspace, (next) => webhookContents(next).includes("post compact turn"), 15000);
+
+  // Now that usage dropped to 45k, crossing 358.4k again re-triggers auto-compaction.
+  ownerMessage(workspace, "owner-4", "turn four");
+  const done = await waitForState(workspace, (next) =>
+    webhookContents(next).filter((content) => content === "Auto-compaction complete.").length === 2, 15000);
+
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(promptTexts(workspace), ["turn one", "turn two", "/compact", "turn three", "turn four", "/compact"]);
+  assert.deepEqual(webhookContents(done), [
+    "under threshold",
+    "hit threshold",
+    "Auto-compaction started (context at 358.4k tokens, threshold 358.4k).",
+    "Auto-compaction complete.",
+    "post compact turn",
+    "hit threshold again",
+    "Auto-compaction started (context at 370k tokens, threshold 358.4k).",
+    "Auto-compaction complete.",
+  ]);
+  assert.ok(botReactions(done).some(([id, emoji]) => id === "owner-3" && emoji === "⏳"));
+});
+
+test("auto-compaction does not loop when compaction fails or context stays above threshold, and /clear resets the guard", async () => {
+  const workspace = await geminiSession({
+    compactError: "compaction backend error",
+    turns: [
+      { usage: { used: 360000, size: 1048576 }, reply: "first high" },
+      { usage: { used: 365000, size: 1048576 }, reply: "still high" },
+      { usage: { used: 360000, size: 1048576 }, reply: "high after clear" },
+    ],
+  }, { gemini_auto_compact_tokens: 358400 });
+
+  ownerMessage(workspace, "owner-1", "turn one");
+  await waitForState(workspace, (next) => webhookContents(next).includes("**Error:** Auto-compaction failed."), 15000);
+
+  // Next turn is still above 358.4k, but within the backoff margin, so no immediate retry loop.
+  ownerMessage(workspace, "owner-2", "turn two");
+  await waitForState(workspace, (next) => webhookContents(next).includes("still high"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
+
+  // /clear resets the backoff guard for the fresh session.
+  ownerMessage(workspace, "cmd-clear", "/clear");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Conversation cleared — fresh session started."), 15000);
+  ownerMessage(workspace, "owner-3", "turn three");
+  const done = await waitForState(workspace, (next) =>
+    webhookContents(next).filter((content) => content === "**Error:** Auto-compaction failed.").length === 2, 15000);
+
+  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 2);
+  assert.ok(webhookContents(done).includes("high after clear"));
+});
+
+test("start-gemini-session honors top-level gemini_auto_compact_tokens, lets project 0 disable it, and refuses invalid values", async () => {
+  const invalid = geminiWorkspace({ gemini_auto_compact_tokens: -5 });
+  const refused = await startGemini(invalid);
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.stderr, /Invalid gemini_auto_compact_tokens '-5'/);
+  assert.deepEqual(agyEvents(invalid), []);
+
+  const workspace = geminiWorkspace({ gemini_auto_compact_tokens: 0 });
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.gemini_auto_compact_tokens = 358400;
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  agyPlan(workspace, { sessionIds: [SESSION_ID], turns: [{ usage: { used: 400000, size: 1048576 }, reply: "disabled" }] });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "high usage while disabled");
+  await waitForState(workspace, (next) => webhookContents(next).includes("disabled"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(promptTexts(workspace), ["high usage while disabled"]);
+});
+
+test("Gemini sessions auto-compact at 50% by default (524288 of 1M), let 0 disable it, and refuse out-of-range percentages", async () => {
+  const invalid = geminiWorkspace({ gemini_auto_compact_pct: 100 });
+  const refused = await startGemini(invalid);
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.stderr, /Invalid gemini_auto_compact_pct '100'/);
+  assert.deepEqual(agyEvents(invalid), []);
+
+  // No gemini_auto_compact_pct configured: defaults to 50%.
+  const workspace = await geminiSession({
+    compactUsage: { used: 530000, size: 1048576 },
+    turns: [
+      { usage: { used: 513802, size: 1048576 }, reply: "at 49 percent" },
+      { usage: { used: 524288, size: 1048576 }, reply: "at 50 percent" },
+      { usage: { used: 80000, size: 1048576 }, reply: "after compact" },
+    ],
+  });
+
+  ownerMessage(workspace, "owner-1", "turn one");
+  await waitForState(workspace, (next) => webhookContents(next).includes("at 49 percent"), 15000);
+  assert.deepEqual(promptTexts(workspace), ["turn one"]);
+
+  ownerMessage(workspace, "owner-2", "turn two");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+
+  ownerMessage(workspace, "owner-3", "turn three");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("after compact"), 15000);
+
+  assert.deepEqual(promptTexts(workspace), ["turn one", "turn two", "/compact", "turn three"]);
+  assert.deepEqual(webhookContents(done), [
+    "at 49 percent",
+    "at 50 percent",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+    "after compact",
+  ]);
+
+  // Project-level gemini_auto_compact_pct: 0 explicitly disables the 50% default.
+  const disabled = await geminiSession({
+    turns: [{ usage: { used: 840000, size: 1048576 }, reply: "pct disabled" }],
+  }, { gemini_auto_compact_pct: 0 });
+  ownerMessage(disabled, "owner-1", "high usage with pct disabled");
+  await waitForState(disabled, (next) => webhookContents(next).includes("pct disabled"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(promptTexts(disabled), ["high usage with pct disabled"]);
+});

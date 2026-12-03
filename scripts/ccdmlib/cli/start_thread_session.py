@@ -262,8 +262,26 @@ class _ThreadLaunch:
         if self.effort and self.effort not in _GEMINI_EFFORTS:
             raise _Refused(f"Invalid effort '{self.effort}' (expected low, medium, high, or xhigh)")
         self.text_reply_fallback_off = entry.get("text_reply_fallback") is False
+        self.auto_compact_pct = self._parse_gemini_non_negative_int(registry, entry, "gemini_auto_compact_pct", max_value=99)
+        self.auto_compact_tokens = self._parse_gemini_non_negative_int(registry, entry, "gemini_auto_compact_tokens")
         self.agy_home = self._resolve_agy_home(registry)
         self.gemini_home = gemini_home.data_dir(self.agy_home)
+
+    def _parse_gemini_non_negative_int(
+        self, registry: Mapping[str, Any], entry: Mapping[str, Any], key: str, max_value: Optional[int] = None
+    ) -> Optional[int]:
+        if key in entry and entry[key] is not None:
+            raw = entry[key]
+            scope = f"project '{self.project}'"
+        elif key in registry and registry[key] is not None:
+            raw = registry[key]
+            scope = "registry"
+        else:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or (max_value is not None and raw > max_value):
+            expected = f"an integer from 0 to {max_value}" if max_value is not None else "a non-negative integer"
+            raise _Refused(f"Invalid {key} '{raw}' for {scope} (expected {expected})")
+        return raw
 
     def _resolve_agy_home(self, registry: Mapping[str, Any]) -> str:
         if self.home_override:
@@ -584,6 +602,14 @@ class _ThreadLaunch:
             env["GEMINI_RESUME_SESSION_ID"] = self.resume
         if self.env.get("CCDM_AGY_BIN"):
             env["CCDM_AGY_BIN"] = self.env["CCDM_AGY_BIN"]
+        if self.auto_compact_pct is not None:
+            env["GEMINI_AUTO_COMPACT_PCT"] = str(self.auto_compact_pct)
+        elif self.env.get("GEMINI_AUTO_COMPACT_PCT"):
+            env["GEMINI_AUTO_COMPACT_PCT"] = self.env["GEMINI_AUTO_COMPACT_PCT"]
+        if self.auto_compact_tokens is not None:
+            env["GEMINI_AUTO_COMPACT_TOKENS"] = str(self.auto_compact_tokens)
+        elif self.env.get("GEMINI_AUTO_COMPACT_TOKENS"):
+            env["GEMINI_AUTO_COMPACT_TOKENS"] = self.env["GEMINI_AUTO_COMPACT_TOKENS"]
         transcribe = self.env.get("CODEX_BRIDGE_TRANSCRIBE_AUDIO") or self.env.get("USE_AUDIO_TRANSCRIPTION_IN_BRIDGE") or ""
         if transcribe:
             env["CODEX_BRIDGE_TRANSCRIBE_AUDIO"] = transcribe

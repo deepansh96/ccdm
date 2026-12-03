@@ -67,7 +67,7 @@ _FAILED_LAUNCH_GRACE_MS = 3000
 _MODEL = re.compile(r"[A-Za-z0-9._:-]+")
 _EFFORTS = ("low", "medium", "high", "xhigh")
 # What the bridge needs from the caller's environment on top of the forwarded names.
-_PASSED_THROUGH = ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS")
+_PASSED_THROUGH = ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS", "GEMINI_AUTO_COMPACT_PCT", "GEMINI_AUTO_COMPACT_TOKENS")
 
 
 def _say(message: str = "") -> None:
@@ -92,6 +92,23 @@ class _Project(NamedTuple):
     webhook_id: str
     text_reply_fallback_off: bool
     agy_home: str
+    auto_compact_pct: Optional[int]
+    auto_compact_tokens: Optional[int]
+
+
+def _parse_non_negative_int(registry: Dict[str, Any], entry: Dict[str, Any], project: str, key: str, max_value: Optional[int] = None) -> Optional[int]:
+    if key in entry and entry[key] is not None:
+        raw = entry[key]
+        scope = f"project '{project}'"
+    elif key in registry and registry[key] is not None:
+        raw = registry[key]
+        scope = "registry"
+    else:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or (max_value is not None and raw > max_value):
+        expected = f"an integer from 0 to {max_value}" if max_value is not None else "a non-negative integer"
+        raise _Refused(f"Invalid {key} '{raw}' for {scope} (expected {expected})")
+    return raw
 
 
 def _read_project(registry_path: str, project: str) -> _Project:
@@ -114,6 +131,8 @@ def _read_project(registry_path: str, project: str) -> _Project:
             agy_home = gemini_home.resolve(registry, project)
         except gemini_home.GeminiHomeError as error:
             raise _Refused(str(error)) from None
+    auto_compact_pct = _parse_non_negative_int(registry, entry, project, "gemini_auto_compact_pct", max_value=99)
+    auto_compact_tokens = _parse_non_negative_int(registry, entry, project, "gemini_auto_compact_tokens")
     return _Project(
         path=expand_home(entry["path"]) if WIN32 else os.path.expanduser(entry["path"]),
         screen_name=entry["screen_name"],
@@ -124,6 +143,8 @@ def _read_project(registry_path: str, project: str) -> _Project:
         webhook_id=str(entry.get("webhook_id") or ""),
         text_reply_fallback_off=entry.get("text_reply_fallback") is False,
         agy_home=agy_home,
+        auto_compact_pct=auto_compact_pct,
+        auto_compact_tokens=auto_compact_tokens,
     )
 
 
@@ -201,6 +222,10 @@ def _bridge_env(project: _Project, name: str, router_state: str, key_file: str, 
     for variable in _PASSED_THROUGH:
         if os.environ.get(variable):
             env[variable] = os.environ[variable]
+    if project.auto_compact_pct is not None:
+        env["GEMINI_AUTO_COMPACT_PCT"] = str(project.auto_compact_pct)
+    if project.auto_compact_tokens is not None:
+        env["GEMINI_AUTO_COMPACT_TOKENS"] = str(project.auto_compact_tokens)
     transcribe = os.environ.get("CODEX_BRIDGE_TRANSCRIBE_AUDIO") or os.environ.get("USE_AUDIO_TRANSCRIPTION_IN_BRIDGE") or ""
     if transcribe:
         env["CODEX_BRIDGE_TRANSCRIBE_AUDIO"] = transcribe

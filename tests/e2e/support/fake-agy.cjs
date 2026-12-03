@@ -26,6 +26,8 @@
 //                  stopReason the stop reason (default end_turn)
 //                A prompt past the script replies "echo: <its text>".
 //   compactDelayMs  how long a `/compact` prompt takes
+//   compactUsage    optional {used, size} emitted during `/compact`
+//   compactError    optional JSON-RPC error thrown by `/compact`
 //   exitDelayMs     how long SIGTERM takes to stop this agy
 //
 // A prompt that starts while another runs on the same session is logged as
@@ -191,8 +193,13 @@ async function prompt(params) {
 async function runPrompt(session, params) {
   const text = (params.prompt || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
   if (text.trim() === "/compact") {
-    const delay = readPlan().compactDelayMs;
-    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const plan = readPlan();
+    if (plan.compactUsage) {
+      update(session.id, { sessionUpdate: "usage_update", ...plan.compactUsage });
+      await askClient("_ccdm/fake_barrier", {});
+    }
+    if (plan.compactDelayMs) await new Promise((resolve) => setTimeout(resolve, plan.compactDelayMs));
+    if (plan.compactError) throw Object.assign(new Error(plan.compactError), { code: -32603 });
     return { stopReason: "end_turn" };
   }
   const turn = nextTurn() || { reply: `echo: ${text}` };
@@ -272,7 +279,7 @@ async function runPrompt(session, params) {
       update(session.id, { sessionUpdate: "tool_call_update", toolCallId, name: toolName, status: "completed", kind: "other" });
     }
   }
-  return { stopReason: turn.stopReason || "end_turn" };
+  return { stopReason: turn.stopReason || "end_turn", ...(turn.promptUsage ? { usage: turn.promptUsage } : {}) };
 }
 
 async function handle(message) {
