@@ -10,11 +10,22 @@ const { isAgentMessageRecord } = require("./router/agent-messages/record-format.
 const COMMAND_OUTPUTS = new Set([
   "Bridge paused. New messages will be queued.",
   "Bridge unpaused.",
+  "Auto-compaction complete.",
+  "**Error:** Auto-compaction failed.",
+  "Compaction started.",
+  "Compaction complete.",
+  "**Error:** Compaction failed.",
   "Compaction queued.",
+  "Compaction is already running.",
   "Conversation cleared — fresh thread started.",
   "Restarting session — fresh thread coming up.",
   "Restarting root session — fresh thread coming up.",
 ]);
+const COMMAND_OUTPUT_PATTERNS = [
+  /^\*\*Error:\*\* Failed to (clear|restart|compact|send message to Codex)\b/,
+  /^Auto-compaction started \([^)\r\n]+\)\.$/,
+  /^Compaction skipped: [^\r\n]+$/,
+];
 const MANAGEMENT_COMMANDS = new Set(["/compact", "/clear", "/pause", "/unpause", "/restart"]);
 const THREAD_PARK_COMMAND = /^\/park(?:\s|$)/;
 const THREAD_PARK_NOTICE = "Parked this thread; send a message here to resume.";
@@ -44,7 +55,7 @@ function classify(message, found, rootUserId, isClose, isThread = false) {
   } else if (agentReply(message, found)) {
     kind = isAgentMessageRecord(rawContent) ? "other"
       : COMMAND_OUTPUTS.has(content) ||
-        /^\*\*Error:\*\* Failed to (clear|restart|compact|send message to Codex)\b/.test(content)
+        COMMAND_OUTPUT_PATTERNS.some(pattern => pattern.test(content))
         ? "command-output" : "bot";
   } else if (rootUserId && author === String(rootUserId) && !message.webhook_id && isThread && content === THREAD_PARK_NOTICE) {
     kind = "owner-close";

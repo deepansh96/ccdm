@@ -28,6 +28,8 @@
 //   compactDelayMs  how long a `/compact` prompt takes
 //   compactUsage    optional {used, size} emitted during `/compact`
 //   compactError    optional JSON-RPC error thrown by `/compact`
+//   compacts        optional per-`/compact` array of {delayMs, usage, error,
+//                   holdUntilCancel, holdUntilFile} overriding the defaults
 //   exitDelayMs     how long SIGTERM takes to stop this agy
 //
 // A prompt that starts while another runs on the same session is logged as
@@ -42,6 +44,7 @@ const dir = process.env.CCDM_FAKE_AGY_DIR || process.env.CCDM_TEST_STATE || os.t
 const planFile = path.join(dir, "agy-plan.json");
 const logFile = path.join(dir, "agy.ndjson");
 const counterFile = path.join(dir, "agy-turns-used");
+const compactCounterFile = path.join(dir, "agy-compacts-used");
 const args = process.argv.slice(2);
 
 const log = (event) => fs.appendFileSync(logFile, `${JSON.stringify({ pid: process.pid, ...event })}\n`);
@@ -91,6 +94,16 @@ function nextTurn() {
   } catch { /* first turn */ }
   fs.writeFileSync(counterFile, String(used + 1));
   return (readPlan().turns || [])[used];
+}
+
+function nextCompact(plan) {
+  if (!Array.isArray(plan.compacts)) return null;
+  let used = 0;
+  try {
+    used = Number(fs.readFileSync(compactCounterFile, "utf8")) || 0;
+  } catch { /* first compact */ }
+  fs.writeFileSync(compactCounterFile, String(used + 1));
+  return plan.compacts[used] || {};
 }
 
 function send(message) {
@@ -194,13 +207,43 @@ async function runPrompt(session, params) {
   const text = (params.prompt || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
   if (text.trim() === "/compact") {
     const plan = readPlan();
-    if (plan.compactUsage) {
-      update(session.id, { sessionUpdate: "usage_update", ...plan.compactUsage });
-      await askClient("_ccdm/fake_barrier", {});
+    const spec = nextCompact(plan) || {};
+    const usage = spec.usage !== undefined ? spec.usage : plan.compactUsage;
+    const delayMs = spec.delayMs !== undefined ? spec.delayMs : plan.compactDelayMs;
+    const error = spec.error !== undefined ? spec.error : plan.compactError;
+    const holdUntilCancel = spec.holdUntilCancel ?? plan.compactHoldUntilCancel ?? false;
+    const holdUntilFile = spec.holdUntilFile ?? plan.compactHoldUntilFile ?? null;
+    const cancelled = new Promise((resolve) => { session.cancel = resolve; });
+    try {
+      if (usage) {
+        update(session.id, { sessionUpdate: "usage_update", ...usage });
+        await askClient("_ccdm/fake_barrier", {});
+      }
+      if (holdUntilCancel) {
+        await cancelled;
+        return { stopReason: "cancelled" };
+      }
+      if (holdUntilFile) {
+        while (!fs.existsSync(holdUntilFile)) {
+          const outcome = await Promise.race([
+            cancelled.then(() => "cancelled"),
+            new Promise((resolve) => setTimeout(() => resolve("poll"), 25)),
+          ]);
+          if (outcome === "cancelled") return { stopReason: "cancelled" };
+        }
+      }
+      if (delayMs) {
+        const outcome = await Promise.race([
+          cancelled.then(() => "cancelled"),
+          new Promise((resolve) => setTimeout(() => resolve("done"), delayMs)),
+        ]);
+        if (outcome === "cancelled") return { stopReason: "cancelled" };
+      }
+      if (error) throw Object.assign(new Error(error), { code: -32603 });
+      return { stopReason: "end_turn" };
+    } finally {
+      session.cancel = null;
     }
-    if (plan.compactDelayMs) await new Promise((resolve) => setTimeout(resolve, plan.compactDelayMs));
-    if (plan.compactError) throw Object.assign(new Error(plan.compactError), { code: -32603 });
-    return { stopReason: "end_turn" };
   }
   const turn = nextTurn() || { reply: `echo: ${text}` };
   if (turn.error) throw Object.assign(new Error(turn.error), { code: -32603 });

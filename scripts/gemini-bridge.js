@@ -26,9 +26,9 @@
 // GEMINI_EFFORT (agy's model and thinking level; a model id with a level
 // suffix such as gemini-4-neon-high also works), GEMINI_AUTO_COMPACT_PCT
 // (1-99% of reported context window, default 50; 0 disables) and
-// GEMINI_AUTO_COMPACT_TOKENS (positive integer token count; when a completed
-// turn reaches either threshold, the bridge runs `/compact` before the next
-// turn), GEMINI_RESUME_SESSION_ID,
+// GEMINI_AUTO_COMPACT_TOKENS (positive integer token count; 0 disables; when a
+// completed turn reaches either threshold, the bridge runs `/compact` before
+// the next turn), GEMINI_RESUME_SESSION_ID,
 // CCDM_AGY_HOME, CCDM_AGY_BIN, CCDM_CHANNEL_READY_FILE, and the thread variables
 // CCDM_THREAD_ID, CCDM_THREAD_BOOTSTRAP_FILE, CCDM_THREAD_ACTIVITY_FILE and
 // CCDM_THREAD_BOOT_TIMEOUT_S, which work as in the Codex bridge.
@@ -170,7 +170,8 @@ let turnText = "";
 let pendingThreadPreamble = "";
 let pendingCompactionChannelId = null;
 let pendingCompactionAuto = null;
-let autoCompactBackoffTokens = 0;
+let autoCompactCooldownTurns = 0;
+let autoCompactJustSucceeded = false;
 let sessionResetting = false;
 let bridgePaused = false;
 let bridgeStopping = false;
@@ -420,12 +421,14 @@ function handleNotification(message) {
       break;
     }
     case "usage_update":
-      if (update.size > 0 && Number.isFinite(update.used)) {
-        if (turnActive && !turnIsCompaction) {
-          turnUsedTokens = update.used;
-          turnContextSize = update.size;
+      if (Number.isFinite(update.size) && update.size > 0 && Number.isFinite(update.used) && update.used >= 0) {
+        if (!turnIsCompaction) {
+          if (turnActive) {
+            turnUsedTokens = update.used;
+            turnContextSize = update.size;
+          }
+          discordTransport.setContextPct(Math.round((update.used / update.size) * 100));
         }
-        discordTransport.setContextPct(Math.round((update.used / update.size) * 100));
       }
       break;
     case "config_option_update":
@@ -726,7 +729,7 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
       console.error(`Text reply fallback failed: ${error.code || error.message}`);
     }
   }
-  if (errorText && !quiet) {
+  if (errorText && !quiet && !suppress) {
     await sendToDiscord(`**Error:** ${errorText}`, outputChannelId()).catch(() => {});
   }
   if (context) {
@@ -745,25 +748,29 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
   }
   activeReminderContext = null;
   await reminderAdapter.clearActiveContext().catch(() => {});
+  const liveQuiet = bridgeStopping || sessionResetting;
   const autoThreshold = effectiveAutoCompactThreshold(turnContextSize);
-  if (autoThreshold > 0 && !turnIsCompaction && !suppress && !quiet && outcome === "completed" && turnUsedTokens > 0) {
+  if (autoThreshold > 0 && !turnIsCompaction && !suppress && !liveQuiet && outcome === "completed" && turnUsedTokens > 0) {
     if (turnUsedTokens < autoThreshold) {
-      autoCompactBackoffTokens = 0;
-    } else if (turnUsedTokens >= Math.max(autoThreshold, autoCompactBackoffTokens)) {
-      if (!pendingCompactionChannelId) {
-        const pctLimit = AUTO_COMPACT_PCT > 0 && turnContextSize > 0
-          ? Math.floor((turnContextSize * AUTO_COMPACT_PCT) / 100)
-          : 0;
-        pendingCompactionChannelId = outputChannelId();
-        pendingCompactionAuto = {
-          used: turnUsedTokens,
-          pct: turnContextSize > 0 ? Math.round((turnUsedTokens / turnContextSize) * 100) : null,
-          threshold: autoThreshold,
-          thresholdPct: pctLimit > 0 && autoThreshold === pctLimit ? AUTO_COMPACT_PCT : null,
-        };
-      }
-      // Avoid compacting on every turn if compaction fails or cannot shrink below the threshold.
-      autoCompactBackoffTokens = turnUsedTokens + Math.max(10000, Math.floor(autoThreshold * 0.1));
+      autoCompactCooldownTurns = 0;
+      autoCompactJustSucceeded = false;
+    } else if (autoCompactJustSucceeded) {
+      // Compaction just succeeded on the prior turn yet usage stayed >= threshold; cool down before retrying.
+      autoCompactJustSucceeded = false;
+      autoCompactCooldownTurns = 2;
+    } else if (autoCompactCooldownTurns > 0) {
+      autoCompactCooldownTurns -= 1;
+    } else if (!pendingCompactionChannelId) {
+      const pctLimit = AUTO_COMPACT_PCT > 0 && turnContextSize > 0
+        ? Math.floor((turnContextSize * AUTO_COMPACT_PCT) / 100)
+        : 0;
+      pendingCompactionChannelId = outputChannelId();
+      pendingCompactionAuto = {
+        used: turnUsedTokens,
+        pct: turnContextSize > 0 ? Math.round((turnUsedTokens / turnContextSize) * 100) : null,
+        threshold: autoThreshold,
+        thresholdPct: pctLimit > 0 && autoThreshold === pctLimit ? AUTO_COMPACT_PCT : null,
+      };
     }
   }
   turnActive = false;
@@ -776,22 +783,23 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
 }
 
 // Whether a new prompt may start now.
-const canPrompt = () => !bridgePaused && !sessionResetting && !bridgeStopping && !turnActive && Boolean(sessionId);
+const canPrompt = () => !bridgePaused && !sessionResetting && !bridgeStopping && !turnActive && !pendingCompactionChannelId && Boolean(sessionId);
 
 function startTurn(blocks, channelId, source, options) {
-  activeTurnPromise = runTurn(blocks, channelId, source, options)
+  const turnPromise = runTurn(blocks, channelId, source, options)
     .catch((error) => console.error("Turn failed:", error))
     .finally(() => {
-      activeTurnPromise = null;
+      if (activeTurnPromise === turnPromise) activeTurnPromise = null;
       void afterTurn();
     });
-  return activeTurnPromise;
+  activeTurnPromise = turnPromise;
+  return turnPromise;
 }
 
 async function afterTurn() {
   // A /clear or a stop takes over from here.
   if (bridgeStopping || sessionResetting || !sessionId) return;
-  if (pendingCompactionChannelId && !turnActive) {
+  if (pendingCompactionChannelId && !turnActive && !(pendingCompactionAuto && bridgePaused)) {
     const channelId = pendingCompactionChannelId;
     const autoInfo = pendingCompactionAuto;
     pendingCompactionChannelId = null;
@@ -854,26 +862,39 @@ async function startCompaction(channelId, autoInfo = null) {
   // The turn is claimed before the notice posts, so a message arriving
   // meanwhile queues instead of starting a second prompt.
   turnActive = true;
+  turnIsCompaction = true;
+  const targetSessionId = sessionId;
   const startNotice = autoInfo
     ? (autoInfo.thresholdPct
       ? `Auto-compaction started (context at ${autoInfo.pct}% · ${formatTokens(autoInfo.used)} tokens, threshold ${autoInfo.thresholdPct}%).`
       : `Auto-compaction started (context at ${formatTokens(autoInfo.used)} tokens, threshold ${formatTokens(autoInfo.threshold)}).`)
     : "Compaction started.";
   await sendToDiscord(startNotice, channelId).catch(() => {});
-  if (bridgeStopping || sessionResetting || !sessionId) {
+  if (bridgeStopping || sessionResetting || !sessionId || sessionId !== targetSessionId) {
     turnActive = false;
+    turnIsCompaction = false;
     return;
   }
   const outcome = await new Promise((resolve) => {
-    activeTurnPromise = runTurn([{ type: "text", text: "/compact" }], channelId, null, {
+    const turnPromise = runTurn([{ type: "text", text: "/compact" }], projectChannelId, null, {
       suppress: true,
       agentStarted: Boolean(autoInfo),
       isCompaction: true,
     })
       .then(resolve, () => resolve("failed"))
-      .finally(() => { activeTurnPromise = null; });
+      .finally(() => {
+        if (activeTurnPromise === turnPromise) activeTurnPromise = null;
+      });
+    activeTurnPromise = turnPromise;
   });
-  if (bridgeStopping || sessionResetting || outcome === "interrupted") return;
+  if (bridgeStopping || sessionResetting || !sessionId || sessionId !== targetSessionId || outcome === "interrupted") return;
+  if (outcome === "completed") {
+    autoCompactCooldownTurns = 0;
+    autoCompactJustSucceeded = Boolean(autoInfo);
+  } else if (autoInfo) {
+    autoCompactCooldownTurns = 3;
+    autoCompactJustSucceeded = false;
+  }
   const doneNotice = autoInfo
     ? (outcome === "completed" ? "Auto-compaction complete." : "**Error:** Auto-compaction failed.")
     : (outcome === "completed" ? "Compaction complete." : "**Error:** Compaction failed.");
@@ -1024,7 +1045,10 @@ async function scheduleRestart(projectName, screenName) {
     `tmux kill-session -t ${shellQuote(`=${screenName}`)} 2>/dev/null || true`,
     `cd ${shellQuote(ROOT_DIR)} && ./scripts/start-gemini-session.sh ${shellQuote(projectName)} >> ${shellQuote(logPath)} 2>&1`,
   ].join("; ");
-  spawn("/bin/sh", ["-c", command], { detached: true, env: process.env, stdio: "ignore" }).unref();
+  const restartEnv = { ...process.env };
+  delete restartEnv.GEMINI_AUTO_COMPACT_PCT;
+  delete restartEnv.GEMINI_AUTO_COMPACT_TOKENS;
+  spawn("/bin/sh", ["-c", command], { detached: true, env: restartEnv, stdio: "ignore" }).unref();
   return logPath;
 }
 
@@ -1055,7 +1079,8 @@ async function clearSession(channelId) {
   }
   pendingCompactionChannelId = null;
   pendingCompactionAuto = null;
-  autoCompactBackoffTokens = 0;
+  autoCompactCooldownTurns = 0;
+  autoCompactJustSucceeded = false;
   try {
     await cancelActiveTurn();
     await recordSessionTermination();
@@ -1090,17 +1115,21 @@ async function handleCommand(msg, text, channelId) {
       setBridgePaused(false);
       await discordTransport.react(msg, "▶️").catch(() => {});
       await sendToDiscord("Bridge unpaused.", channelId);
-      processQueue();
+      void afterTurn();
       return;
     case "/compact":
       await discordTransport.react(msg, "🔄").catch(() => {});
       if (sessionResetting || !sessionId) {
         await sendToDiscord("Compaction skipped: the conversation is being cleared.", channelId);
+      } else if (turnActive && turnIsCompaction) {
+        await sendToDiscord("Compaction is already running.", channelId);
       } else if (turnActive) {
         pendingCompactionChannelId = channelId;
         pendingCompactionAuto = null;
         await sendToDiscord("Compaction queued.", channelId);
       } else {
+        pendingCompactionChannelId = null;
+        pendingCompactionAuto = null;
         // Not awaited: later messages are handled (and queued) meanwhile.
         void startCompaction(channelId);
       }

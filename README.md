@@ -309,7 +309,7 @@ scripts/ccdm start-gemini-session my-project
 - **Messages during a turn:** ACP cannot steer a running turn. A message sent while Gemini works gets ⏳, and every waiting message goes into the next turn together.
 - **Tools:** agy's tool permission requests are approved automatically (`agy acp --dangerously-skip-permissions`), the way Codex sessions run with approvals off.
 - **Text replies:** a turn that ends with text but no successful `reply` call posts that text, so an answer is never lost. Set `"text_reply_fallback": false` in the project entry to turn this off, for the project and its Gemini threads.
-- **Auto-compaction:** after a completed turn whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (queueing any incoming messages with ⏳). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable; `GEMINI_AUTO_COMPACT_PCT`). You can also set an explicit token cap (`gemini_auto_compact_tokens` / `GEMINI_AUTO_COMPACT_TOKENS`); if both are set, the stricter limit applies. Both can be set top-level in `registry.json` or per project.
+- **Auto-compaction:** after a completed turn whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (queueing any incoming messages with ⏳; held while `/pause`d). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable). You can also set an explicit token cap (`gemini_auto_compact_tokens`); when both apply, the stricter limit triggers first — because **50% is on by default**, setting only `gemini_auto_compact_tokens` to a value higher than 50% of the model's window still triggers at 50% unless `"gemini_auto_compact_pct": 0` is also set. Both settings are configured in `registry.json` (top-level or per project, with project overriding top-level; the launchers pass them to the bridge as `GEMINI_AUTO_COMPACT_PCT` / `GEMINI_AUTO_COMPACT_TOKENS`).
 - **`/clear` and `/restart`:** `/clear` cancels any turn and opens a fresh agy session. A turn that ignores the cancel for 15 s stops the session (restart it) rather than leaving it stuck. `/restart` waits for agy itself to exit before relaunching.
 - **Other binary:** `CCDM_AGY_BIN` names another agy binary. Under an account home it must be agy itself, not a bash or zsh wrapper script; the launch refuses one.
 
@@ -1182,6 +1182,7 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `codex_home` | Legacy Codex Home Override (a raw path); not allowed beside `default_codex_account` |
 | `claude_accounts` | Alias → Claude home, for thread `--account` and Usage Report labels |
 | `gemini_accounts` | Alias → the home agy runs under |
+| `gemini_auto_compact_pct`, `gemini_auto_compact_tokens` | Optional default Gemini auto-compaction thresholds for all projects and threads (`1`–`99`%, default `50`, `0` disables; and/or explicit token cap). Overridden per project |
 | `thread_session_caps` | Live thread sessions per provider; default `{"claude": 6, "codex": 8, "gemini": 4}`. An invalid value falls back to its default |
 | `agent_message_limits` | Optional [Agent Messages](#agent-messages) caps: positive integers `depth` (3), `requests_per_hour` (20), `open_requests` (5), `max_characters` (4000). Invalid values or unknown keys keep the last good table |
 | `machine` | Optional object holding this machine's Peer Machine `label` (`^[a-z0-9][a-z0-9-]{0,31}$` whenever any peer setting is present; without peer settings a legacy Windows label such as `"Windows"` loads as no peer label until you run `scripts/ccdm peer label <label>`; extra keys such as `id` are preserved). Manage with `scripts/ccdm peer label`, never by hand |
@@ -1233,6 +1234,8 @@ Leftover Bot Pool fields (`pool`, `max_pool_size`, `project_bot_role_id`, `bot_i
 | `CCDM_CLAUDE_LAUNCH_TIMEOUT_S` | `60` | Claude launch timeout |
 | `CCDM_CODEX_LAUNCH_TIMEOUT_S` | `120` | Codex launch timeout |
 | `CCDM_GEMINI_LAUNCH_TIMEOUT_S` | `120` | Gemini launch timeout |
+| `GEMINI_AUTO_COMPACT_PCT` | `50` | Gemini auto-compaction percentage threshold (`1`–`99`, or `0` to disable); set by the Gemini launchers from `gemini_auto_compact_pct` in `registry.json` |
+| `GEMINI_AUTO_COMPACT_TOKENS` | — | Optional Gemini auto-compaction token cap (`0` disables); set by the Gemini launchers from `gemini_auto_compact_tokens` in `registry.json` |
 | `CODEX_BRIDGE_TRANSCRIBE_AUDIO` | on | `0` turns off voice transcription in the Codex and Gemini bridges |
 | `CCDM_AGY_BIN` | `agy` on `PATH` | The agy binary |
 | `CCDM_AGY_TIMEOUT_SECONDS` | `30` | The usage poster's limit on `agy /usage` |

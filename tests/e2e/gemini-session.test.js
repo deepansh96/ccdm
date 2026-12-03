@@ -20,6 +20,7 @@ test.afterEach(cleanup);
 // MCP server -> Router -> project webhook like a live session's.
 const SESSION_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 const SECOND_SESSION_ID = "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
+const THIRD_SESSION_ID = "2c3d4e5f-6a7b-4c8d-8e9f-0a1b2c3d4e5f";
 // 262,144 of a 1,048,576-token window is 25%.
 const QUARTER_USAGE = { used: 262144, size: 1048576 };
 
@@ -86,8 +87,8 @@ async function stopDemo(workspace) {
 }
 
 const readRegistry = (workspace) => JSON.parse(fs.readFileSync(path.join(workspace.repoDir, "registry.json"), "utf8"));
-const webhookContents = (state) => state.fixtures.discord.messages.filter((message) => message.webhookId === "fake-webhook-1")
-  .map((message) => message.content);
+const webhookMessages = (state) => state.fixtures.discord.messages.filter((message) => message.webhookId === "fake-webhook-1");
+const webhookContents = (state) => webhookMessages(state).map((message) => message.content);
 const botReactions = (state) => state.fixtures.discord.reactions.map(({ messageId, emoji }) => [messageId, decodeURIComponent(emoji)]);
 const ownerMessage = (workspace, id, content) =>
   injectDiscordMessage(workspace, { id, channelId: "demo-channel", content, author: { id: OWNER_ID, username: "Owner" } });
@@ -551,69 +552,163 @@ test("gemini_auto_compact_tokens (70% of 512k = 358400) auto-compacts after cros
   assert.ok(botReactions(done).some(([id, emoji]) => id === "owner-3" && emoji === "⏳"));
 });
 
-test("auto-compaction does not loop when compaction fails or context stays above threshold, and /clear resets the guard", async () => {
+test("failed auto-compaction posts one error, cools down for 3 turns, and retries near a full 1M context window", async () => {
+  const NEAR_FULL = { used: 1020000, size: 1048576 };
   const workspace = await geminiSession({
-    compactError: "compaction backend error",
+    compacts: [{ error: "compaction backend error" }, {}],
     turns: [
-      { usage: { used: 360000, size: 1048576 }, reply: "first high" },
-      { usage: { used: 365000, size: 1048576 }, reply: "still high" },
-      { usage: { used: 360000, size: 1048576 }, reply: "high after clear" },
+      { usage: NEAR_FULL, reply: "turn 1 high" },
+      { usage: NEAR_FULL, reply: "turn 2 cooldown" },
+      { usage: NEAR_FULL, reply: "turn 3 cooldown" },
+      { usage: NEAR_FULL, reply: "turn 4 cooldown" },
+      { usage: NEAR_FULL, reply: "turn 5 retry" },
     ],
-  }, { gemini_auto_compact_tokens: 358400 });
+  });
 
-  ownerMessage(workspace, "owner-1", "turn one");
+  ownerMessage(workspace, "owner-1", "turn 1");
   await waitForState(workspace, (next) => webhookContents(next).includes("**Error:** Auto-compaction failed."), 15000);
 
-  // Next turn is still above 358.4k, but within the backoff margin, so no immediate retry loop.
-  ownerMessage(workspace, "owner-2", "turn two");
-  await waitForState(workspace, (next) => webhookContents(next).includes("still high"), 15000);
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  // Three consecutive high-usage turns stay in cooldown without looping.
+  for (const [index, reply] of [[2, "turn 2 cooldown"], [3, "turn 3 cooldown"], [4, "turn 4 cooldown"]]) {
+    ownerMessage(workspace, `owner-${index}`, `turn ${index}`);
+    await waitForState(workspace, (next) => webhookContents(next).includes(reply), 15000);
+  }
   assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
 
-  // /clear resets the backoff guard for the fresh session.
-  ownerMessage(workspace, "cmd-clear", "/clear");
-  await waitForState(workspace, (next) => webhookContents(next).includes("Conversation cleared — fresh session started."), 15000);
-  ownerMessage(workspace, "owner-3", "turn three");
-  const done = await waitForState(workspace, (next) =>
-    webhookContents(next).filter((content) => content === "**Error:** Auto-compaction failed.").length === 2, 15000);
+  // Turn 5 (after 3 cooldown turns) retries even at 1,020,000 / 1,048,576 and succeeds.
+  ownerMessage(workspace, "owner-5", "turn 5");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
 
-  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 2);
-  assert.ok(webhookContents(done).includes("high after clear"));
+  assert.deepEqual(promptTexts(workspace), ["turn 1", "/compact", "turn 2", "turn 3", "turn 4", "turn 5", "/compact"]);
+  const contents = webhookContents(done);
+  // Failed auto-compaction posts only the single compaction error, never a duplicate raw prompt error.
+  assert.deepEqual(contents.filter((content) => content.startsWith("**Error:**")), ["**Error:** Auto-compaction failed."]);
+  assert.equal(contents.some((content) => content.includes("compaction backend error")), false);
+  assert.deepEqual(contents, [
+    "turn 1 high",
+    "Auto-compaction started (context at 97% · 1020k tokens, threshold 50%).",
+    "**Error:** Auto-compaction failed.",
+    "turn 2 cooldown",
+    "turn 3 cooldown",
+    "turn 4 cooldown",
+    "turn 5 retry",
+    "Auto-compaction started (context at 97% · 1020k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+  ]);
 });
 
-test("start-gemini-session honors top-level gemini_auto_compact_tokens, lets project 0 disable it, and refuses invalid values", async () => {
-  const invalid = geminiWorkspace({ gemini_auto_compact_tokens: -5 });
-  const refused = await startGemini(invalid);
-  assert.equal(refused.exitCode, 1);
-  assert.match(refused.stderr, /Invalid gemini_auto_compact_tokens '-5'/);
-  assert.deepEqual(agyEvents(invalid), []);
+test("sticky post-compaction usage skips one turn and cools down before retrying, while /clear resets cooldown and cancels in-flight auto-compaction", async () => {
+  const HIGH = { used: 600000, size: 1048576 };
+  const workspace = await geminiSession({
+    sessionIds: [SESSION_ID, SECOND_SESSION_ID, THIRD_SESSION_ID],
+    compacts: [{}, {}, { holdUntilCancel: true }],
+    turns: [
+      { usage: HIGH, reply: "sticky 1" },
+      { usage: { used: 610000, size: 1048576 }, reply: "sticky 2 skipped" },
+      { usage: { used: 615000, size: 1048576 }, reply: "sticky 3 cooldown" },
+      { usage: { used: 620000, size: 1048576 }, reply: "sticky 4 cooldown" },
+      { usage: { used: 625000, size: 1048576 }, reply: "sticky 5 retry" },
+      { usage: { used: 630000, size: 1048576 }, reply: "post-retry skipped" },
+      { usage: HIGH, reply: "after first clear" },
+      { usage: QUARTER_USAGE, reply: "after cancelling compact" },
+    ],
+  });
 
+  // 1. Sticky usage after successful compaction: skips turn 2 (just-succeeded), cools down turns 3 & 4, retries on turn 5.
+  ownerMessage(workspace, "owner-1", "turn 1");
+  await waitForState(workspace, (next) => webhookContents(next).filter((c) => c === "Auto-compaction complete.").length === 1, 15000);
+  for (const [index, reply] of [[2, "sticky 2 skipped"], [3, "sticky 3 cooldown"], [4, "sticky 4 cooldown"]]) {
+    ownerMessage(workspace, `owner-${index}`, `turn ${index}`);
+    await waitForState(workspace, (next) => webhookContents(next).includes(reply), 15000);
+  }
+  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
+
+  ownerMessage(workspace, "owner-5", "turn 5");
+  await waitForState(workspace, (next) => webhookContents(next).filter((c) => c === "Auto-compaction complete.").length === 2, 15000);
+
+  // Turn 6 stays high and enters the post-success cooldown (no compaction runs).
+  ownerMessage(workspace, "owner-6", "turn 6");
+  await waitForState(workspace, (next) => webhookContents(next).includes("post-retry skipped"), 15000);
+  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 2);
+
+  // 2. /clear resets cooldown, so the next high-usage turn triggers auto-compaction immediately.
+  ownerMessage(workspace, "cmd-clear-1", "/clear");
+  await waitForState(workspace, (next) => webhookContents(next).filter((c) => c.startsWith("Conversation cleared")).length === 1, 15000);
+
+  // Auto-compaction #3 holds until cancelled; /clear mid-compaction cancels it cleanly without completion/error notices.
+  ownerMessage(workspace, "owner-7", "turn 7");
+  await waitForState(workspace, () => promptTexts(workspace).filter((text) => text === "/compact").length === 3, 15000);
+  ownerMessage(workspace, "cmd-clear-2", "/clear");
+  await waitForState(workspace, (next) => webhookContents(next).filter((c) => c.startsWith("Conversation cleared")).length === 2, 15000);
+
+  ownerMessage(workspace, "owner-8", "turn 8");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("after cancelling compact"), 15000);
+
+  assert.deepEqual(overlaps(workspace), []);
+  // cmd-clear-2 cancelled the in-flight auto-compaction on SECOND_SESSION_ID.
+  assert.deepEqual(
+    clientRequests(workspace, "session/cancel").filter((message) => message.params.sessionId === SECOND_SESSION_ID).length,
+    1,
+  );
+  assert.equal(clientRequests(workspace, "session/new").length, 3);
+  assert.equal(webhookContents(done).filter((c) => c === "Auto-compaction complete.").length, 2);
+  assert.equal(webhookContents(done).some((c) => c.startsWith("**Error:**")), false);
+  assert.deepEqual(promptTexts(workspace), [
+    "turn 1", "/compact", "turn 2", "turn 3", "turn 4", "turn 5", "/compact",
+    "turn 6", "turn 7", "/compact", "turn 8",
+  ]);
+});
+
+test("start-gemini-session honors top-level gemini_auto_compact_tokens, lets project 0 disable it, and refuses invalid non-int/out-of-range values", async () => {
+  const invalidCases = [
+    [{ gemini_auto_compact_pct: "50" }, /Invalid gemini_auto_compact_pct '50'/],
+    [{ gemini_auto_compact_pct: 50.5 }, /Invalid gemini_auto_compact_pct '50\.5'/],
+    [{ gemini_auto_compact_pct: true }, /Invalid gemini_auto_compact_pct 'True'/],
+    [{ gemini_auto_compact_pct: -5 }, /Invalid gemini_auto_compact_pct '-5'/],
+    [{ gemini_auto_compact_pct: 100 }, /Invalid gemini_auto_compact_pct '100'/],
+    [{ gemini_auto_compact_tokens: "358400" }, /Invalid gemini_auto_compact_tokens '358400'/],
+    [{ gemini_auto_compact_tokens: 358400.5 }, /Invalid gemini_auto_compact_tokens '358400\.5'/],
+    [{ gemini_auto_compact_tokens: false }, /Invalid gemini_auto_compact_tokens 'False'/],
+    [{ gemini_auto_compact_tokens: -5 }, /Invalid gemini_auto_compact_tokens '-5'/],
+    [{ gemini_auto_compact_tokens: 9007199254740992 }, /Invalid gemini_auto_compact_tokens '9007199254740992'/],
+  ];
+  for (const [override, pattern] of invalidCases) {
+    const invalid = geminiWorkspace(override);
+    const refused = await startGemini(invalid);
+    assert.equal(refused.exitCode, 1, JSON.stringify(override));
+    assert.match(refused.stderr, pattern, JSON.stringify(override));
+    assert.deepEqual(agyEvents(invalid), [], JSON.stringify(override));
+  }
+
+  // Project-level gemini_auto_compact_tokens: 0 disables top-level gemini_auto_compact_tokens.
   const workspace = geminiWorkspace({ gemini_auto_compact_tokens: 0 });
   const registryFile = path.join(workspace.repoDir, "registry.json");
   const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
   registry.gemini_auto_compact_tokens = 358400;
   fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
-  agyPlan(workspace, { sessionIds: [SESSION_ID], turns: [{ usage: { used: 400000, size: 1048576 }, reply: "disabled" }] });
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { usage: { used: 400000, size: 1048576 }, reply: "disabled first" },
+      { usage: { used: 400000, size: 1048576 }, reply: "disabled follow-up" },
+    ],
+  });
   await routerWithWebhooks(workspace, ["demo"]);
   const started = await startGemini(workspace);
   assert.equal(started.exitCode, 0, started.stderr || started.stdout);
 
   ownerMessage(workspace, "owner-1", "high usage while disabled");
-  await waitForState(workspace, (next) => webhookContents(next).includes("disabled"), 15000);
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(promptTexts(workspace), ["high usage while disabled"]);
+  await waitForState(workspace, (next) => webhookContents(next).includes("disabled first"), 15000);
+  ownerMessage(workspace, "owner-2", "follow-up while disabled");
+  await waitForState(workspace, (next) => webhookContents(next).includes("disabled follow-up"), 15000);
+  assert.deepEqual(promptTexts(workspace), ["high usage while disabled", "follow-up while disabled"]);
 });
 
-test("Gemini sessions auto-compact at 50% by default (524288 of 1M), let 0 disable it, and refuse out-of-range percentages", async () => {
-  const invalid = geminiWorkspace({ gemini_auto_compact_pct: 100 });
-  const refused = await startGemini(invalid);
-  assert.equal(refused.exitCode, 1);
-  assert.match(refused.stderr, /Invalid gemini_auto_compact_pct '100'/);
-  assert.deepEqual(agyEvents(invalid), []);
-
+test("Gemini sessions auto-compact at 50% by default without letting /compact usage overwrite context %, and 0 disables the default", async () => {
   // No gemini_auto_compact_pct configured: defaults to 50%.
   const workspace = await geminiSession({
-    compactUsage: { used: 530000, size: 1048576 },
+    // 535,000 / 1,048,576 rounds to 51%; during /compact it must NOT overwrite the pre-compaction 50%.
+    compactUsage: { used: 535000, size: 1048576 },
     turns: [
       { usage: { used: 513802, size: 1048576 }, reply: "at 49 percent" },
       { usage: { used: 524288, size: 1048576 }, reply: "at 50 percent" },
@@ -639,13 +734,220 @@ test("Gemini sessions auto-compact at 50% by default (524288 of 1M), let 0 disab
     "Auto-compaction complete.",
     "after compact",
   ]);
+  const compactDoneMessage = webhookMessages(done).find((message) => message.content === "Auto-compaction complete.");
+  assert.equal(compactDoneMessage.username, "demo-gemini · 50%");
 
-  // Project-level gemini_auto_compact_pct: 0 explicitly disables the 50% default.
+  // Project-level gemini_auto_compact_pct: 0 explicitly disables the 50% default (verified with a follow-up turn).
   const disabled = await geminiSession({
-    turns: [{ usage: { used: 840000, size: 1048576 }, reply: "pct disabled" }],
+    turns: [
+      { usage: { used: 840000, size: 1048576 }, reply: "pct disabled" },
+      { usage: { used: 840000, size: 1048576 }, reply: "pct still disabled" },
+    ],
   }, { gemini_auto_compact_pct: 0 });
   ownerMessage(disabled, "owner-1", "high usage with pct disabled");
   await waitForState(disabled, (next) => webhookContents(next).includes("pct disabled"), 15000);
+  ownerMessage(disabled, "owner-2", "follow-up with pct disabled");
+  await waitForState(disabled, (next) => webhookContents(next).includes("pct still disabled"), 15000);
+  assert.deepEqual(promptTexts(disabled), ["high usage with pct disabled", "follow-up with pct disabled"]);
+});
+
+test("combined gemini_auto_compact_pct and gemini_auto_compact_tokens: stricter limit wins, and default 50% beats higher token limits unless pct is 0", async () => {
+  // 1. Both set, tokens (300k) stricter than pct (60% of 1M = 629145).
+  const tokensStricter = await geminiSession({
+    turns: [
+      { usage: { used: 300000, size: 1048576 }, reply: "hit 300k" },
+    ],
+  }, { gemini_auto_compact_pct: 60, gemini_auto_compact_tokens: 300000 });
+  ownerMessage(tokensStricter, "owner-1", "check tokens limit");
+  const doneTokens = await waitForState(tokensStricter, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  assert.deepEqual(webhookContents(doneTokens), [
+    "hit 300k",
+    "Auto-compaction started (context at 300k tokens, threshold 300k).",
+    "Auto-compaction complete.",
+  ]);
+
+  // 2. Both set, pct (30% of 1M = 314572) stricter than tokens (500k).
+  const pctStricter = await geminiSession({
+    turns: [
+      { usage: { used: 315000, size: 1048576 }, reply: "hit 30 pct" },
+    ],
+  }, { gemini_auto_compact_pct: 30, gemini_auto_compact_tokens: 500000 });
+  ownerMessage(pctStricter, "owner-1", "check pct limit");
+  const donePct = await waitForState(pctStricter, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  assert.deepEqual(webhookContents(donePct), [
+    "hit 30 pct",
+    "Auto-compaction started (context at 30% · 315k tokens, threshold 30%).",
+    "Auto-compaction complete.",
+  ]);
+
+  // 3. Setting tokens > 50% (700k) with default pct still triggers at 50%.
+  const defaultPctWins = await geminiSession({
+    turns: [
+      { usage: { used: 524288, size: 1048576 }, reply: "hit default 50" },
+    ],
+  }, { gemini_auto_compact_tokens: 700000 });
+  ownerMessage(defaultPctWins, "owner-1", "check default 50 vs 700k");
+  const doneDefault = await waitForState(defaultPctWins, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  assert.deepEqual(webhookContents(doneDefault), [
+    "hit default 50",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+  ]);
+
+  // 4. Setting gemini_auto_compact_pct: 0 lets the 700k token threshold take over.
+  const tokensOnly = await geminiSession({
+    turns: [
+      { usage: { used: 530000, size: 1048576 }, reply: "past 50 under 700k" },
+      { usage: { used: 700000, size: 1048576 }, reply: "hit 700k" },
+    ],
+  }, { gemini_auto_compact_pct: 0, gemini_auto_compact_tokens: 700000 });
+  ownerMessage(tokensOnly, "owner-1", "turn 530k");
+  await waitForState(tokensOnly, (next) => webhookContents(next).includes("past 50 under 700k"), 15000);
+  ownerMessage(tokensOnly, "owner-2", "turn 700k");
+  const doneTokensOnly = await waitForState(tokensOnly, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  assert.deepEqual(promptTexts(tokensOnly), ["turn 530k", "turn 700k", "/compact"]);
+  assert.deepEqual(webhookContents(doneTokensOnly), [
+    "past 50 under 700k",
+    "hit 700k",
+    "Auto-compaction started (context at 700k tokens, threshold 700k).",
+    "Auto-compaction complete.",
+  ]);
+});
+
+test("/pause mid-turn holds auto-compaction until /unpause, then runs auto-compaction before queued messages", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "turn-1-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { holdUntilFile: gate, usage: { used: 524288, size: 1048576 }, reply: "crossed 50 while paused" },
+      { usage: QUARTER_USAGE, reply: "ran after compact" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first turn");
+  await waitForState(workspace, () => promptTexts(workspace).length === 1, 15000);
+
+  // Pause while turn 1 is still running, then let turn 1 finish past 50%.
+  ownerMessage(workspace, "cmd-pause", "/pause");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Bridge paused. New messages will be queued."), 15000);
+  fs.writeFileSync(gate, "go");
+  await waitForState(workspace, (next) => webhookContents(next).includes("crossed 50 while paused"), 15000);
+
+  // While paused, send a user message; it queues and auto-compaction must remain held.
+  ownerMessage(workspace, "owner-2", "queued while paused");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-2" && emoji === "⏳"), 15000);
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(promptTexts(disabled), ["high usage with pct disabled"]);
+  assert.deepEqual(promptTexts(workspace), ["first turn"]);
+  assert.equal(webhookContents(readState(workspace.stateDir)).some((c) => c.startsWith("Auto-compaction started")), false);
+
+  // Unpause: auto-compaction runs FIRST, then the queued user message runs after "Auto-compaction complete.".
+  ownerMessage(workspace, "cmd-unpause", "/unpause");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("ran after compact"), 15000);
+
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(promptTexts(workspace), ["first turn", "/compact", "queued while paused"]);
+  assert.deepEqual(webhookContents(done), [
+    "Bridge paused. New messages will be queued.",
+    "crossed 50 while paused",
+    "Bridge unpaused.",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+    "ran after compact",
+  ]);
+});
+
+test("manual /compact during a running auto-compaction reports already running and does not start a second compaction", async () => {
+  const workspace = geminiWorkspace();
+  const compactGate = path.join(workspace.tmpDir, "compact-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    compacts: [{ holdUntilFile: compactGate }],
+    turns: [
+      { usage: { used: 524288, size: 1048576 }, reply: "trigger auto" },
+      { usage: QUARTER_USAGE, reply: "follow-up done" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "start high turn");
+  await waitForState(workspace, (next) => webhookContents(next).some((c) => c.startsWith("Auto-compaction started")), 15000);
+  await waitForState(workspace, () => promptTexts(workspace).includes("/compact"), 15000);
+
+  // Send manual /compact while auto-compaction is still in-flight.
+  ownerMessage(workspace, "cmd-compact", "/compact");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Compaction is already running."), 15000);
+
+  fs.writeFileSync(compactGate, "go");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+
+  // A follow-up turn confirms no second /compact was queued behind auto-compaction.
+  ownerMessage(workspace, "owner-2", "after compact");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("follow-up done"), 15000);
+
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(promptTexts(workspace), ["start high turn", "/compact", "after compact"]);
+  assert.deepEqual(webhookContents(done), [
+    "trigger auto",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Compaction is already running.",
+    "Auto-compaction complete.",
+    "follow-up done",
+  ]);
+  assert.ok(botReactions(done).some(([id, emoji]) => id === "cmd-compact" && emoji === "🔄"));
+});
+
+test("/restart after removing gemini_auto_compact_pct: 0 from registry.json restores the 50% default", async () => {
+  const workspace = await geminiSession({
+    turns: [
+      { usage: { used: 524288, size: 1048576 }, reply: "disabled at 50" },
+      { usage: QUARTER_USAGE, reply: "confirmed disabled" },
+      { usage: { used: 524288, size: 1048576 }, reply: "after restart at 50" },
+    ],
+  }, { gemini_auto_compact_pct: 0 });
+  const beforePid = readRegistry(workspace).projects.demo.pid;
+
+  // Before restart: 50% does not trigger auto-compaction.
+  ownerMessage(workspace, "owner-1", "turn before restart");
+  await waitForState(workspace, (next) => webhookContents(next).includes("disabled at 50"), 15000);
+  ownerMessage(workspace, "owner-2", "verify disabled");
+  await waitForState(workspace, (next) => webhookContents(next).includes("confirmed disabled"), 15000);
+  assert.deepEqual(promptTexts(workspace), ["turn before restart", "verify disabled"]);
+
+  // Remove gemini_auto_compact_pct from registry.json and /restart.
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  delete registry.projects.demo.gemini_auto_compact_pct;
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+
+  ownerMessage(workspace, "cmd-restart", "/restart");
+  const deadline = Date.now() + 30000;
+  for (;;) {
+    const afterPid = readRegistry(workspace).projects.demo.pid;
+    if (typeof afterPid === "number" && afterPid !== beforePid && agyPids(workspace).length === 2) {
+      const status = await runRouterCli(workspace, ["status"]);
+      if (/sessions: 1\n  project demo scope=demo-channel connected=/.test(status.stdout)) break;
+    }
+    assert.ok(Date.now() < deadline, `demo never relaunched: ${JSON.stringify({ beforePid, agy: agyPids(workspace) })}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  // After restart: the 50% default is restored and triggers auto-compaction.
+  ownerMessage(workspace, "owner-3", "turn after restart");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+
+  assert.deepEqual(promptTexts(workspace), ["turn before restart", "verify disabled", "turn after restart", "/compact"]);
+  assert.deepEqual(webhookContents(done), [
+    "disabled at 50",
+    "confirmed disabled",
+    "Restarting session — fresh session coming up.",
+    "after restart at 50",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+  ]);
 });
