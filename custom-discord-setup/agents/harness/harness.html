@@ -1,0 +1,599 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>AgentsPanel harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { background: #06090d; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden; color: #dbdee1; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.55), transparent 100%),
+      radial-gradient(closest-side at 30% 70%, rgba(88, 60, 170, 0.50), transparent 100%),
+      radial-gradient(closest-side at 62% 30%, rgba(30, 90, 190, 0.45), transparent 100%),
+      radial-gradient(closest-side at 70% 95%, rgba(190, 60, 120, 0.30), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.25); }
+  .titleBar_x1 { position: fixed; left: 0; right: 0; top: 0; height: 33px; display: flex; align-items: center; justify-content: center; color: #8a939c; font-size: 12px; }
+  #app-mount { position: absolute; left: 0; right: 0; top: 33px; bottom: 0; }
+  .layers_q1, .layer_w1, .base_r1 { position: absolute; inset: 0; }
+  .content_t1 { display: flex; height: 100%; box-sizing: border-box; }
+  .sidebar_a5ad2 { position: relative; flex: none; width: 374px; background: rgba(20, 22, 27, 0.72); border-right: 1px solid rgba(255,255,255,0.05); }
+  html[data-cv-nosidebar] div[class*="base_"] > div[class*="content_"] > div[class*="sidebar_"] { display: none !important; }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 63px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 10px; top: 8.5px; height: 32px; display: flex; align-items: center; color: #dfe3e8; font: 600 15px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  .guilds_z1 { position: absolute; left: 0; top: 0; bottom: 0; width: 63px; border-right: 1px solid rgba(255,255,255,0.04); }
+  .guilds_z1 i { display: block; width: 40px; height: 40px; margin: 10px auto; border-radius: 12px; background: rgba(255,255,255,0.08); }
+  .chanlist_z2 { position: absolute; left: 63px; right: 0; top: 49px; bottom: 0; overflow-y: auto; padding: 10px 10px; font-size: 13.5px; color: #8e9297; line-height: 28px; }
+  .chanlist_z2 .ch-item { display: flex; align-items: center; padding: 0 8px; border-radius: 5px; cursor: pointer; }
+  .chanlist_z2 .ch-item.thread { padding-left: 20px; font-size: 13px; }
+  .chanlist_z2 .ch-item.dim-read { color: #565d67; }
+  .chanlist_z2 .ch-item.active { background: rgba(255,255,255,0.08); color: #f2f3f5; font-weight: 600; }
+  .chanlist_z2 .name_c1 { display: inline-flex; align-items: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cp-pane { display: flex; flex-direction: column; height: 100%; }
+  .cp-head { flex: none; height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-bottom: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.03); }
+  .cp-title { display: inline-flex; align-items: center; font-size: 13px; font-weight: 600; color: #f2f3f5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cp-body { flex: 1; padding: 12px; font-size: 13px; color: #8e9297; }
+  .page_y1 { flex: 1 1 auto; min-width: 0; position: relative; }
+  .chat_u1 { display: flex; flex-direction: column; height: 100%; }
+  .subtitleContainer_q7 { flex: 0 1 auto; display: flex; flex-direction: column; }
+  section.title_q7 { position: relative; z-index: 100; flex: 0 0 auto; height: 49px; box-sizing: border-box; display: flex; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .upperContainer_yb2 { flex: 1 1 0%; display: flex; align-items: center; min-width: 0; padding: 8px 8px 8px 12px; box-sizing: border-box; }
+  .children_yb2 { flex: 1 1 0px; min-width: 0; height: 32px; display: flex; align-items: center; overflow: hidden; }
+  .children_yb2 .iconWrapper_yb2 { flex: 0 0 auto; width: 20px; height: 32px; display: flex; align-items: center; margin: 0 6px 0 0; color: #80848e; }
+  .children_yb2 svg { flex: none; width: 20px; height: 20px; }
+  .children_yb2 svg.caret_yb2 { width: 10px; height: 24px; margin: 0 8px 0 0; color: #80848e; }
+  .titleWrapper_yb2 { flex: 0 0 auto; min-width: 0; max-width: calc(100% - 40px); margin-right: 6px; }
+  .titleWrapper_yb2 h2 { margin: 0; display: flex; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 500 16px/24px Helvetica, Arial, sans-serif; color: #f2f3f5; }
+  .titleWrapper_yb2 h2 span.t { overflow: hidden; text-overflow: ellipsis; }
+  .hiddenVisually_fx8 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .toolbar_yb2 { flex: 0 1 auto; display: flex; align-items: center; height: 32px; padding-left: 6px; }
+  .toolbar_yb2 .clickable_yb2 { flex: 0 0 auto; width: 32px; height: 32px; margin-right: 6px; border-radius: 4px; display: flex; align-items: center; justify-content: center; color: #b5bac1; }
+  .toolbar_yb2 .clickable_yb2::before { content: ""; width: 18px; height: 18px; border-radius: 4px; background: currentColor; opacity: 0.75; }
+  .search_bw3 { flex: 0 1 200px; width: 200px; height: 28px; border-radius: 6px; background: rgba(0,0,0,0.3); color: #80848e; font-size: 13px; display: flex; align-items: center; padding: 0 8px; box-sizing: border-box; }
+  .content_h1 { flex: 1 1 auto; display: flex; min-height: 0; }
+  .chatCol_c1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+  main.chatContent_j1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 16px 20px; color: #b9c2cb; font-size: 14px; line-height: 1.5; }
+  .msg { margin: 8px 0; } .msg b { color: #7fe0b3; margin-right: 8px; }
+  .msg.you b { color: #9ec5fe; }
+  form.form_f1 { margin: 0 16px 12px; position: relative; }
+  .channelTextArea_f1 { border-radius: 10px; background: rgba(8, 12, 16, 0.78); border: 1px solid rgba(255,255,255,0.08); overflow: hidden; }
+  .attachedBars_f1 { padding: 5px 12px; font-size: 12px; color: #a9b4c0; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .channelAttachmentArea_f1 { padding: 6px 12px; font-size: 11.5px; color: #8ec5ff; background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .scrollableContainer_f1 { padding: 0; }
+  .box_b1 { min-height: 22px; max-height: 140px; overflow: auto;
+    padding: 10px 14px; color: #e6e9eb; font-size: 14px; outline: none; white-space: pre-wrap; }
+  .box_b1:empty::before { content: attr(aria-label); color: #7d858e; }
+  .typing_f1 { height: 18px; line-height: 18px; padding: 2px 4px 0; font-size: 11px; color: #8b95a1; }
+  .cp-root { width: 260px; flex: none; border-left: 1px solid rgba(255,255,255,0.08); background: rgba(12,16,20,0.45); display: none; flex-direction: column; }
+  .cp-root.on { display: flex; }
+  .cp-root main { flex: 1; padding: 12px; font-size: 13px; color: #8e9297; }
+  /* fake Controls/Health/Usage docked orbs */
+  .fake-orb { position: fixed; top: 41px; width: 32px; height: 32px; border-radius: 50%; border: 1.5px solid rgba(63,207,142,0.85); box-sizing: border-box; background: #10161b; z-index: 2147483000; }
+  #toasts { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; align-items: center; z-index: 2147483500; }
+  #toasts div { padding: 7px 12px; border-radius: 6px; background: #111214; color: #fff; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,0.5); }
+  #caption { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 7px 15px; border-radius: 8px;
+    background: rgba(255,255,255,0.93); color: #111; font-size: 15px; font-weight: 600; display: none; z-index: 2147483600; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.88);
+    border: 2px solid #111; pointer-events: none; z-index: 2147483647; display: none; transition: transform 80ms; }
+  #cursor.down { transform: scale(0.7); background: #2a9d8f; }
+</style></head>
+<body>
+<div id="glow"></div>
+<div class="titleBar_x1">Discord (AgentsPanel harness)</div>
+<div id="app-mount"><div class="layers_q1"><div class="layer_w1 baseLayer_e1" id="base-layer"><div class="base_r1"><div class="content_t1" id="content">
+  <div class="sidebar_a5ad2" id="fake-sidebar">
+    <div class="guilds_z1"><i></i><i></i><i></i><i></i></div>
+    <header class="header_bb2c1"><div class="guildDropdown_c3f1a">Acme Workspace ▾</div><button class="inviteButton_d71e0" aria-label="Invite to Server">+</button></header>
+    <nav class="chanlist_z2" id="chanlist" aria-label="Channels">
+      <div class="ch-item" data-list-item-id="channels___999"><span class="name_c1"># general</span></div>
+      <div class="ch-item" data-list-item-id="channels___1001"><span class="name_c1"># billing-api</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___201"><span class="name_c1">stripe-webhook-retry</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___202"><span class="name_c1">checkout-refactor</span></div>
+      <div class="ch-item thread dim-read" data-list-item-id="channels___203"><span class="name_c1">push-tokens</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___206"><span class="name_c1">terraform-prod-plan</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___208"><span class="name_c1">api-changelog</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___209"><span class="name_c1">queue-stuck</span></div>
+      <div class="ch-item thread dim-read" data-list-item-id="channels___210"><span class="name_c1">tokens-v2</span></div>
+      <div class="ch-item" data-list-item-id="channels___1002"><span class="name_c1"># workflow</span></div>
+      <div class="ch-item thread active" data-list-item-id="channels___204"><span class="name_c1">agents-panel</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___205"><span class="name_c1">vector-backfill</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___207"><span class="name_c1">daily-rollup</span></div>
+      <div class="ch-item thread dim-read" data-list-item-id="channels___212"><span class="name_c1">fresh-thread</span></div>
+    </nav>
+  </div>
+  <div class="page_y1" id="page"><div class="chat_u1" id="chat">
+    <div class="content_h1">
+      <div class="chatCol_c1">
+        <main class="chatContent_j1" id="main">
+          <div class="msg you"><b>you</b>Build the Agents panel and conversation strip from local CCDM state.</div>
+          <div class="msg"><b>claude · opus-4-5</b>Working through the exporter, panel inbox, and header strip now. Will share test results shortly.</div>
+        </main>
+        <form class="form_f1" id="main-form">
+          <div class="channelTextArea_f1" id="main-cta">
+            <div class="attachedBars_f1" id="reply-bar" style="display:none">Replying to claude · opus-4-5</div>
+            <div class="channelAttachmentArea_f1" id="attach-tray" style="display:none">screenshot.png</div>
+            <div class="scrollableContainer_f1"><div class="box_b1" id="main-box" role="textbox" contenteditable="true" aria-label="Message #agents-panel"></div></div>
+          </div>
+          <div class="typing_f1" id="typing-bar"></div>
+        </form>
+      </div>
+      <div class="cp-root" id="cp-pane">
+        <div class="cp-pane" data-cp-id="206">
+          <div class="cp-head"><span class="cp-title">billing-api › terraform-prod-plan</span></div>
+          <div class="cp-body">
+            <main class="chatContent_pane" id="pane-main"><div class="title_inner">Side pane chat</div>
+              <form class="form_f1"><div class="box_b1" id="pane-box" role="textbox" contenteditable="true" aria-label="Message side pane"></div></form>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div></div>
+</div></div></div></div><div class="layerContainer_m1" id="modal-layer-container"></div></div>
+<div id="toasts"></div>
+<div id="caption"></div><div id="cursor"></div>
+<script>
+  const AP = window.__AP || {};
+  const RealDateNow = Date.now.bind(Date);
+  let nowOffset = typeof AP.now === "number" ? AP.now - RealDateNow() : 0;
+  Date.now = () => RealDateNow() + nowOffset;
+  window.__setNow = ts => { nowOffset = ts - RealDateNow(); };
+
+  // Controllable document.hidden for hidden-window pause checks
+  let docHidden = !!AP.hidden;
+  Object.defineProperty(document, "hidden", {configurable: true, get: () => docHidden});
+  window.__setHidden = v => {
+    docHidden = !!v;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+
+  // Virtual filesystem with stat/read instrumentation
+  const vfiles = {};
+  const vmeta = {};
+  const DATA_PATH = "/BD/agents-panel/state.json";
+  if (AP.fileContent !== undefined && AP.fileContent !== null) {
+    vfiles[DATA_PATH] = AP.fileContent;
+    vmeta[DATA_PATH] = {mtimeMs: AP.mtimeMs || 1000, size: AP.fileContent.length};
+  }
+  window.__fsStats = 0;
+  window.__fsReads = 0;
+  window.__fsWrites = [];
+  window.__setFile = (content, mtimeMs) => {
+    if (content === null) { delete vfiles[DATA_PATH]; delete vmeta[DATA_PATH]; return; }
+    vfiles[DATA_PATH] = content;
+    vmeta[DATA_PATH] = {mtimeMs: mtimeMs !== undefined ? mtimeMs : ((vmeta[DATA_PATH] && vmeta[DATA_PATH].mtimeMs) || 1000) + 1000, size: content.length};
+  };
+
+  const fakeFs = {
+    statSync(p) {
+      window.__fsStats++;
+      if (!(p in vmeta)) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; }
+      return Object.assign({}, vmeta[p]);
+    },
+    readFileSync(p) {
+      window.__fsReads++;
+      if (!(p in vfiles)) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; }
+      return vfiles[p];
+    },
+    writeFileSync(p, d) { window.__fsWrites.push({fn: "writeFileSync", p, len: String(d).length}); },
+    appendFileSync(p, d) { window.__fsWrites.push({fn: "appendFileSync", p, len: String(d).length}); },
+    writeFile(p, d) { window.__fsWrites.push({fn: "writeFile", p, len: String(d).length}); },
+  };
+  const fakePath = {
+    join(...parts) {
+      const segs = [];
+      for (const p of parts) {
+        for (const s of String(p).split("/")) {
+          if (!s || s === ".") continue;
+          if (s === "..") segs.pop();
+          else segs.push(s);
+        }
+      }
+      return "/" + segs.join("/");
+    },
+  };
+
+  // Interval bookkeeping
+  window.__activeIntervals = new Set();
+  const realSI = window.setInterval.bind(window), realCI = window.clearInterval.bind(window);
+  window.setInterval = (fn, ms) => { const id = realSI(fn, ms); window.__activeIntervals.add(id); return id; };
+  window.clearInterval = id => { window.__activeIntervals.delete(id); realCI(id); };
+
+  // Fake Flux stores
+  class Store {
+    constructor() { this.l = new Set(); }
+    addChangeListener(f) { this.l.add(f); }
+    removeChangeListener(f) { this.l.delete(f); }
+    emit() { for (const f of Array.from(this.l)) f(); }
+  }
+  const G = "100";
+  const guilds = {"100": {id: "100", name: "Acme Workspace"}};
+  const channels = {
+    "999":  {id: "999",  type: 0,  guild_id: G, name: "general"},
+    "1001": {id: "1001", type: 0,  guild_id: G, name: "billing-api"},
+    "1002": {id: "1002", type: 0,  guild_id: G, name: "workflow"},
+    "201":  {id: "201",  type: 11, guild_id: G, name: "stripe-webhook-retry", parent_id: "1001"},
+    "202":  {id: "202",  type: 11, guild_id: G, name: "checkout-refactor", parent_id: "1001"},
+    // Note: 203 is intentionally NOT in ChannelStore (no guild_id, no parent_channel_id) to test unknown guild fallback!
+    "204":  {id: "204",  type: 11, guild_id: G, name: "agents-panel", parent_id: "1002"},
+    // Note: 205 is NOT in ChannelStore directly, but its parent_channel_id "1002" IS in ChannelStore!
+    "206":  {id: "206",  type: 11, guild_id: G, name: "terraform-prod-plan", parent_id: "1001"},
+    "207":  {id: "207",  type: 11, guild_id: G, name: "daily-rollup", parent_id: "1002"},
+    "208":  {id: "208",  type: 11, guild_id: G, name: "api-changelog", parent_id: "1001"},
+    "209":  {id: "209",  type: 11, guild_id: G, name: "queue-stuck", parent_id: "1001"},
+    "210":  {id: "210",  type: 11, guild_id: G, name: "tokens-v2", parent_id: "1001"},
+    "211":  {id: "211",  type: 11, guild_id: G, name: "old-migration", parent_id: "1001"},
+    "212":  {id: "212",  type: 11, guild_id: G, name: "fresh-thread", parent_id: "1002"},
+    "301":  {id: "301",  type: 0,  guild_id: G, name: "billing-api"},
+    "302":  {id: "302",  type: 0,  guild_id: G, name: "quiet-proj"},
+  };
+  let selected = AP.selected || "204";
+  const unreadSet = new Set((AP.unread || ["201", "202", "211"]).map(String));
+  const ChannelStore = Object.assign(new Store(), {
+    getChannel: id => channels[String(id)] || null,
+    getDMFromUserId: () => null,
+  });
+  const GuildStore = Object.assign(new Store(), {getGuild: id => guilds[String(id)] || null});
+  const currentUser = AP.currentUser || {id: "u_owner", username: "owner", globalName: "Owner"};
+  const UserStore = Object.assign(new Store(), {
+    getUser: () => null,
+    getCurrentUser: () => currentUser,
+  });
+  const messagesMap = {};
+  if (AP.messagesByChannel) {
+    for (const [cid, arr] of Object.entries(AP.messagesByChannel)) {
+      messagesMap[String(cid)] = JSON.parse(JSON.stringify(arr));
+    }
+  }
+  const messagesMeta = {};
+  if (AP.messagesMeta) {
+    for (const [cid, meta] of Object.entries(AP.messagesMeta)) {
+      messagesMeta[String(cid)] = Object.assign({}, meta);
+    }
+  }
+  const MessageStore = Object.assign(new Store(), {
+    getMessages: cid => {
+      const k = String(cid);
+      const meta = messagesMeta[k] || {};
+      return {
+        _array: (messagesMap[k] || []).slice(),
+        hasMoreBefore: meta.hasMoreBefore,
+        hasMoreAfter: !!meta.hasMoreAfter,
+      };
+    },
+  });
+  window.__setMessageMeta = (cid, meta) => {
+    const k = String(cid);
+    messagesMeta[k] = Object.assign(messagesMeta[k] || {}, meta || {});
+    MessageStore.emit();
+  };
+  window.__editMessage = (cid, mid, patch) => {
+    const k = String(cid);
+    const arr = messagesMap[k] || [];
+    const target = arr.find(m => String(m.id) === String(mid));
+    if (target) Object.assign(target, patch);
+    if (k === selected) renderChatMessages();
+    MessageStore.emit();
+  };
+  window.__scrolledIds = [];
+  const origScrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function(opts) {
+    if (this && this.id) window.__scrolledIds.push(this.id);
+    return origScrollIntoView ? origScrollIntoView.call(this, opts) : undefined;
+  };
+  function renderChatMessages() {
+    const main = document.getElementById("main");
+    if (!main || !messagesMap[selected]) return;
+    main.textContent = "";
+    const arr = messagesMap[selected] || [];
+    const show = arr.slice(-18);
+    for (const m of show) {
+      const div = document.createElement("div");
+      const isOwner = m.author && String(m.author.id) === String(currentUser.id);
+      div.className = "msg" + (isOwner ? " you" : "");
+      div.id = "chat-messages-" + selected + "-" + m.id;
+      const b = document.createElement("b");
+      b.textContent = (m.author && (m.author.globalName || m.author.username)) || "unknown";
+      div.appendChild(b);
+      div.appendChild(document.createTextNode(m.content || ""));
+      main.appendChild(div);
+    }
+  }
+  window.__setMessages = (cid, arr) => {
+    messagesMap[String(cid)] = JSON.parse(JSON.stringify(arr || []));
+    if (String(cid) === selected) renderChatMessages();
+    MessageStore.emit();
+  };
+  window.__appendMessage = (cid, msg) => {
+    const k = String(cid);
+    messagesMap[k] = (messagesMap[k] || []).concat([JSON.parse(JSON.stringify(msg))]);
+    if (k === selected) renderChatMessages();
+    MessageStore.emit();
+  };
+  const ReadStateStore = Object.assign(new Store(), {
+    hasUnread: id => unreadSet.has(String(id)),
+    getMentionCount: () => 0,
+  });
+  window.__setUnread = (id, v) => {
+    if (v) unreadSet.add(String(id)); else unreadSet.delete(String(id));
+    ReadStateStore.emit();
+  };
+  const SelectedChannelStore = Object.assign(new Store(), {getChannelId: () => selected});
+  const SelectedGuildStore = Object.assign(new Store(), {getGuildId: () => AP.guildId !== undefined ? AP.guildId : G});
+  const UserGuildSettingsStore = Object.assign(new Store(), {isChannelMuted: () => false});
+  const stores = {ChannelStore, GuildStore, UserStore, MessageStore, SelectedChannelStore, SelectedGuildStore, UserGuildSettingsStore};
+  if (!AP.noReadState) stores.ReadStateStore = ReadStateStore;
+  window.__listenerCount = () => Object.values(stores).reduce((n, s) => n + s.l.size, 0);
+
+  // Finding 11: track clicks reaching Discord's header
+  window.__headerClicks = 0;
+
+  // Finding 12: simulate Discord User Settings layer & modal/image viewer layerContainer
+  window.__openSettingsLayer = on => {
+    const layers = document.querySelector(".layers_q1");
+    const base = document.getElementById("base-layer");
+    let settings = document.getElementById("settings-layer");
+    if (on) {
+      base.setAttribute("aria-hidden", "true");
+      if (!settings) {
+        settings = document.createElement("div");
+        settings.id = "settings-layer";
+        settings.className = "layer_w1 settingsLayer_s1";
+        settings.style.cssText = "position:absolute;inset:0;background:#1e1f22;z-index:200;display:flex;align-items:center;justify-content:center;color:#fff;font-size:18px;";
+        settings.textContent = "User Settings";
+        layers.appendChild(settings);
+      }
+    } else {
+      base.removeAttribute("aria-hidden");
+      if (settings) settings.remove();
+    }
+  };
+  window.__openImageModal = on => {
+    const lc = document.getElementById("modal-layer-container");
+    if (!lc) return;
+    lc.textContent = "";
+    if (on) {
+      const bd = document.createElement("div");
+      bd.className = "backdrop_m1";
+      bd.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.82);z-index:1002;";
+      const dlg = document.createElement("div");
+      dlg.className = "imageModal_m1";
+      dlg.setAttribute("role", "dialog");
+      dlg.setAttribute("aria-modal", "true");
+      dlg.style.cssText = "position:fixed;left:25%;top:15%;width:50%;height:70%;background:#111;border-radius:8px;z-index:1003;";
+      lc.append(bd, dlg);
+    }
+  };
+
+  // Navigation mock (supports Part A testing: navMode = "keys" | "fallback" | "none")
+  window.__nav = [];
+  const navMode = AP.navMode || "keys";
+  function bareTransitionTo(url) {
+    // Includes "Transitioning to" just like Discord's live router export
+    const _marker = "Transitioning to ";
+    void _marker;
+    window.__nav.push(url);
+    const m = /^\/channels\/[^/]+\/(\d+)(?:\/(\d+))?$/.exec(url);
+    if (m && m[1] !== selected) window.__selectChannel(m[1]);
+  }
+  const routerMod = {
+    transitionTo(url) { bareTransitionTo(url); },
+    replaceWith() {},
+  };
+  window.__sendMessageCalls = [];
+  window.__fetchCalls = [];
+  window.__olderPool = AP.olderPool ? JSON.parse(JSON.stringify(AP.olderPool)) : {};
+  const messageActionsMod = {
+    fetchMessages(opts) {
+      window.__fetchCalls.push(Object.assign({}, opts));
+      const cid = String(opts.channelId);
+      const pool = window.__olderPool[cid] || [];
+      if (pool.length) {
+        const take = pool.splice(0, opts.limit || 100);
+        if (AP.evictOnFetch) {
+          messagesMap[cid] = take;
+          messagesMeta[cid] = Object.assign(messagesMeta[cid] || {}, {hasMoreAfter: true, hasMoreBefore: pool.length > 0});
+        } else {
+          messagesMap[cid] = take.concat(messagesMap[cid] || []);
+          if (messagesMeta[cid]) messagesMeta[cid].hasMoreBefore = pool.length > 0;
+        }
+        if (cid === selected) renderChatMessages();
+        MessageStore.emit();
+      } else {
+        if (messagesMeta[cid]) messagesMeta[cid].hasMoreBefore = false;
+      }
+      return Promise.resolve();
+    },
+    sendMessage(...args) { window.__sendMessageCalls.push(args); },
+  };
+
+  // Fake header (re-created on every channel switch like React)
+  function renderHeader() {
+    const chat = document.getElementById("chat");
+    const old = chat.querySelector(".subtitleContainer_q7");
+    if (old) old.remove();
+    const ch = channels[selected] || {id: selected, type: 0, name: "channel-" + selected};
+    const mk = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+    const svg = cls => { const i = document.createElementNS("http://www.w3.org/2000/svg", "svg"); i.setAttribute("viewBox", "0 0 20 20"); if (cls) i.setAttribute("class", cls);
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", cls ? "M3 4l4 6-4 6" : "M7 3 5 17M13 3l-2 14M3 7h14M3 13h14"); p.setAttribute("stroke", "currentColor"); p.setAttribute("fill", "none"); i.appendChild(p); return i; };
+    const wrap = mk("div", "subtitleContainer_q7");
+    const sec = mk("section", "title_q7 theme-dark container_yb2 themed_yb2");
+    sec.setAttribute("aria-label", "Channel header");
+    sec.addEventListener("click", () => { window.__headerClicks++; });
+    const upper = mk("div", "upperContainer_yb2");
+    const kids = mk("div", "children_yb2"); kids.id = "title";
+    const icon = () => { const w = mk("div", "channelIcon_yb2 iconWrapper_yb2"); w.appendChild(svg()); return w; };
+    const title = text => { const w = mk("div", "titleWrapper_yb2"); const h = mk("h2", "defaultColor_mm title_yb2"); h.appendChild(mk("span", "t", text)); w.appendChild(h); return w; };
+    const isThread = [10, 11, 12].includes(ch.type);
+    kids.appendChild(icon());
+    if (isThread) {
+      kids.appendChild(title((channels[ch.parent_id] || {}).name || "channel"));
+      kids.appendChild(svg("caret_yb2"));
+      kids.appendChild(icon());
+      kids.appendChild(title(ch.name));
+    } else {
+      kids.appendChild(title(ch.name));
+    }
+    const tb = mk("div", "toolbar_yb2"); tb.id = "toolbar";
+    for (let i = 0; i < 4; i++) { const b = mk("div", "iconWrapper_yb2 clickable_yb2"); b.setAttribute("role", "button"); tb.appendChild(b); }
+    tb.appendChild(mk("div", "search_bw3", "Search Acme Workspace"));
+    upper.append(kids, tb); sec.appendChild(upper); wrap.appendChild(sec);
+    chat.insertBefore(wrap, chat.firstChild);
+    const box = document.getElementById("main-box");
+    if (box) box.setAttribute("aria-label", "Message #" + ch.name);
+  }
+  renderHeader();
+  renderChatMessages();
+
+  window.__selectChannel = id => {
+    selected = String(id);
+    renderHeader();
+    renderChatMessages();
+    SelectedChannelStore.emit();
+  };
+
+  // ComponentDispatch mock for message box insertion (matches PromptPad harness)
+  window.__inserts = [];
+  window.__sends = 0;
+  window.__clip = [];
+  class Emitter {
+    constructor() { this.map = {}; }
+    on(type, fn) { (this.map[type] = this.map[type] || []).push(fn); }
+    listeners(type) { return (this.map[type] || []).slice(); }
+    emit(type, ...args) { for (const fn of this.listeners(type)) fn(...args); return true; }
+  }
+  function wireBox(main, box, mode) {
+    const emitter = new Emitter();
+    if (mode !== "nolistener") {
+      emitter.on("INSERT_TEXT", ({plainText}) => {
+        window.__inserts.push({box: box.id, text: plainText});
+        if (mode === "ignore") return;
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && box.contains(sel.anchorNode)) {
+          const range = sel.getRangeAt(0);
+          range.deleteContents();
+          const tn = document.createTextNode(plainText);
+          range.insertNode(tn);
+          range.setStartAfter(tn);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } else {
+          const tn = document.createTextNode(plainText);
+          box.appendChild(tn);
+          if (sel) {
+            const range = document.createRange();
+            range.setStartAfter(tn);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      });
+    }
+    emitter.on("TEXTAREA_FOCUS", () => box.focus());
+    const group = {emitter, subscribe() {}, unsubscribe() {}, bumpDispatchPriority() {}};
+    main["__reactFiber$harness"] = {stateNode: null, return: {stateNode: {dispatchGroupRef: {current: group}}, return: null}};
+    box.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) window.__sends++; });
+  }
+  if (AP.pane) document.getElementById("cp-pane").classList.add("on");
+  wireBox(document.getElementById("pane-main"), document.getElementById("pane-box"), "ok");
+  wireBox(document.getElementById("main"), document.getElementById("main-box"), AP.boxMode || "ok");
+  window.DiscordNative = {clipboard: {copy: text => window.__clip.push(text)}};
+
+  // Optional fake Controls/Health/Usage docked orbs in server header
+  if (AP.otherOrbs) {
+    [["up-root", 296], ["hp-root", 256], ["dc-root", 216]].forEach(([cls, x]) => {
+      const d = document.createElement("div");
+      d.className = cls + " fake-orb";
+      d.style.left = x + "px";
+      document.body.appendChild(d);
+    });
+  }
+
+  // BdApi mock
+  const dataStore = JSON.parse(JSON.stringify(AP.store || {}));
+  window.__store = dataStore;
+  window.__dataSaves = [];
+  window.__toasts = [];
+  window.BdApi = {
+    Plugins: {folder: "/BD/plugins"},
+    Data: {
+      load: (p, k) => dataStore[p] && dataStore[p][k] !== undefined ? JSON.parse(JSON.stringify(dataStore[p][k])) : undefined,
+      save: (p, k, v) => {
+        window.__dataSaves.push({plugin: p, key: k, value: JSON.parse(JSON.stringify(v))});
+        (dataStore[p] = dataStore[p] || {})[k] = JSON.parse(JSON.stringify(v));
+      },
+    },
+    DOM: {
+      addStyle: (id, css) => { let s = document.getElementById("bd-style-" + id); if (!s) { s = document.createElement("style"); s.id = "bd-style-" + id; document.head.appendChild(s); } s.textContent = css; },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {
+      showToast(text, opts) {
+        window.__toasts.push({text, type: (opts && opts.type) || "info"});
+        const box = document.getElementById("toasts");
+        const d = document.createElement("div");
+        d.textContent = text;
+        box.appendChild(d);
+        setTimeout(() => d.remove(), 2200);
+      },
+    },
+    Webpack: {
+      getStore: name => stores[name] || null,
+      getByKeys: (...keys) => {
+        if (keys.includes("sendMessage") || keys.includes("fetchMessages")) return messageActionsMod;
+        if (keys.includes("transitionTo")) return navMode === "keys" ? routerMod : undefined;
+        return undefined;
+      },
+      getModule: (filter, opts) => {
+        if (navMode === "fallback" && typeof filter === "function" && filter(bareTransitionTo)) return bareTransitionTo;
+        return undefined;
+      },
+      getByStrings: (...args) => undefined,
+    },
+    ContextMenu: {
+      patch: () => () => {},
+      buildItem: x => x,
+      buildMenu: x => x,
+      Group: "div",
+    },
+    React: {createElement: () => ({})},
+  };
+
+  function fakeRequire(name) {
+    if (name === "fs") return fakeFs;
+    if (name === "path") return fakePath;
+    throw new Error("unexpected require: " + name);
+  }
+
+  window.__loadPlugin = src => {
+    const mod = {exports: {}};
+    new Function("module", "exports", "require", src)(mod, mod.exports, fakeRequire);
+    return mod.exports;
+  };
+  window.__startAgents = () => {
+    const Cls = window.__loadPlugin(AP.src);
+    window.plugin = new Cls();
+    window.plugin.start();
+    return window.plugin;
+  };
+  window.__startPins = () => {
+    if (!AP.pinsSrc) return null;
+    const Cls = window.__loadPlugin(AP.pinsSrc);
+    window.pinsPlugin = new Cls();
+    window.pinsPlugin.start();
+    return window.pinsPlugin;
+  };
+
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (AP.cursor) {
+    const cur = document.getElementById("cursor");
+    document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true);
+    document.addEventListener("mousedown", () => cur.classList.add("down"), true);
+    document.addEventListener("mouseup", () => cur.classList.remove("down"), true);
+  }
+
+  if (AP.bootPinsFirst) window.__startPins();
+  if (AP.boot !== false) window.__startAgents();
+  if (AP.bootPinsAfter) window.__startPins();
+</script>
+</body></html>
