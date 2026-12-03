@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -316,5 +317,74 @@ test("discovery classifies all four Peer Machine Agent Message record forms as o
 
   assert.equal(ready.conversations.closed.state, "closed");
   assert.equal(ready.conversations.closed.discovery.basis, "closed-in-history");
+  await stop(workspace, stateDir, worker);
+});
+
+test("discovery classifies Gemini auto-compaction and compaction notices as command-output, never as agent replies", async () => {
+  const { classify } = createRequire(import.meta.url)("../../scripts/conversation-reminder-discovery.js");
+  const notices = [
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction started (context at 358.4k tokens, threshold 358.4k).",
+    "Auto-compaction complete.",
+    "**Error:** Auto-compaction failed.",
+    "Compaction started.",
+    "Compaction complete.",
+    "**Error:** Compaction failed.",
+    "Compaction is already running.",
+    "Compaction skipped: the conversation is being cleared.",
+  ];
+  const found = { owner_id: "owner", webhook_id: "hook-demo", bot_app_id: "app-id" };
+  for (const [index, content] of notices.entries()) {
+    const classified = classify(
+      { id: `n-${index}`, timestamp: "2026-09-20T08:05:00Z", content, type: 0, webhook_id: "hook-demo", author: { id: "hook-demo", bot: true } },
+      found,
+      "fixture-bot-user-id",
+      () => false,
+    );
+    assert.equal(classified.kind, "command-output", `expected command-output for: ${content}`);
+  }
+  const realReply = classify(
+    { id: "r-1", timestamp: "2026-09-20T08:05:00Z", content: "Auto-compaction completed in my report.", type: 0, webhook_id: "hook-demo", author: { id: "hook-demo", bot: true } },
+    found,
+    "fixture-bot-user-id",
+    () => false,
+  );
+  assert.equal(realReply.kind, "bot");
+
+  const workspace = createBridgeWorkspace();
+  const stateDir = await setup(workspace, {
+    unanswered: "ch-unanswered",
+    answered: "ch-answered",
+  });
+  const unansweredNotices = notices.map((content, index) =>
+    message(String(1010 + index), `2026-09-20T08:0${Math.min(index + 1, 9)}:00Z`, "hook-unanswered", content)).reverse();
+  const answeredNotices = notices.map((content, index) =>
+    message(String(2010 + index), `2026-09-20T08:1${Math.min(index, 9)}:00Z`, "hook-answered", content)).reverse();
+  seedHistory(workspace, {
+    "ch-unanswered": [
+      ...unansweredNotices,
+      message("1001", "2026-09-20T08:00:00Z", "owner", "Please run the analysis"),
+    ],
+    "ch-answered": [
+      ...answeredNotices,
+      message("2002", "2026-09-20T08:05:00Z", "hook-answered", "Analysis complete."),
+      message("2001", "2026-09-20T08:00:00Z", "owner", "Run the analysis"),
+    ],
+  });
+
+  await command(workspace, stateDir, "discover");
+  const worker = startWorker(workspace, stateDir, "2026-09-20T08:30:00Z");
+  const ready = await waitForStatus(workspace, stateDir, current =>
+    ["unanswered", "answered"].every(name =>
+      current.conversations[name]?.reconciliation_status === "ready"));
+
+  assert.equal(ready.conversations.unanswered.state, "open-paused");
+  assert.equal(ready.conversations.unanswered.discovery.basis, "no-answer-after-reply");
+  assert.equal(ready.conversations.unanswered.response_message_id, null);
+
+  assert.equal(ready.conversations.answered.state, "awaiting-owner");
+  assert.equal(ready.conversations.answered.response_message_id, "2002");
+  assert.equal(ready.conversations.answered.response_at, "2026-09-20T08:05:00Z");
+  assert.equal(ready.conversations.answered.due_at, "2026-09-20T09:05:00Z");
   await stop(workspace, stateDir, worker);
 });

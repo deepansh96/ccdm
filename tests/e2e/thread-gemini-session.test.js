@@ -65,9 +65,9 @@ const clientRequests = (workspace, method) => agyEvents(workspace)
 const promptTexts = (workspace) => clientRequests(workspace, "session/prompt")
   .map((message) => message.params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n"));
 
-async function supervised(workspace) {
+async function supervised(workspace, extraEnv = {}) {
   await routerWithWebhooks(workspace, ["demo"]);
-  return startThreadSupervisor(workspace, { env: { CCDM_AGY_BIN: fakeAgyBin(workspace) } });
+  return startThreadSupervisor(workspace, { env: { CCDM_AGY_BIN: fakeAgyBin(workspace), ...extraEnv } });
 }
 
 // A pending creation request the root bot's new thread binds to, as `/thread`
@@ -316,4 +316,200 @@ print(sqlite3.connect(sys.argv[1]).execute("SELECT provider_home FROM threads WH
   await waitFor(() => webhookPosts(workspace).length === 2, () => "the resumed reply", 20000);
   assert.deepEqual(clientRequests(workspace, "session/resume").map((message) => message.params.sessionId), [SESSION_ID]);
   assert.deepEqual(spawns().map((event) => event.home), [accountHome, accountHome]);
+});
+
+function updateRegistry(workspace, mutator) {
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  mutator(registry);
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+}
+
+test("start-thread-session honors top-level and per-project gemini_auto_compact settings, lets 0 disable, and refuses invalid values", async () => {
+  // 1. Invalid values (project-level and top-level) are refused before launch.
+  const invalidCases = [
+    [(reg) => { reg.projects.demo.gemini_auto_compact_pct = 100; }, /Invalid gemini_auto_compact_pct '100' for project 'demo'/],
+    [(reg) => { reg.projects.demo.gemini_auto_compact_pct = "50"; }, /Invalid gemini_auto_compact_pct '50' for project 'demo'/],
+    [(reg) => { reg.projects.demo.gemini_auto_compact_pct = true; }, /Invalid gemini_auto_compact_pct 'True' for project 'demo'/],
+    [(reg) => { reg.projects.demo.gemini_auto_compact_tokens = -5; }, /Invalid gemini_auto_compact_tokens '-5' for project 'demo'/],
+    [(reg) => { reg.gemini_auto_compact_tokens = 9007199254740992; }, /Invalid gemini_auto_compact_tokens '9007199254740992' for registry/],
+  ];
+  for (const [mutate, pattern] of invalidCases) {
+    const workspace = threadWorkspace();
+    updateRegistry(workspace, (reg) => {
+      reg.projects.demo.webhook_id = "fake-webhook-1";
+      mutate(reg);
+    });
+    const refused = await runScript(workspace, "scripts/start-thread-session.sh", {
+      args: ["demo", THREAD_ID, "--provider", "gemini"],
+      env: { ...supervisorEnv(workspace), CCDM_AGY_BIN: fakeAgyBin(workspace) },
+    });
+    assert.equal(refused.exitCode, 1, refused.stderr || refused.stdout);
+    assert.match(refused.stderr + refused.stdout, pattern);
+    assert.deepEqual(agyEvents(workspace), []);
+  }
+
+  // 2. Top-level gemini_auto_compact_tokens is honored by a live Gemini thread.
+  const topLevel = threadWorkspace();
+  updateRegistry(topLevel, (reg) => { reg.gemini_auto_compact_tokens = 300000; });
+  agyPlan(topLevel, {
+    sessionIds: [SESSION_ID],
+    turns: [{ usage: { used: 300000, size: 1048576 }, reply: "hit top-level tokens" }],
+  });
+  await supervised(topLevel);
+  requestThread(topLevel);
+  await threadRow(topLevel, (row) => row.provider === "gemini");
+  threadMessage(topLevel, "boot-top-1", "run top-level check");
+  await waitFor(
+    () => webhookPosts(topLevel).some((post) => post.content === "Auto-compaction complete."),
+    () => `top-level auto-compact: ${JSON.stringify(webhookPosts(topLevel).map((p) => p.content))}`,
+    20000,
+  );
+  assert.deepEqual(webhookPosts(topLevel).map((post) => post.content), [
+    "hit top-level tokens",
+    "Auto-compaction started (context at 300k tokens, threshold 300k).",
+    "Auto-compaction complete.",
+  ]);
+
+  // 3. Per-project 0 overrides top-level pct and tokens to disable auto-compaction.
+  const disabled = threadWorkspace();
+  updateRegistry(disabled, (reg) => {
+    reg.gemini_auto_compact_pct = 40;
+    reg.gemini_auto_compact_tokens = 300000;
+    reg.projects.demo.gemini_auto_compact_pct = 0;
+    reg.projects.demo.gemini_auto_compact_tokens = 0;
+  });
+  agyPlan(disabled, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { usage: { used: 840000, size: 1048576 }, reply: "first high disabled" },
+      { usage: { used: 840000, size: 1048576 }, reply: "second high disabled" },
+    ],
+  });
+  await supervised(disabled);
+  requestThread(disabled);
+  await threadRow(disabled, (row) => row.provider === "gemini");
+  threadMessage(disabled, "boot-dis-1", "high usage 1");
+  await waitFor(() => webhookPosts(disabled).some((post) => post.content === "first high disabled"), () => "first disabled reply", 20000);
+  await waitForThreadIdle(disabled, "demo", THREAD_ID);
+  threadMessage(disabled, "live-dis-2", "high usage 2");
+  await waitFor(() => webhookPosts(disabled).some((post) => post.content === "second high disabled"), () => "second disabled reply", 20000);
+  await waitForThreadIdle(disabled, "demo", THREAD_ID);
+  assert.equal(promptTexts(disabled).includes("/compact"), false);
+  assert.deepEqual(webhookPosts(disabled).map((post) => post.content), ["first high disabled", "second high disabled"]);
+});
+
+test("Gemini thread auto-compaction runs with turn_agent_started and preserves ✅ turn marks on success and failure", async () => {
+  const MARKS = ["⏳", "✅", "⚠️"];
+  const FAST_MARKS = { CCDM_THREAD_STATUS_TICK_S: "0.1", CCDM_THREAD_STATUS_SETTLE_S: "0.3", CCDM_THREAD_TURN_MARKS: "1" };
+  const shownMarks = (workspace) => {
+    const count = new Map();
+    for (const reaction of discord(workspace).reactions ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) + 1);
+      }
+    }
+    for (const reaction of discord(workspace).reactionDeletes ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) - 1);
+      }
+    }
+    return [...count].filter(([, times]) => times > 0).map(([key]) => key).sort();
+  };
+
+  const workspace = threadWorkspace();
+  const compactGate = path.join(workspace.tmpDir, "thread-compact-release");
+  const activityPath = path.join(workspace.routerStateDir, "launches", "demo", "threads", THREAD_ID, "activity.json");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    compacts: [{ holdUntilFile: compactGate }, { error: "compaction backend error" }],
+    turns: [
+      { usage: { used: 524288, size: 1048576 }, reply: "first done" },
+      { usage: QUARTER_USAGE, reply: "re-armed" },
+      { usage: { used: 524288, size: 1048576 }, reply: "third done" },
+    ],
+  });
+  await supervised(workspace, FAST_MARKS);
+  requestThread(workspace);
+  await threadRow(workspace, (row) => row.provider === "gemini");
+
+  // 1. Turn 1 crosses 50%; while auto-compaction runs, activity.json marks turn_agent_started: true
+  //    and preserves last_ordinary_turn_outcome: "completed", so boot-message-1 settles to ✅.
+  threadMessage(workspace, "boot-message-1", "cross 50 percent");
+  await waitFor(() => promptTexts(workspace).includes("/compact"), () => "thread auto-compact prompt", 20000);
+  await waitFor(
+    () => {
+      if (!fs.existsSync(activityPath)) return false;
+      const activity = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+      return activity.turn_running === true && activity.turn_agent_started === true;
+    },
+    () => `activity.json during auto-compact: ${fs.existsSync(activityPath) ? fs.readFileSync(activityPath, "utf8") : "missing"}`,
+    15000,
+  );
+  const duringCompact = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+  assert.equal(duringCompact.turn_running, true);
+  assert.equal(duringCompact.turn_agent_started, true);
+  assert.equal(duringCompact.last_ordinary_turn_outcome, "completed");
+
+  await waitFor(
+    () => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅"]),
+    () => `marks during auto-compact: ${JSON.stringify(shownMarks(workspace))}`,
+    15000,
+  );
+
+  fs.writeFileSync(compactGate, "go");
+  await waitFor(() => webhookPosts(workspace).some((post) => post.content === "Auto-compaction complete."), () => "auto-compact complete", 20000);
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  assert.deepEqual(shownMarks(workspace), ["boot-message-1 ✅"]);
+
+  // 2. Turn 2 drops below 50% to re-arm auto-compaction.
+  threadMessage(workspace, "live-message-1", "re-arm turn");
+  await waitFor(
+    () => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅", "live-message-1 ✅"]),
+    () => `marks after turn 2: ${JSON.stringify(shownMarks(workspace))}`,
+    20000,
+  );
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+
+  // 3. Turn 3 crosses 50% and auto-compaction FAILS; owner input must still settle to ✅, never ⚠️.
+  threadMessage(workspace, "live-message-2", "trigger failing compact");
+  await waitFor(
+    () => webhookPosts(workspace).some((post) => post.content === "**Error:** Auto-compaction failed."),
+    () => `failing auto-compact: ${JSON.stringify(webhookPosts(workspace).map((p) => p.content))}`,
+    20000,
+  );
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  await waitFor(
+    () => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅", "live-message-1 ✅", "live-message-2 ✅"]),
+    () => `marks after failing auto-compact: ${JSON.stringify(shownMarks(workspace))}`,
+    15000,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(shownMarks(workspace), ["boot-message-1 ✅", "live-message-1 ✅", "live-message-2 ✅"]);
+
+  const afterFailure = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+  assert.equal(afterFailure.turn_running, false);
+  assert.equal(afterFailure.last_turn_outcome, "failed");
+  assert.equal(afterFailure.last_turn_agent_started, true);
+  assert.equal(afterFailure.last_ordinary_turn_outcome, "completed");
+
+  const row = await threadRow(workspace);
+  assert.equal(row.whose_turn, "owner");
+  assert.equal(row.turn_outcome, "completed");
+
+  const contents = webhookPosts(workspace).map((post) => post.content);
+  assert.deepEqual(contents.filter((c) => c.startsWith("**Error:**")), ["**Error:** Auto-compaction failed."]);
+  assert.deepEqual(contents, [
+    "first done",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+    "re-armed",
+    "third done",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "**Error:** Auto-compaction failed.",
+  ]);
 });

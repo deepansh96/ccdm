@@ -262,6 +262,12 @@ class _ThreadLaunch:
         if self.effort and self.effort not in _GEMINI_EFFORTS:
             raise _Refused(f"Invalid effort '{self.effort}' (expected low, medium, high, or xhigh)")
         self.text_reply_fallback_off = entry.get("text_reply_fallback") is False
+        try:
+            self.auto_compact_pct, self.auto_compact_tokens = gemini_home.parse_auto_compact_settings(
+                registry, entry, self.project
+            )
+        except ValueError as error:
+            raise _Refused(str(error)) from None
         self.agy_home = self._resolve_agy_home(registry)
         self.gemini_home = gemini_home.data_dir(self.agy_home)
 
@@ -584,6 +590,10 @@ class _ThreadLaunch:
             env["GEMINI_RESUME_SESSION_ID"] = self.resume
         if self.env.get("CCDM_AGY_BIN"):
             env["CCDM_AGY_BIN"] = self.env["CCDM_AGY_BIN"]
+        if self.auto_compact_pct is not None:
+            env["GEMINI_AUTO_COMPACT_PCT"] = str(self.auto_compact_pct)
+        if self.auto_compact_tokens is not None:
+            env["GEMINI_AUTO_COMPACT_TOKENS"] = str(self.auto_compact_tokens)
         transcribe = self.env.get("CODEX_BRIDGE_TRANSCRIBE_AUDIO") or self.env.get("USE_AUDIO_TRANSCRIPTION_IN_BRIDGE") or ""
         if transcribe:
             env["CODEX_BRIDGE_TRANSCRIBE_AUDIO"] = transcribe
