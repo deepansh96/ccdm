@@ -16,6 +16,7 @@ export const TAG_SURFACES = Object.freeze({
 const WHOLE_SUITES = Object.freeze({
   "conversation-reminder-launchagent.test.js": { tag: "posix", reason: "installs through launchd and a zsh script; Windows installers have their own suites" },
   "router-installer.test.js": { tag: "posix", reason: "installs through launchd and a zsh script; Windows installers have their own suites" },
+  "root-watchdog-launchagent.test.js": { tag: "posix", reason: "installs through launchd and a shell script; root-watchdog CLI itself runs on Windows in root-watchdog.test.js" },
   "thread-supervisor-launchagent.test.js": { tag: "posix", reason: "installs through launchd and a zsh script; Windows installers have their own suites" },
   "usage-stats-installer.test.js": { tag: "posix", reason: "installs through launchd and a zsh script; Windows installers have their own suites" },
   "router-root-codex.test.js": { tag: "posix", reason: "root Codex stays on Linux and macOS until the owner's decision on a Windows Codex root (D2)" },

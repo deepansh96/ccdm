@@ -124,3 +124,4 @@ tests/e2e/router-agent-messages-restart.test.js
 tests/e2e/router-agent-messages-status.test.js
 tests/e2e/router-agent-messages-threads.test.js
 tests/e2e/router-agent-messages.test.js
+tests/e2e/root-watchdog.test.js
