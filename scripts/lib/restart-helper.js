@@ -37,6 +37,8 @@ function helperEnv() {
 const ROOT_VARIABLES = [
   "ROOT_CODEX_HOME", "ROOT_CODEX_CHANNEL_ID", "ROOT_CODEX_WS_PORT", "ROOT_CODEX_ALLOWED_USER_IDS",
   "ROOT_CODEX_BOT_APP_ID", "ROOT_DISCORD_STATE_DIR",
+  "ROOT_GEMINI_HOME", "ROOT_GEMINI_CHANNEL_ID", "ROOT_GEMINI_ALLOWED_USER_IDS",
+  "ROOT_GEMINI_BOT_APP_ID", "GEMINI_MODEL", "GEMINI_EFFORT", "CCDM_AGY_BIN",
 ];
 
 // The same log a `ccdm restart-root` run from inside root's own session writes.
@@ -44,11 +46,11 @@ function rootRestartLogPath() {
   return path.join(stateRoot(), "logs", "restart-root-root_agent.log");
 }
 
-// Starts `ccdm restart-root --provider codex <channel>` for root Codex's /restart.
+// Starts `ccdm restart-root --provider <codex|gemini> <channel>` for root's /restart.
 // Root keeps its own command: `restart-session` never restarts root.
-async function scheduleRootRestart(channelId, { afterPid, afterStartedAt } = {}) {
+async function scheduleRootRestart(channelId, { provider = "codex", afterPid, afterStartedAt } = {}) {
   const log = rootRestartLogPath();
-  const args = [CCDM_ENTRY, "restart-root", "--provider", "codex"];
+  const args = [CCDM_ENTRY, "restart-root", "--provider", provider];
   if (afterPid) args.push("--after-pid", String(afterPid));
   if (afterPid && afterStartedAt) args.push("--after-started-at", String(afterStartedAt));
   args.push("--", String(channelId));

@@ -43,6 +43,15 @@ def resolve(registry: Dict[str, Any], project: str, account: Optional[str] = Non
         raise GeminiHomeError(str(error)) from None
 
 
+def resolve_root(registry: Dict[str, Any], account: Optional[str] = None) -> str:
+    """The absolute home agy runs under for root Gemini."""
+    module = _resolver()
+    try:
+        return module.resolve_root_gemini_home(registry, account)
+    except module.ResolverError as error:
+        raise GeminiHomeError(str(error)) from None
+
+
 def data_dir(home: str) -> str:
     """agy's data directory under ``home``."""
     return os.path.join(home, DATA_DIR)

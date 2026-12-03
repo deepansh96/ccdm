@@ -882,6 +882,112 @@ test("restart-root-codex-agent keeps ROOT_CODEX_HOME above the shared home", pla
   assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, rootHome);
 });
 
+test("restart-root-codex-agent uses root_codex_account above default_codex_account and below ROOT_CODEX_HOME", platformGate("posix", CODEX_ROOT), async () => {
+  const workspace = createRouterWorkspace();
+  const rootAccountHome = path.join(workspace.homeDir, ".codex-root-account");
+  const defaultAccountHome = path.join(workspace.homeDir, ".codex-default-account");
+  const overrideHome = path.join(workspace.homeDir, ".codex-root-override");
+  fs.mkdirSync(rootAccountHome, { recursive: true });
+  fs.mkdirSync(defaultAccountHome, { recursive: true });
+  fs.mkdirSync(overrideHome, { recursive: true });
+  const registry = buildRegistry(workspace);
+  registry.codex_accounts = {
+    "codex-default": defaultAccountHome,
+    "codex-root": rootAccountHome,
+  };
+  registry.default_codex_account = "codex-default";
+  registry.root_codex_account = "codex-root";
+  seedRegistry(workspace, registry);
+  seedRootCodexFiles(workspace);
+
+  const env = await rootCodexRouterEnv(workspace);
+  const fromRootAccount = await runScript(workspace, "restart-root-codex-agent.sh", {
+    args: ["root-channel-id"],
+    env,
+    timeoutMs: 30000,
+  });
+  assert.equal(fromRootAccount.exitCode, 0, fromRootAccount.stderr || fromRootAccount.stdout);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, rootAccountHome);
+
+  const fromOverride = await runScript(workspace, "restart-root-codex-agent.sh", {
+    args: ["root-channel-id"],
+    env: { ...env, ROOT_CODEX_HOME: overrideHome },
+    timeoutMs: 30000,
+  });
+  assert.equal(fromOverride.exitCode, 0, fromOverride.stderr || fromOverride.stdout);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, overrideHome);
+
+  const fromFlag = await runScript(workspace, "restart-root-codex-agent.sh", {
+    args: ["--account", "codex-default", "root-channel-id"],
+    env,
+    timeoutMs: 30000,
+  });
+  assert.equal(fromFlag.exitCode, 0, fromFlag.stderr || fromFlag.stdout);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, defaultAccountHome);
+});
+
+test("restart-root-agent resolves root_claude_account, --account, and ROOT_CLAUDE_HOME and passes CLAUDE_CONFIG_DIR into tmux and mcp.json", platformGate("posix", TMUX_ROOT), async () => {
+  const workspace = createRouterWorkspace();
+  await startRouter(workspace);
+  const apiHome = path.join(workspace.homeDir, ".claude-api");
+  const subHome = path.join(workspace.homeDir, ".claude-sub");
+  const defaultHome = path.join(workspace.homeDir, ".claude");
+  const overrideHome = path.join(workspace.homeDir, ".claude-override");
+  for (const dir of [apiHome, subHome, defaultHome, overrideHome]) fs.mkdirSync(dir, { recursive: true });
+  const registry = buildRegistry(workspace);
+  registry.claude_accounts = {
+    "claude-default": "~/.claude",
+    "claude-api": apiHome,
+    "claude-sub": subHome,
+  };
+  registry.root_claude_account = "claude-api";
+  seedRegistry(workspace, registry);
+
+  const fromRegistry = await restartRoot(workspace);
+  assert.equal(fromRegistry.exitCode, 0, fromRegistry.stderr || fromRegistry.stdout);
+  let session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  let mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
+  assert.equal(session.env.CLAUDE_CONFIG_DIR, apiHome);
+  assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, apiHome);
+
+  const fromAccountFlag = await restartRoot(workspace, { args: ["--account", "claude-sub"] });
+  assert.equal(fromAccountFlag.exitCode, 0, fromAccountFlag.stderr || fromAccountFlag.stdout);
+  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
+  assert.equal(session.env.CLAUDE_CONFIG_DIR, subHome);
+  assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, subHome);
+
+  // Default ~/.claude alias leaves CLAUDE_CONFIG_DIR unset so Claude uses its default home/Keychain.
+  const fromDefaultAlias = await restartRoot(workspace, { args: ["--account", "claude-default"] });
+  assert.equal(fromDefaultAlias.exitCode, 0, fromDefaultAlias.stderr || fromDefaultAlias.stdout);
+  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
+  assert.equal(session.env.CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, undefined);
+
+  const fromEnvOverride = await restartRoot(workspace, { env: { ROOT_CLAUDE_HOME: overrideHome } });
+  assert.equal(fromEnvOverride.exitCode, 0, fromEnvOverride.stderr || fromEnvOverride.stdout);
+  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
+  assert.equal(session.env.CLAUDE_CONFIG_DIR, overrideHome);
+  assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, overrideHome);
+});
+
+test("restart-root-agent refuses unknown root_claude_account before tearing down running root_agent", platformGate("posix", TMUX_ROOT), async () => {
+  const workspace = createRouterWorkspace();
+  const registry = buildRegistry(workspace);
+  registry.claude_accounts = { "claude-api": path.join(workspace.homeDir, ".claude-api") };
+  registry.root_claude_account = "missing-claude";
+  seedRegistry(workspace, registry);
+  const panePid = spawnOwnedProcess(workspace, "zsh root pane");
+  seedTmuxSession("root_agent", { panePid, paneOutput: "old root\n" }, { stateDir: workspace.stateDir });
+
+  const result = await restartRoot(workspace);
+  assert.notEqual(result.exitCode, 0);
+  assert.match(`${result.stdout}\n${result.stderr}`, /root_claude_account.*unknown Claude account alias 'missing-claude'/);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid, panePid);
+});
+
 test("restart-root-codex-agent validates the selected home before tearing down root_agent", platformGate("posix", CODEX_ROOT), async () => {
   const workspace = createWorkspace();
   const missingHome = path.join(workspace.homeDir, ".missing-root-codex");
@@ -1354,14 +1460,18 @@ test("the root restart shims and scripts/ccdm restart-root give the same output 
     return viaShim;
   };
 
-  for (const [shim, provider] of [["restart-root-agent.sh", []], ["restart-root-codex-agent.sh", ["--provider", "codex"]]]) {
+  for (const [shim, provider] of [
+    ["restart-root-agent.sh", []],
+    ["restart-root-codex-agent.sh", ["--provider", "codex"]],
+    ["restart-root-gemini-agent.sh", ["--provider", "gemini"]],
+  ]) {
     const help = await viaBoth(shim, ["--help"], ["restart-root", ...provider, "--help"]);
     assert.equal(help.exitCode, 0, help.stderr);
     assert.match(help.stdout, /usage: ccdm restart-root/);
   }
   const channelForClaude = await viaBoth("restart-root-agent.sh", ["root-channel-id"], ["restart-root", "root-channel-id"]);
   assert.equal(channelForClaude.exitCode, 2);
-  assert.match(channelForClaude.stderr, /a channel is only for root Codex: add --provider codex/);
+  assert.match(channelForClaude.stderr, /a channel is only for root Codex or Gemini: add --provider codex or --provider gemini/);
   // No Router is running in this workspace.
   const routerDown = await viaBoth("restart-root-agent.sh", [], ["restart-root"]);
   assert.equal(routerDown.exitCode, 1);
@@ -1369,6 +1479,9 @@ test("the root restart shims and scripts/ccdm restart-root give the same output 
   const codex = await viaBoth("restart-root-codex-agent.sh", ["missing-channel"], ["restart-root", "--provider", "codex", "missing-channel"]);
   assert.equal(codex.exitCode, 1);
   assert.match(codex.stderr, WIN ? /Root Codex is not available on Windows yet/ : /No root_channels in .*registry\.json\./);
+  const gemini = await viaBoth("restart-root-gemini-agent.sh", ["missing-channel"], ["restart-root", "--provider", "gemini", "missing-channel"]);
+  assert.equal(gemini.exitCode, 1);
+  assert.match(gemini.stderr, /No root_channels in .*registry\.json\./);
   assert.deepEqual(changes(workspace), []);
   assert.equal(fs.existsSync(rootFiles(workspace).key), false);
 });
@@ -1378,6 +1491,7 @@ test("no nohup or shell string is left in the root restart paths", () => {
   for (const file of [
     "restart-root-agent.sh",
     "restart-root-codex-agent.sh",
+    "restart-root-gemini-agent.sh",
     "scripts/ccdmlib/cli/restart_root.py",
     "scripts/ccdmlib/cli/_detach.py",
     "scripts/lib/restart-helper.js",
@@ -1386,7 +1500,7 @@ test("no nohup or shell string is left in the root restart paths", () => {
     const source = fs.readFileSync(path.join(workspace.repoDir, file), "utf8");
     assert.doesNotMatch(source, /\bnohup\b|["']\/bin\/sh["']|\bsh\s+-c\b|\bzsh\s+-ic\b/, file);
   }
-  for (const shim of ["restart-root-agent.sh", "restart-root-codex-agent.sh"]) {
+  for (const shim of ["restart-root-agent.sh", "restart-root-codex-agent.sh", "restart-root-gemini-agent.sh"]) {
     const lines = fs.readFileSync(path.join(workspace.repoDir, shim), "utf8").split("\n").filter(line => line && !line.startsWith("#"));
     assert.equal(lines.length, 1, shim);
     assert.match(lines[0], /^exec "\$\(cd "\$\(dirname "\$0"\)" && pwd\)\/scripts\/ccdm" restart-root /, shim);

@@ -12,7 +12,9 @@ agy on Windows does not take its account from HOME (it reads the user
 profile), so there an alias must name the user's own home; any other home is
 refused rather than silently running as the account agy is signed in with.
 
-Usage: resolve-gemini-home.py <registry.json> <project> [--account <alias>]
+Usage:
+  resolve-gemini-home.py <registry.json> <project> [--account <alias>]
+  resolve-gemini-home.py <registry.json> --root [--account <alias>]
 Prints the absolute home; exits 1 with the reason as the last stderr line.
 """
 
@@ -86,19 +88,43 @@ def resolve_gemini_home(registry: dict[str, Any], project: str, account: str | N
     return validate_home(account_home(registry, account, label), f"Gemini account '{account}'")
 
 
+def resolve_root_gemini_home(registry: dict[str, Any], account: str | None = None) -> str:
+    root_override = os.environ.get("ROOT_GEMINI_HOME")
+    if root_override is not None and root_override != "":
+        if not root_override.strip():
+            raise ResolverError("ROOT_GEMINI_HOME must not be empty or whitespace-only")
+        return validate_home(root_override, "ROOT_GEMINI_HOME")
+
+    label = "root account"
+    if account is not None:
+        if not isinstance(account, str) or not account.strip():
+            raise ResolverError("root account must be a non-empty alias")
+    else:
+        account = registry.get("root_gemini_account")
+        label = "root_gemini_account"
+        if account is not None and (not isinstance(account, str) or not account.strip()):
+            raise ResolverError(f"{label} must be a non-empty alias")
+    if account is None:
+        return user_home()
+    return validate_home(account_home(registry, account, label), f"Gemini account '{account}'")
+
+
 def main(argv: list[str]) -> int:
     account = None
     if len(argv) == 5 and argv[3] == "--account":
         account = argv[4]
     elif len(argv) != 3:
-        print(f"Usage: {argv[0]} <registry.json> <project> [--account <alias>]", file=sys.stderr)
+        print(f"Usage: {argv[0]} <registry.json> <project>|--root [--account <alias>]", file=sys.stderr)
         return 2
     try:
         with open(argv[1], encoding="utf-8") as source:
             registry = json.load(source)
         if not isinstance(registry, dict):
             raise ResolverError("registry.json must contain a JSON object")
-        print(resolve_gemini_home(registry, argv[2], account))
+        if argv[2] == "--root":
+            print(resolve_root_gemini_home(registry, account))
+        else:
+            print(resolve_gemini_home(registry, argv[2], account))
         return 0
     except (OSError, ValueError, ResolverError) as error:
         print(str(error), file=sys.stderr)

@@ -166,6 +166,12 @@ Then message root in your root channel to [register a project](#registering-a-ne
    ```
    Root Codex runs `scripts/codex-bridge.js` in root mode as a Router client. The channel must be in `root_channels`; omit it when there is only one, or set `ROOT_CODEX_CHANNEL_ID`. Allowed users are the owner and `root_allowed_user_ids`. The script checks this before it stops the current root agent. `restart-root-agent.sh` switches back to Claude.
 
+   To run root through Gemini (`agy`) instead:
+   ```bash
+   ./restart-root-gemini-agent.sh [channel_id]
+   ```
+   Root Gemini runs `scripts/gemini-bridge.js` in root mode as a Router client (`scripts/ccdm restart-root --provider gemini [--account <alias>] [channel_id]`). All three root providers accept `--account <alias>` (or `root_claude_account`, `root_codex_account`, `root_gemini_account` in `registry.json`, with `ROOT_CLAUDE_HOME`, `ROOT_CODEX_HOME`, `ROOT_GEMINI_HOME` as emergency direct-path overrides; optional `root_gemini_model` / `root_gemini_effort` configure root Gemini).
+
    An older install that kept root's channels in root's `access.json` can move them into the registry once with `node scripts/router.js migrate-root-config`.
 
 ## Registering a New Project
@@ -646,9 +652,11 @@ The **Legacy Codex Home Override** is a raw `codex_home` path, kept for registri
 **Root precedence** (highest first):
 
 1. `ROOT_CODEX_HOME`, the emergency direct-path override.
-2. Top-level `default_codex_account` or top-level Legacy Codex Home Override.
-3. Ambient `CODEX_HOME`.
-4. `~/.codex`.
+2. `--account <alias>` passed to `scripts/ccdm restart-root --provider codex`.
+3. Top-level `root_codex_account` (an alias in `codex_accounts` dedicated to root).
+4. Top-level `default_codex_account` or top-level Legacy Codex Home Override.
+5. Ambient `CODEX_HOME`.
+6. `~/.codex`.
 
 A named selector and a raw-home selector at the same configuration scope are a hard error. Unknown aliases, empty selectors and unusable homes also fail with an actionable error, before any MCP cleanup, tmux creation, PID change or root-session teardown. There is no `ROOT_CODEX_ACCOUNT`; use `ROOT_CODEX_HOME` when the registry must be bypassed during recovery. The bridge receives only the resolved absolute `CODEX_HOME`, never an alias.
 
@@ -857,8 +865,9 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `scripts/start-gemini-session.sh <project> [--resume <session_id>]` | Start a Gemini project |
 | `scripts/stop-session.sh <project> [--threads\|--all]` | Stop the channel session; `--threads` stops only its thread sessions, `--all` both |
 | `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations) |
-| `./restart-root-agent.sh` | Start or restart root as Claude |
-| `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex |
+| `./restart-root-agent.sh` | Start or restart root as Claude (`--account <alias>` supported) |
+| `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex (`--account <alias>` supported) |
+| `./restart-root-gemini-agent.sh [channel_id]` | Start or restart root as Gemini (`--account <alias>` supported) |
 | `scripts/ccdm root-watchdog check\|status\|enable\|disable\|preflight` | Monitor root via Router status and auto-restart it if disconnected (macOS and Windows) |
 | `node scripts/router.js status [--json]` | Router health, sessions, webhooks, scope violations, and Agent Messages status |
 | `scripts/ccdm agent-messages allow\|accept\|revoke\|list\|log …` | Manage [Agent Message Grants and Accepts](#agent-messages) and inspect exchange history (macOS and Windows) |
