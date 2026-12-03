@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { assertPrivate } from "./support/platform.js";
+import { PYTHON, assertPrivate } from "./support/platform.js";
 import { collectProcess, injectDiscordMessage, injectDiscordReaction, startFakeCodexServer } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
 import { OWNER_ID, ROOT_TOKEN, connectSession, createRouterWorkspace, routerEnv, routerRegistry,
@@ -161,7 +161,7 @@ test("an invalid provider, a foreign or unknown account alias, or an invalid mod
   const workspace = commandWorkspace();
   await supervised(workspace);
   const commands = [
-    "/thread a --provider gemini hello",
+    "/thread a --provider llama hello",
     "/thread b --account nobody hello",
     // `work` is a Claude alias, not a Codex one.
     "/thread c --provider codex --account work hello",
@@ -181,7 +181,7 @@ test("an invalid provider, a foreign or unknown account alias, or an invalid mod
     assert.match(notice.content, /^Thread not created: /);
   }
   const texts = notices(workspace, "demo-channel").map(notice => notice.content);
-  assert.match(texts[0], /gemini/);
+  assert.match(texts[0], /llama/);
   assert.match(texts[1], /nobody/);
   assert.match(texts[2], /work/);
   assert.match(texts[3], /turbo/);
@@ -555,6 +555,71 @@ test("an owner /close posts the notice, archives the thread, stops its session a
   assert.equal(commandNotified(workspace, "/close"), false);
 });
 
+test("an owner /park stops the session without archiving, keeps it unarchived on auto-archive, resumes the same conversation, and refuses guests", async () => {
+  const workspace = commandWorkspace();
+  const before = await threeSessions(workspace);
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  writeClaudeTranscript(workspace, conversationId);
+
+  // Guest /park is refused and leaves the session running.
+  threadMessage(workspace, THREAD_ID, "guest-park", "/park", GUEST);
+  await waitFor(() => notices(workspace, THREAD_ID).length === 1, () => "the guest's /park refusal", 15000);
+  const [refusal] = notices(workspace, THREAD_ID);
+  assert.equal(refusal.authorization, ROOT_AUTH);
+  assert.match(refusal.content, /owner/i);
+  await settle(500);
+  assert.equal((await threadRow(workspace, THREAD_ID)).state, "live");
+  assert.ok(tmuxSessions(workspace)[THREAD_TMUX], "the guest's /park left the session running");
+
+  // Owner /park stops the session, preserves the conversation id, and does not archive.
+  threadMessage(workspace, THREAD_ID, "owner-park", "/park");
+  const parked = await threadRow(workspace, THREAD_ID, current => current.state === "stopped" && current.stop_reason === "operator");
+  assert.deepEqual([parked.state, parked.stop_reason, parked.close_reason, parked.provider_conversation_id],
+    ["stopped", "operator", null, conversationId]);
+  await waitFor(() => notices(workspace, THREAD_ID).length === 2, () => "the /park notice", 15000);
+  assert.deepEqual(notices(workspace, THREAD_ID)[1], {
+    authorization: ROOT_AUTH,
+    content: "Parked this thread; send a message here to resume.",
+  });
+  await waitFor(() => tmuxSessions(workspace)[THREAD_TMUX] === undefined, () => "the parked thread's tmux to stop", 15000);
+  assert.deepEqual((discord(workspace).threadPatches ?? []).filter(patch => "archived" in patch.body), []);
+  assertUntouched(workspace, before);
+  assert.equal(commandNotified(workspace, "/park"), false);
+
+  // Discord auto-archiving the parked thread is reverted: it stays unarchived until /close.
+  const threadMeta = userThread(THREAD_ID);
+  updateState(workspace.stateDir, state => {
+    (state.fixtures.discord.injectedThreads ||= []).push({
+      ...threadMeta, archived: true, event: "update", previous: { ...threadMeta, archived: false },
+    });
+  });
+  await waitFor(() => (discord(workspace).threadPatches ?? []).some(patch =>
+    patch.threadId === THREAD_ID && patch.body.archived === false), () => "the parked thread's unarchive", 15000);
+  assert.deepEqual([(await threadRow(workspace, THREAD_ID)).state, (await threadRow(workspace, THREAD_ID)).stop_reason],
+    ["stopped", "operator"]);
+
+  // Next owner message resumes the exact same conversation via --resume.
+  threadMessage(workspace, THREAD_ID, "resume-after-park", "picking this back up");
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the resumed launch", 15000);
+  await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.equal(resumeArg(launches(workspace, THREAD_ID)[1]), conversationId);
+  assert.equal((await threadRow(workspace, THREAD_ID)).provider_conversation_id, conversationId);
+
+  // /close still archives and closes the thread afterwards.
+  threadMessage(workspace, THREAD_ID, "close-after-park", "/close");
+  const closed = await threadRow(workspace, THREAD_ID, current => current.state === "closed");
+  assert.equal(closed.close_reason, "close-command");
+  assert.ok((discord(workspace).threadPatches ?? []).some(patch =>
+    patch.threadId === THREAD_ID && patch.body.archived === true));
+
+  // Owner /park on an already-closed thread keeps it closed (does not reopen to guests).
+  threadMessage(workspace, THREAD_ID, "park-on-closed", "/park");
+  await waitFor(() => notices(workspace, THREAD_ID).some(notice => /already|closed/i.test(notice.content)),
+    () => "the closed refusal notice", 15000);
+  const stillClosed = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([stillClosed.state, stillClosed.close_reason], ["closed", "close-command"]);
+});
+
 test("/compact, /pause and /unpause reach only that thread's Claude session and pane", async () => {
   const workspace = commandWorkspace();
   const before = await threeSessions(workspace);
@@ -919,4 +984,25 @@ test("/model in a thread lists its overrides and project settings, for a guest t
   await settle(500);
   assert.equal((await threadRow(workspace, CREATED_THREAD_ID)).state, "registered");
   assert.deepEqual(claude(workspace).invocations, []);
+});
+
+test("/config provider=… drops the thread's account, model and effort for the old provider instead of refusing them", async () => {
+  const workspace = commandWorkspace();
+  await supervised(workspace);
+  await liveThread(workspace, THREAD_ID);
+  const { spawnSync } = await import("node:child_process");
+  const set = spawnSync(PYTHON, ["-c", `import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=5)
+db.execute("UPDATE threads SET account = 'work', effort = 'max' WHERE thread_id = ?", (sys.argv[2],))
+db.commit()`, path.join(supervisorStateDir(workspace), "threads.sqlite3"), THREAD_ID], { encoding: "utf8" });
+  assert.equal(set.status, 0, set.stderr);
+
+  threadMessage(workspace, THREAD_ID, "config-provider", "/config provider=gemini");
+  await waitFor(() => notices(workspace, THREAD_ID).length === 1, () => `the warning: ${JSON.stringify(
+    notices(workspace, THREAD_ID))}`, 15000);
+
+  assert.equal(notices(workspace, THREAD_ID)[0].content, "Changing provider gemini · account default · effort default " +
+    "starts a fresh conversation in this thread. React ✅ to this message to apply it.");
+  const row = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([row.provider, row.account, row.effort], [null, "work", "max"]);
 });

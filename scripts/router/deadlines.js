@@ -33,4 +33,15 @@ function requestTimeoutMs(op, args = {}, fallback = DEFAULT_TIMEOUT_MS) {
   return fallback;
 }
 
-module.exports = { DEFAULT_TIMEOUT_MS, EXPORT_TIMEOUT_MS, THREAD_LIST_TIMEOUT_MS, MAX_TIMEOUT_MS, PAGE_BUDGET_MS, requestTimeoutMs };
+// Read a numeric millisecond environment setting with a fallback.
+// `allowZero`: when true, 0 is accepted (`value >= 0`); otherwise positive only (`value > 0`).
+function envMs(name, fallback, { env = process.env, allowZero = false } = {}) {
+  const raw = env[name];
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  if (allowZero ? value >= 0 : value > 0) return value;
+  return fallback;
+}
+
+module.exports = { DEFAULT_TIMEOUT_MS, EXPORT_TIMEOUT_MS, THREAD_LIST_TIMEOUT_MS, MAX_TIMEOUT_MS, PAGE_BUDGET_MS, envMs, requestTimeoutMs };

@@ -7,7 +7,14 @@ import path from "node:path";
 import { assertIsolatedPath, buildCommandDiagnostics } from "./diagnostics.js";
 import { fixtureLauncher, gitBashTool, hookShell, interpreterFor, PYTHON, withoutGitBashTmpWarning } from "./platform.js";
 import { readState, recordCommandInvocation, writeState } from "./state.js";
-import { createWorkspaceJob, registerTeardownCallback, workspaceOwnsPid } from "./teardown.js";
+import {
+  createWorkspaceJob,
+  registerTeardownCallback,
+  registerWorkspaceRoot,
+  workspaceLivePids,
+  workspaceOwnsPid,
+  writeTeardownLog,
+} from "./teardown.js";
 import { retireStateDir } from "./state.js";
 
 // Deadlines are upper bounds that a passing test never waits out, so they
@@ -480,9 +487,31 @@ function parseGenericLaunch(shellCommand) {
   return { cwd: unescapeSingleQuotes(match[1]), env, argv };
 }
 
+// A Gemini launch runs the real gemini-bridge.js, which drives the agy
+// named by CCDM_AGY_BIN (tests point it at support/fake-agy.cjs).
+function parseGeminiBridgeLaunch(shellCommand) {
+  const match = /^cd '([^']*)' && ([\\s\\S]+) node scripts\\/gemini-bridge\\.js$/.exec(shellCommand);
+  if (!match) {
+    throw new Error(\`unsupported tmux launch command: \${shellCommand}\`);
+  }
+  const env = {};
+  for (const envMatch of match[2].matchAll(/([A-Z_]+)=(?:'([^']*)'|([^\\s]+))/g)) {
+    env[envMatch[1]] = envMatch[2] ?? envMatch[3];
+  }
+  for (const name of ["CCDM_ROUTER_KEY_FILE", "CCDM_GEMINI_PROJECT", "CCDM_ROUTER_STATE_DIR", "CHANNEL_ID", "PROJECT_DIR"]) {
+    if (!env[name]) {
+      throw new Error(\`\${name} is required for Gemini bridge launch\`);
+    }
+  }
+  return { cwd: match[1], env, bridgeCommand: "node scripts/gemini-bridge.js" };
+}
+
 function parseTmuxLaunch(shellCommand) {
   if (shellCommand.endsWith(" node scripts/codex-bridge.js")) {
     return { kind: "codex-bridge", ...parseCodexBridgeLaunch(shellCommand) };
+  }
+  if (shellCommand.endsWith(" node scripts/gemini-bridge.js")) {
+    return { kind: "gemini-bridge", ...parseGeminiBridgeLaunch(shellCommand) };
   }
   // Every Claude launch still goes through the listener checks.
   if (!shellCommand.includes(" claude ")) {
@@ -552,8 +581,9 @@ function spawnRouterClaude(name, launch) {
 // A router Codex launch runs the real bridge, detached like a tmux pane
 // process, against the fake Codex app-server registered for its port.
 function spawnRouterBridge(launch) {
-  const logFile = fs.openSync(path.join(stateDir, \`codex-bridge-\${Date.now()}.log\`), "a");
-  const child = spawn(process.execPath, [path.join(launch.cwd, "scripts/codex-bridge.js"), ...(launch.bridgeArgs ?? []), workspaceMarker], {
+  const script = launch.kind === "gemini-bridge" ? "gemini-bridge" : "codex-bridge";
+  const logFile = fs.openSync(path.join(stateDir, \`\${script}-\${Date.now()}.log\`), "a");
+  const child = spawn(process.execPath, [path.join(launch.cwd, \`scripts/\${script}.js\`), ...(launch.bridgeArgs ?? []), workspaceMarker], {
     cwd: launch.cwd,
     detached: true,
     // A tmux fixture has no stdin to hold open, so this bridge gets NUL and stops
@@ -646,7 +676,28 @@ function runRouterClaudeHost() {
     });
     const logFile = path.join(stateDir, \`claude-channel-\${process.pid}.log\`);
     child.stderr.on("data", (chunk) => fs.appendFileSync(logFile, chunk));
-    const stop = () => { child.kill("SIGTERM"); process.exit(0); };
+    const conversationId = serverEnv.CCDM_THREAD_ID || serverEnv.CCDM_CLAUDE_CHANNEL_ID;
+    // \`fixtures.claude.pendingHooks\` lets a test fire a hook from \`--settings\`
+    // (such as UserPromptSubmit or a subagent Stop) on demand.
+    const pollHooks = setInterval(() => {
+      if (!conversationId) return;
+      if (!(readState().fixtures.claude.pendingHooks || []).some((item) => item.conversationId === conversationId)) return;
+      let matching = [];
+      updateState((state) => {
+        matching = [];
+        const pending = state.fixtures.claude.pendingHooks || [];
+        const keep = [];
+        for (const item of pending) {
+          if (item.conversationId === conversationId) matching.push(item);
+          else keep.push(item);
+        }
+        state.fixtures.claude.pendingHooks = keep;
+        return state;
+      });
+      for (const item of matching) void runHooks(item.event, item.fields || {});
+    }, 50);
+    pollHooks.unref();
+    const stop = () => { clearInterval(pollHooks); child.kill("SIGTERM"); process.exit(0); };
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
     child.on("exit", () => record("channelServerExits", { pid: child.pid }));
@@ -660,9 +711,11 @@ function runRouterClaudeHost() {
     async function runToolScript(steps, meta) {
       let lastId = "";
       const expand = (value) => typeof value === "string"
-        ? value.replace(/\\{\\{(chat_id|message_id|last_id)\\}\\}/g, (_, key) => key === "last_id" ? lastId : meta[key])
+        ? value.replace(/\\{\\{(chat_id|message_id|request_id|last_id)\\}\\}/g, (_, key) => key === "last_id" ? lastId : meta[key])
         : Array.isArray(value) ? value.map(expand) : value;
       for (const step of steps) {
+        if (step.whenSender && meta.sender !== step.whenSender) continue;
+        if (step.whenAgentKind && meta.agent_message !== step.whenAgentKind) continue;
         const input = Object.fromEntries(Object.entries(step.arguments || {}).map(([key, value]) => [key, expand(value)]));
         const result = await new Promise((done) => {
           toolCalls.set(call("tools/call", { name: step.name, arguments: input }), { name: step.name, done });
@@ -672,6 +725,25 @@ function runRouterClaudeHost() {
     }
     // One turn at a time: each notification's tool calls, then the Stop hook.
     let turns = runHooks("SessionStart", { source: "startup" });
+    let turnHeld = false;
+    const midTurnQueue = [];
+    const isHeld = () => Boolean(conversationId) && (readState().fixtures.claude.holdTurnsIn || []).includes(conversationId);
+    const consumeTurnRelease = () => {
+      if (!conversationId) return false;
+      if (!(readState().fixtures.claude.releaseTurns || []).includes(conversationId)) return false;
+      let released = false;
+      updateState((state) => {
+        const list = state.fixtures.claude.releaseTurns || [];
+        const index = list.indexOf(conversationId);
+        if (index >= 0) {
+          list.splice(index, 1);
+          state.fixtures.claude.releaseTurns = list;
+          released = true;
+        }
+        return state;
+      });
+      return released;
+    };
     let toolsListId = null;
     const initializeId = call("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "claude-fixture", version: "1" } });
     let buffer = "";
@@ -685,17 +757,39 @@ function runRouterClaudeHost() {
         if (!line.trim()) continue;
         const message = JSON.parse(line);
         if (message.id === initializeId) {
-          record("channelServers", { serverInfo: message.result.serverInfo, capabilities: message.result.capabilities });
+          record("channelServers", {
+            serverInfo: message.result.serverInfo,
+            capabilities: message.result.capabilities,
+            instructions: message.result.instructions,
+            role: serverEnv.CCDM_ROUTER_ROLE || (serverEnv.CCDM_THREAD_ID ? "thread" : "project"),
+            threadId: serverEnv.CCDM_THREAD_ID || null,
+          });
           write({ method: "notifications/initialized" });
           toolsListId = call("tools/list", {});
         } else if (message.id === toolsListId) {
           // Each server's tools, by the thread it serves (null for a channel).
-          record("toolLists", { threadId: serverEnv.CCDM_THREAD_ID || null,
-            tools: (message.result?.tools || []).map((tool) => tool.name) });
+          record("toolLists", {
+            role: serverEnv.CCDM_ROUTER_ROLE || (serverEnv.CCDM_THREAD_ID ? "thread" : "project"),
+            threadId: serverEnv.CCDM_THREAD_ID || null,
+            tools: (message.result?.tools || []).map((tool) => tool.name),
+            toolDefs: message.result?.tools || [],
+          });
         } else if (message.method === "notifications/claude/channel") {
           record("channelNotifications", message.params);
-          const { replyText, toolScript } = readState().fixtures.claude;
+          const claudeState = readState().fixtures.claude;
+          const { replyText } = claudeState;
           const { meta } = message.params;
+          const chatKey = conversationId || meta.chat_id;
+          const selectScript = (byChat, fallback) => (chatKey && byChat && Object.hasOwn(byChat, chatKey) ? byChat[chatKey] : fallback);
+          // A mid-turn notification while a turn is already held joins that
+          // running turn rather than queueing a second Stop after it.
+          if (turnHeld) {
+            const midScript = selectScript(claudeState.midTurnToolScriptsByConversation, claudeState.midTurnToolScript);
+            if (midScript) midTurnQueue.push({ steps: midScript, meta });
+            continue;
+          }
+          const toolScript = selectScript(claudeState.toolScriptsByConversation, claudeState.toolScript);
+          if (isHeld()) turnHeld = true;
           turns = turns.then(async () => {
             if (replyText) {
               await new Promise((done) => {
@@ -703,18 +797,35 @@ function runRouterClaudeHost() {
               });
             }
             if (toolScript) await runToolScript(toolScript, meta);
-            // \`fixtures.claude.holdTurnsIn\` keeps a thread's turns running until its id leaves the list.
+            // \`fixtures.claude.holdTurnsIn\` keeps a conversation's turns running until its id leaves the list
+            // or \`fixtures.claude.releaseTurns\` releases one held turn.
             // A held turn records its release and whether a second read still lists it, so a
             // release that came from a misread of the state shows in the test's failure text.
-            const held = () => (readState().fixtures.claude.holdTurnsIn || []).includes(serverEnv.CCDM_THREAD_ID);
-            if (held()) {
-              while (held()) {
+            if (isHeld()) {
+              turnHeld = true;
+              while (isHeld() && !consumeTurnRelease()) {
+                while (midTurnQueue.length > 0) {
+                  const item = midTurnQueue.shift();
+                  await runToolScript(item.steps, item.meta);
+                }
                 await new Promise((done) => setTimeout(done, 50));
               }
-              record("turnHolds", { threadId: serverEnv.CCDM_THREAD_ID, releasedAt: new Date().toISOString(),
-                stillListed: held() });
+              while (midTurnQueue.length > 0) {
+                const item = midTurnQueue.shift();
+                await runToolScript(item.steps, item.meta);
+              }
+              turnHeld = false;
+              record("turnHolds", { threadId: serverEnv.CCDM_THREAD_ID, conversationId, releasedAt: new Date().toISOString(),
+                stillListed: isHeld() });
+            } else {
+              turnHeld = false;
             }
-            await runHooks("Stop", { stop_hook_active: false, background_tasks: [], session_crons: [] });
+            // \`fixtures.claude.failTurnsIn\` ends a conversation's turns with StopFailure, as an API error does.
+            if (Boolean(conversationId) && (readState().fixtures.claude.failTurnsIn || []).includes(conversationId)) {
+              await runHooks("StopFailure", { error: "rate_limit" });
+            } else {
+              await runHooks("Stop", { stop_hook_active: false, background_tasks: [], session_crons: [] });
+            }
           });
         } else if (toolCalls.has(message.id)) {
           const pending = toolCalls.get(message.id);
@@ -1693,6 +1804,59 @@ async function terminateProcessGroup(pid, timeoutMs = 5000, { leaderExited = fal
   await waitForProcessGroupExit(pid, 1000);
 }
 
+async function terminateSinglePid(pid, timeoutMs = 5000) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + scaledTimeout(timeoutMs);
+  while (Date.now() < deadline && alive()) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (!alive()) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
+function terminateProcessGroupSync(pid, { leaderExited = false } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    if (!leaderExited) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Already gone.
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Group may already be gone.
+  }
+  if (!leaderExited) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Process may already be gone.
+    }
+  }
+}
+
 // A handle the harness holds needs no marker check while the process lives.
 // On Windows an exited child's PID can already belong to something else.
 async function stopHeldChild(child) {
@@ -1712,11 +1876,26 @@ async function stopHeldChild(child) {
   });
 }
 
+function stopHeldChildSync(child) {
+  const exited = child.exitCode !== null || child.signalCode !== null;
+  if (process.platform !== "win32") {
+    terminateProcessGroupSync(child.pid, { leaderExited: exited });
+    return;
+  }
+  if (exited || !Number.isInteger(child.pid)) return;
+  try {
+    child.kill();
+  } catch {
+    // Already gone.
+  }
+}
+
 // Node's os.homedir() reads USERPROFILE on Windows and os.tmpdir() reads TEMP/TMP;
 // Python reads USERPROFILE and tries TMPDIR before TEMP/TMP. SystemRoot, windir
 // and ComSpec come from the host because Windows programs fail to start without them.
-function workspaceEnv({ root, homeDir, tmpDir, stateDir, fixtureDir, platform = process.platform, hostEnv = process.env }) {
+function workspaceEnv({ root, homeDir, tmpDir, stateDir, discordStateDir, fixtureDir, platform = process.platform, hostEnv = process.env }) {
   const env = {
+    ...(discordStateDir ? { CCDM_TEST_DISCORD_STATE: discordStateDir } : {}),
     CCDM_TEST_STATE: stateDir,
     HOME: homeDir,
     NODE_OPTIONS: "",
@@ -1769,8 +1948,55 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
 
   // Registered before anything exists, so a throw below leaves nothing behind after cleanup().
   let tmpRoot;
+  let realTmpRoot = null;
   let stateDir;
   let workspaceJob;
+  const sweepWorkspaceProcessesAsync = async () => {
+    for (const row of workspaceLivePids(tmpRoot, realTmpRoot)) {
+      if (row.pgid === row.pid) {
+        await terminateProcessGroup(row.pid, 5000);
+      } else {
+        await terminateSinglePid(row.pid, 5000);
+      }
+    }
+  };
+  const teardownWorkspaceSync = () => {
+    if (tmpRoot === undefined) return;
+    workspaceJob?.terminateSync();
+    try {
+      const state = readState(stateDir);
+      for (const row of state.fixtures.processes ?? []) {
+        if (WIN && Number.isInteger(row?.pid) && !processGroupExists(row.pid)) continue;
+        if (row?.owned === true && row.ownerStateDir === stateDir && Number.isInteger(row.pid)
+            && workspaceOwnsPid(row.pid, tmpRoot)) {
+          terminateProcessGroupSync(row.pid);
+        }
+      }
+    } catch {
+      // Workspace removal should still proceed if fixture cleanup cannot read state.
+    }
+    if (!WIN) {
+      for (const row of workspaceLivePids(tmpRoot, realTmpRoot)) {
+        if (row.pgid === row.pid) {
+          terminateProcessGroupSync(row.pid);
+        } else {
+          try {
+            process.kill(row.pid, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    }
+    if (process.env.CCDM_E2E_KEEP_FAILED !== "1") {
+      retireStateDir(stateDir);
+      try {
+        fs.rmSync(tmpRoot, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Best-effort synchronous removal on process exit.
+      }
+    }
+  };
   registerTeardownCallback(async () => {
     if (tmpRoot === undefined) return;
     const stopping = workspaceJob?.stop();
@@ -1788,15 +2014,32 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
     } catch {
       // Workspace removal should still proceed if fixture cleanup cannot read state.
     }
+    if (!WIN) {
+      await sweepWorkspaceProcessesAsync();
+    }
     // With CCDM_E2E_KEEP_FAILED=1 the runner decides, once it knows the file's result.
     if (process.env.CCDM_E2E_KEEP_FAILED !== "1") {
       // From here a child that ends late has nowhere to record itself.
       retireStateDir(stateDir);
       await removeWorkspaceRoot(tmpRoot);
+      if (fs.existsSync(tmpRoot)) {
+        writeTeardownLog(`ccdm-e2e-teardown workspace still exists after cleanup: ${tmpRoot}\n`);
+      }
     }
-  });
+    if (!WIN) {
+      for (const survivor of workspaceLivePids(tmpRoot, realTmpRoot)) {
+        writeTeardownLog(`ccdm-e2e-teardown live process after cleanup: pid ${survivor.pid} (${tmpRoot})\n`);
+      }
+    }
+  }, teardownWorkspaceSync);
 
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccdm-e2e-"));
+  registerWorkspaceRoot(tmpRoot);
+  try {
+    realTmpRoot = fs.realpathSync(tmpRoot);
+  } catch {
+    realTmpRoot = null;
+  }
   // tests/run-e2e.mjs reads this line to remove workspaces a killed file left behind.
   process.stderr.write(`ccdm-e2e-workspace ${tmpRoot}\n`);
   stateDir = path.join(tmpRoot, "state");
@@ -1804,7 +2047,8 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
   const homeDir = path.join(tmpRoot, "home");
   const tmpDir = path.join(tmpRoot, "tmp");
   const fixtureDir = path.join(tmpRoot, "fixtures");
-  const env = workspaceEnv({ root, homeDir, tmpDir, stateDir, fixtureDir });
+  const discordStateDir = options.discordStateDir ?? null;
+  const env = workspaceEnv({ root, homeDir, tmpDir, stateDir, discordStateDir, fixtureDir });
   for (const dir of [repoDir, homeDir, tmpDir, stateDir, env.APPDATA, env.LOCALAPPDATA]) {
     if (dir) fs.mkdirSync(dir, { recursive: true });
   }
@@ -1820,6 +2064,7 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
   writeState(undefined, stateDir);
 
   const workspace = Object.freeze({
+    ...(discordStateDir ? { discordStateDir } : {}),
     env: Object.freeze(env),
     fixtureDir,
     homeDir,
@@ -1856,7 +2101,7 @@ function runProcess(workspace, command, args, options = {}) {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
-  registerTeardownCallback(() => stopHeldChild(child));
+  registerTeardownCallback(() => stopHeldChild(child), () => stopHeldChildSync(child));
   if (options.input) {
     child.stdin.end(options.input);
   } else {

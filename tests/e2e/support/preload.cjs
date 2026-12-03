@@ -4,6 +4,7 @@ const https = require("node:https");
 const net = require("node:net");
 const path = require("node:path");
 
+const { nextEventSeq, resolveBotUser, tokenFromAuthorization } = require("./fake-discord-bots.cjs");
 const { replaceStateFile, withStateLock } = require("./state-lock.cjs");
 
 const originalHttpRequest = http.request.bind(http);
@@ -31,7 +32,9 @@ if (process.env.CCDM_TEST_WALL_OFFSET_FILE) {
 }
 
 const stateDir = process.env.CCDM_TEST_STATE;
+const discordStateDir = process.env.CCDM_TEST_DISCORD_STATE || stateDir;
 const stateFile = stateDir ? path.join(stateDir, "state.json") : null;
+const discordStateFile = discordStateDir ? path.join(discordStateDir, "state.json") : null;
 
 function initialState() {
   return {
@@ -58,34 +61,49 @@ function initialState() {
   };
 }
 
-function readState() {
-  if (!stateFile || !fs.existsSync(stateFile)) return initialState();
-  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+function readStateFrom(file) {
+  if (!file || !fs.existsSync(file)) return initialState();
+  return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function writeState(state) {
-  if (!stateDir || !stateFile) return;
-  fs.mkdirSync(stateDir, { recursive: true });
-  const tmp = path.join(stateDir, `.state.${process.pid}.${Date.now()}.tmp`);
+function writeStateTo(dir, file, state) {
+  if (!dir || !file) return;
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.state.${process.pid}.${Date.now()}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  replaceStateFile(tmp, stateFile);
+  replaceStateFile(tmp, file);
+}
+
+function readState() {
+  return readStateFrom(discordStateFile);
+}
+
+function discordClockNowMs(state = null) {
+  const discord = (state ?? readState()).fixtures?.discord;
+  if (Number.isFinite(discord?.clockNowMs)) return discord.clockNowMs;
+  if (Number.isFinite(discord?.clockOffsetMs)) return Date.now() + discord.clockOffsetMs;
+  return Date.now();
 }
 
 function updateState(updater) {
-  withStateLock(stateDir, () => {
-    const state = readState();
+  withStateLock(discordStateDir, () => {
+    const state = readStateFrom(discordStateFile);
     state.fixtures ||= {};
     state.fixtures.discord ||= {};
     state.fixtures.network ||= { blocked: [] };
     updater(state);
-    writeState(state);
+    writeStateTo(discordStateDir, discordStateFile, state);
   });
 }
 
 function recordBlocked(kind, target) {
-  updateState((state) => {
+  withStateLock(stateDir, () => {
+    const state = readStateFrom(stateFile);
+    state.fixtures ||= {};
+    state.fixtures.network ||= { blocked: [] };
     state.fixtures.network.blocked ||= [];
     state.fixtures.network.blocked.push({ kind, target });
+    writeStateTo(stateDir, stateFile, state);
   });
 }
 
@@ -143,6 +161,12 @@ function channelOverwrites(discord, channelId) {
   return overwrites;
 }
 
+// `{ threadArchived }` for a channel the fake knows as a thread, else nothing.
+function threadArchivedAt(state, channelId) {
+  const thread = state.fixtures.discord.threads?.[channelId];
+  return thread ? { threadArchived: Boolean(thread.archived) } : {};
+}
+
 function takeRestFailure(method, url, init = {}) {
   const state = readState();
   const failures = state.fixtures?.discord?.restFailures;
@@ -174,22 +198,33 @@ function takeRestFailure(method, url, init = {}) {
   });
 }
 
-// Scripted rate limits: a rule `{ method, path, count, retryAfter, bucket, global }`
+// Scripted rate limits: a rule `{ method, path, authorization, count, retryAfter, bucket, global }`
 // answers matching requests with Discord's 429 shape until `count` runs out
 // (`count: null` never does). Unlike `restFailures`, any rule may match, so one
 // limited route leaves the others alone. Each 429 is recorded in `rateLimitHits`.
-function takeRateLimit(method, url) {
+function takeRateLimit(method, url, init = {}) {
+  const authorization = headerValue(init.headers, "Authorization");
   const rules = readState().fixtures?.discord?.rateLimits;
   if (!Array.isArray(rules) || rules.length === 0) return null;
   const matches = rule => (!rule.method || rule.method === method) && rule.path === url.pathname
+    && (!rule.authorization || rule.authorization === authorization)
     && (rule.count === null || rule.count > 0);
   let rule = null;
   updateState((state) => {
-    rule = (state.fixtures.discord.rateLimits ?? []).find(matches) ?? null;
-    if (!rule) return;
+    const candidate = (state.fixtures.discord.rateLimits ?? []).find(matches) ?? null;
+    if (!candidate) return;
+    if (candidate.skip > 0) {
+      candidate.skip -= 1;
+      return;
+    }
+    rule = candidate;
     if (rule.count !== null) rule.count -= 1;
     state.fixtures.discord.rateLimitHits ||= [];
-    state.fixtures.discord.rateLimitHits.push({ method, path: url.pathname });
+    state.fixtures.discord.rateLimitHits.push({
+      method,
+      path: url.pathname,
+      ...(rule.authorization ? { authorization } : {}),
+    });
   });
   if (!rule) return null;
   const retryAfter = rule.retryAfter ?? 1;
@@ -208,16 +243,87 @@ function takeRateLimit(method, url) {
 }
 
 // Discord knows a created message's author from the token that created it.
-function authorForToken(authorization) {
+function authorForToken(authorization, state = null) {
   try {
     const root = process.env.CCDM_REMINDER_PROJECT_ROOT;
     const registry = JSON.parse(fs.readFileSync(path.join(root, "registry.json"), "utf8"));
     const bot = (registry.pool ?? []).find(entry => `Bot ${entry.token}` === authorization);
     if (bot?.app_id) return String(bot.app_id);
-  } catch { /* Fall back to the single-bot fixture identity. */ }
+  } catch { /* Fall back to the fixture bot identity. */ }
+  const token = tokenFromAuthorization(authorization);
+  const current = state ?? readState();
+  if (token && current?.fixtures?.discord?.botUsers?.[token]?.id) {
+    return current.fixtures.discord.botUsers[token].id;
+  }
   // The Router's token is the fake gateway's bot user.
-  if (process.env.CCDM_ROUTER_STATE_DIR) return "fixture-bot-user-id";
+  if (process.env.CCDM_ROUTER_STATE_DIR) {
+    if (token && state) return resolveBotUser(state, token).id;
+    return "fixture-bot-user-id";
+  }
   return "app";
+}
+
+function normalizeReactionUserEntry(entry) {
+  if (typeof entry === "string") return { id: entry, bot: false };
+  if (entry && typeof entry === "object" && entry.id) {
+    return {
+      id: String(entry.id),
+      ...(entry.username ? { username: entry.username } : {}),
+      bot: Boolean(entry.bot),
+    };
+  }
+  return null;
+}
+
+function reactionUsersForMessage(state, channelId, messageId, emoji) {
+  const discord = state.fixtures?.discord ?? {};
+  const byId = new Map();
+  const recorded = discord.messageReactions?.[`${channelId}|${messageId}|${emoji}`] ?? [];
+  for (const entry of recorded) {
+    const normalized = normalizeReactionUserEntry(entry);
+    if (normalized) byId.set(normalized.id, normalized);
+  }
+  const seeded = discord.reactionUsers?.[`${messageId}|${emoji}`] ?? [];
+  for (const entry of seeded) {
+    const normalized = normalizeReactionUserEntry(entry);
+    if (normalized) byId.set(normalized.id, normalized);
+  }
+  return [...byId.values()];
+}
+
+function reactionsSummaryForMessage(state, channelId, messageId, viewerBotId = null) {
+  const discord = state.fixtures?.discord ?? {};
+  const emojis = new Set();
+  const msgPrefix = `${channelId}|${messageId}|`;
+  for (const key of Object.keys(discord.messageReactions ?? {})) {
+    if (key.startsWith(msgPrefix)) emojis.add(key.slice(msgPrefix.length));
+  }
+  const seedPrefix = `${messageId}|`;
+  for (const key of Object.keys(discord.reactionUsers ?? {})) {
+    if (key.startsWith(seedPrefix)) emojis.add(key.slice(seedPrefix.length));
+  }
+  const summary = [];
+  for (const emoji of emojis) {
+    const users = reactionUsersForMessage(state, channelId, messageId, emoji);
+    if (users.length === 0) continue;
+    summary.push({
+      count: users.length,
+      me: Boolean(viewerBotId && users.some(user => user.id === viewerBotId)),
+      emoji: { id: null, name: emoji },
+    });
+  }
+  return summary;
+}
+
+function mergeMessageReactions(existing, computed) {
+  const byName = new Map();
+  for (const item of existing ?? []) {
+    if (item?.emoji?.name) byName.set(item.emoji.name, item);
+  }
+  for (const item of computed ?? []) {
+    if (item?.emoji?.name) byName.set(item.emoji.name, item);
+  }
+  return [...byName.values()];
 }
 
 // Reminders the fake created, as a history read returns them: no nonce.
@@ -226,9 +332,66 @@ function createdReminders(state, channelId) {
   return (state.fixtures.discord.messages ?? [])
     .filter(message => !message.deleted && message.requestBody?.nonce && message.channelId === channelId)
     .map(message => ({ id: message.id, channel_id: message.channelId, content: message.content, type: 0,
-      attachments: [], author: { id: authorForToken(message.authorization), bot: true },
+      attachments: [], author: { id: message.authorId ?? authorForToken(message.authorization, state), bot: true },
       timestamp: message.timestamp }))
     .reverse();
+}
+
+// Bot messages the fake created (non-deleted, non-webhook), as a history read
+// returns them: newest first, no create-time nonce.
+function botMessagesForHistory(state, channelId, viewerBotId = null) {
+  if (state.fixtures?.discord?.includeSentInHistory === false) return [];
+  return (state.fixtures.discord.messages ?? [])
+    .filter(message => !message.deleted && !message.webhookId && message.channelId === channelId)
+    .map(message => {
+      const reactions = reactionsSummaryForMessage(state, channelId, message.id, viewerBotId);
+      return {
+        id: message.id,
+        channel_id: message.channelId,
+        content: message.editedContent ?? message.content,
+        type: 0,
+        attachments: [],
+        author: {
+          id: message.authorId ?? authorForToken(message.authorization, state),
+          ...(message.authorUsername ? { username: message.authorUsername } : {}),
+          bot: true,
+        },
+        timestamp: message.timestamp,
+        edited_timestamp: message.editedTimestamp != null ? new Date(message.editedTimestamp).toISOString() : null,
+        ...(reactions.length > 0 ? { reactions } : {}),
+      };
+    })
+    .reverse();
+}
+
+const DISCORD_EPOCH_MS = 1420070400000n;
+
+function decodeSnowflakeTimestampMs(cursor) {
+  if (typeof cursor !== "string" || !/^\d{15,22}$/.test(cursor)) return null;
+  const ms = Number((BigInt(cursor) >> 22n) + DISCORD_EPOCH_MS);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function resolveAfterIndex(list, after) {
+  if (after === "0") return list.length;
+  const exact = list.findIndex(message => message.id === after);
+  if (exact >= 0) return exact;
+  const snowflakeMs = decodeSnowflakeTimestampMs(after);
+  if (snowflakeMs === null) return -1;
+  const firstNotNewer = list.findIndex(message => {
+    const ts = Date.parse(message.timestamp);
+    return Number.isFinite(ts) && ts <= snowflakeMs;
+  });
+  return firstNotNewer < 0 ? list.length : firstNotNewer;
+}
+
+function sortNewestFirst(messages) {
+  return [...messages].sort((a, b) => {
+    const ta = Date.parse(a.timestamp);
+    const tb = Date.parse(b.timestamp);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+    return 0;
+  });
 }
 
 // Stateful per-channel history (newest first) with Discord's before/after
@@ -240,35 +403,56 @@ function routeChannelHistory(url, method, init) {
   const reactionMatch = /^\/api\/v10\/channels\/([^/]+)\/messages\/([^/]+)\/reactions\/([^/]+)$/.exec(url.pathname);
   const channelId = listMatch?.[1] ?? reactionMatch?.[1];
   const state = readState();
-  const seeded = state.fixtures?.discord?.history?.[channelId];
-  if (!Array.isArray(seeded)) return null;
-  // Created reminders join the seeded history in timestamp order.
-  const history = [...seeded];
-  for (const reminder of createdReminders(state, channelId).reverse()) {
-    const index = history.findIndex(message => Date.parse(message.timestamp) <= Date.parse(reminder.timestamp));
-    history.splice(index < 0 ? history.length : index, 0, reminder);
-  }
+  const authorization = headerValue(init.headers, "Authorization");
+  const viewerBotId = authorization ? authorForToken(authorization, state) : null;
   const json = (body, status = 200) => response(JSON.stringify(body), {
     headers: { "content-type": "application/json" }, status,
   });
-  const limit = Number(url.searchParams.get("limit") || "50");
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-    return json({ message: `Invalid limit: ${url.searchParams.get("limit")}` }, 400);
-  }
-  const authorization = headerValue(init.headers, "Authorization");
+
   if (reactionMatch) {
+    const limit = Number(url.searchParams.get("limit") || "50");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return json({ message: `Invalid limit: ${url.searchParams.get("limit")}` }, 400);
+    }
+    const messageId = reactionMatch[2];
     const emoji = decodeURIComponent(reactionMatch[3]);
     updateState((nextState) => {
       nextState.fixtures.discord.reactionFetches ||= [];
       nextState.fixtures.discord.reactionFetches.push({ authorization, channelId, emoji,
-        messageId: reactionMatch[2], limit });
+        messageId, limit });
     });
-    if (!history.some(message => message.id === reactionMatch[2])) return json({ message: "Unknown Message" }, 404);
-    const users = state.fixtures.discord.reactionUsers?.[`${reactionMatch[2]}|${emoji}`] ?? [];
-    return json(users.slice(0, limit).map(id => ({ id, bot: false })));
+    const known = channelMessage(state, messageId, viewerBotId)
+      ?? (state.fixtures?.discord?.restMessages ?? []).find(entry => entry.id === messageId &&
+        (!entry.channel_id || entry.channel_id === channelId));
+    if (!known || (known.channel_id && known.channel_id !== channelId)) {
+      return json({ message: "Unknown Message" }, 404);
+    }
+    const users = reactionUsersForMessage(state, channelId, messageId, emoji);
+    return json(users.slice(0, limit));
   }
+
+  const seeded = state.fixtures?.discord?.history?.[channelId];
+  if (!Array.isArray(seeded)) return null;
   const before = url.searchParams.get("before");
   const after = url.searchParams.get("after");
+  // Created reminders always join seeded history; with `after` pagination, all
+  // non-webhook bot posts also join so bot-posted Peer Channel messages work as cursors.
+  const history = [...seeded];
+  const seenIds = new Set(history.map(message => message.id));
+  const extraPosted = after
+    ? botMessagesForHistory(state, channelId, viewerBotId)
+    : createdReminders(state, channelId);
+  for (const posted of extraPosted.reverse()) {
+    if (seenIds.has(posted.id)) continue;
+    seenIds.add(posted.id);
+    const postedTs = Date.parse(posted.timestamp);
+    const index = history.findIndex(message => Date.parse(message.timestamp) <= postedTs);
+    history.splice(index < 0 ? history.length : index, 0, posted);
+  }
+  const limit = Number(url.searchParams.get("limit") || "50");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return json({ message: `Invalid limit: ${url.searchParams.get("limit")}` }, 400);
+  }
   if (before && after) return json({ message: "before and after are exclusive" }, 400);
   let page = history.slice(0, limit);
   if (before) {
@@ -276,7 +460,7 @@ function routeChannelHistory(url, method, init) {
     if (index < 0) return json({ message: "Unknown cursor" }, 400);
     page = history.slice(index + 1, index + 1 + limit);
   } else if (after) {
-    const index = after === "0" ? history.length : history.findIndex(message => message.id === after);
+    const index = resolveAfterIndex(history, after);
     if (index < 0) return json({ message: "Unknown cursor" }, 400);
     page = history.slice(Math.max(0, index - limit), index);
   }
@@ -297,23 +481,34 @@ function routeChannelHistory(url, method, init) {
 
 // A message the fake created, seeded in channel history, or injected, shaped
 // as Discord's GET returns it.
-function channelMessage(state, messageId) {
+function channelMessage(state, messageId, viewerBotId = null) {
   const discord = state.fixtures?.discord ?? {};
   const sent = (discord.messages ?? []).find(message => message.id === messageId && !message.deleted);
   if (sent) {
-    return { id: sent.id, channel_id: sent.channelId, content: sent.content,
+    const reactions = reactionsSummaryForMessage(state, sent.channelId, sent.id, viewerBotId);
+    return { id: sent.id, channel_id: sent.channelId, content: sent.editedContent ?? sent.content, type: 0,
+      ...(sent.timestamp ? { timestamp: sent.timestamp } : {}),
+      edited_timestamp: sent.editedTimestamp != null ? new Date(sent.editedTimestamp).toISOString() : null,
+      ...(reactions.length > 0 ? { reactions } : {}),
       ...(sent.webhookId ? { webhook_id: sent.webhookId } : {}),
       author: sent.webhookId ? { id: sent.webhookId, username: sent.username, bot: true }
-        : { id: authorForToken(sent.authorization), bot: true } };
+        : { id: sent.authorId ?? authorForToken(sent.authorization, state),
+            ...(sent.authorUsername ? { username: sent.authorUsername } : {}), bot: true } };
   }
   for (const [channelId, history] of Object.entries(discord.history ?? {})) {
     const seeded = Array.isArray(history) && history.find(message => message.id === messageId);
-    if (seeded) return { ...seeded, channel_id: channelId };
+    if (seeded) {
+      const reactions = mergeMessageReactions(seeded.reactions, reactionsSummaryForMessage(state, channelId, messageId, viewerBotId));
+      return { ...seeded, channel_id: channelId, ...(reactions.length > 0 ? { reactions } : {}) };
+    }
   }
   const injected = (discord.injectedMessages ?? []).find(message => message.id === messageId);
   if (!injected) return null;
+  const reactions = reactionsSummaryForMessage(state, injected.channelId, injected.id, viewerBotId);
   // Discord re-signs attachment URLs on every fetch: `refreshedUrl` stands in for that.
-  return { id: injected.id, channel_id: injected.channelId, content: injected.content,
+  return { id: injected.id, channel_id: injected.channelId, content: injected.content, type: injected.type ?? 0,
+    ...(injected.createdTimestamp != null ? { timestamp: new Date(injected.createdTimestamp).toISOString() } : {}),
+    ...(reactions.length > 0 ? { reactions } : {}),
     ...(injected.webhookId ? { webhook_id: injected.webhookId } : {}),
     author: { id: injected.author.id, username: injected.author.username, bot: Boolean(injected.author.bot) },
     attachments: (injected.attachments ?? []).map(attachment => ({ id: attachment.id, filename: attachment.name,
@@ -338,6 +533,9 @@ function routeWebhooks(url, method, init) {
   });
   const channelMatch = /^\/api\/v10\/channels\/([^/]+)\/webhooks$/.exec(url.pathname);
   if (channelMatch && method === "GET") {
+    if ((readState().fixtures?.discord?.missingChannels ?? []).includes(channelMatch[1])) {
+      return json({ code: 10003, message: "Unknown Channel" }, 404);
+    }
     const webhooks = (readState().fixtures?.discord?.webhooks ?? []).filter(webhook => webhook.channel_id === channelMatch[1]);
     return json(webhooks);
   }
@@ -420,8 +618,10 @@ function routeWebhooks(url, method, init) {
       return json({ code: 50035, message: "Invalid Form Body", errors: { username: problem, content: empty } }, 400);
     }
     let created;
+    let webhookTimestamp;
     updateState((state) => {
       state.fixtures.discord.messages ||= [];
+      webhookTimestamp = new Date(discordClockNowMs(state)).toISOString();
       created = {
         avatarUrl: parsedBody.avatar_url,
         channelId: url.searchParams.get("thread_id") ?? webhook.channel_id,
@@ -437,6 +637,7 @@ function routeWebhooks(url, method, init) {
     // A test can make Discord attribute the returned message to another webhook.
     const returnedWebhookId = readState().fixtures?.discord?.webhookExecuteReturnsWebhookId ?? webhook.id;
     return json({ id: created.id, channel_id: created.channelId, content: created.content, webhook_id: returnedWebhookId,
+      timestamp: webhookTimestamp,
       author: { id: returnedWebhookId, username: created.username, bot: true } });
   }
   return null;
@@ -456,7 +657,7 @@ function routeDiscordApi(url, init = {}) {
   const method = (init.method || "GET").toUpperCase();
   if (url.hostname === "discord.com") {
     recordRequest(method, url, init);
-    const limited = takeRateLimit(method, url);
+    const limited = takeRateLimit(method, url, init);
     if (limited) return limited;
     const failure = takeRestFailure(method, url, init);
     if (failure) return failure;
@@ -505,6 +706,11 @@ function routeDiscordApi(url, init = {}) {
         ...(before ? { before } : {}) });
     });
     const json = body => response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    // `missingChannels`: channels Discord no longer has.
+    if (archivedThreadsMatch && (readState().fixtures?.discord?.missingChannels ?? []).includes(archivedThreadsMatch[1])) {
+      return response(JSON.stringify({ code: 10003, message: "Unknown Channel" }),
+        { headers: { "content-type": "application/json" }, status: 404 });
+    }
     if (activeThreadsMatch) return json({ threads: threads.filter(thread => !thread.archived && (!thread.guildId || thread.guildId === activeThreadsMatch[1])).map(threadChannel), members: [] });
     const archived = threads.filter(thread => thread.archived && thread.type === 11 &&
       thread.parentId === archivedThreadsMatch[1] && (!before || Date.parse(thread.archiveTimestamp) < Date.parse(before)))
@@ -697,9 +903,29 @@ function routeDiscordApi(url, init = {}) {
     });
   }
 
-  // The bot's own user, as the root token's holder sees it.
+  // The bot's own user, as the token's holder sees it.
   if (url.hostname === "discord.com" && url.pathname === "/api/v10/users/@me" && method === "GET") {
-    return response(JSON.stringify({ id: "fixture-bot-user-id", username: "fixture-bot", bot: true }), {
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let botUser;
+    updateState((state) => {
+      botUser = resolveBotUser(state, token);
+    });
+    return response(JSON.stringify({ id: botUser.id, username: botUser.username, bot: true }), {
       headers: { "content-type": "application/json" },
     });
   }
@@ -714,14 +940,18 @@ function routeDiscordApi(url, init = {}) {
   if (url.hostname === "discord.com" && listMessagesMatch && method === "GET") {
     const limit = Number(url.searchParams.get("limit") || "20");
     const before = url.searchParams.get("before");
+    const after = url.searchParams.get("after");
     const state = readState();
+    const authorization = headerValue(init.headers, "Authorization");
+    const viewerBotId = authorization ? authorForToken(authorization, state) : null;
     updateState((nextState) => {
       nextState.fixtures.discord.fetches ||= [];
       nextState.fixtures.discord.fetches.push({
-        authorization: headerValue(init.headers, "Authorization"),
+        authorization,
         channelId: listMessagesMatch[1],
         limit,
         ...(before ? { before } : {}),
+        ...(after ? { after } : {}),
       });
     });
     if (!Number.isInteger(limit) || limit < 1) {
@@ -730,55 +960,172 @@ function routeDiscordApi(url, init = {}) {
         status: 400,
       });
     }
-    // Like Discord, created reminders stay in channel history, and a history
-    // read never returns the create-time nonce.
-    const sent = createdReminders(state, listMessagesMatch[1]);
-    const messages = [...sent, ...(state.fixtures?.discord?.restMessages ?? [])
-      .filter(message => !message.channel_id || message.channel_id === listMessagesMatch[1])];
-    const beforeIndex = before ? messages.findIndex((message) => message.id === before) : -1;
-    const page = beforeIndex >= 0 ? messages.slice(beforeIndex + 1) : messages;
-    return response(JSON.stringify(page.slice(0, limit)), {
+    if (before && after) {
+      return response(JSON.stringify({ message: "before and after are exclusive" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    // Like Discord, created reminders stay in channel history; when no
+    // `restMessages` are seeded (or `after` pagination is used), all non-webhook
+    // bot messages posted to the channel are returned too.
+    const restAll = (state.fixtures?.discord?.restMessages ?? [])
+      .filter(message => !message.channel_id || message.channel_id === listMessagesMatch[1]);
+    const sent = restAll.length === 0 || Boolean(after)
+      ? botMessagesForHistory(state, listMessagesMatch[1], viewerBotId)
+      : createdReminders(state, listMessagesMatch[1]);
+    const seenIds = new Set(sent.map(message => message.id));
+    const rest = restAll.filter(message => !seenIds.has(message.id));
+    const messages = after ? sortNewestFirst([...sent, ...rest]) : [...sent, ...rest];
+    let page;
+    if (after) {
+      const index = resolveAfterIndex(messages, after);
+      if (index < 0) {
+        return response(JSON.stringify({ message: "Unknown cursor" }), {
+          headers: { "content-type": "application/json" },
+          status: 400,
+        });
+      }
+      page = messages.slice(Math.max(0, index - limit), index);
+    } else {
+      const beforeIndex = before ? messages.findIndex((message) => message.id === before) : -1;
+      page = (beforeIndex >= 0 ? messages.slice(beforeIndex + 1) : messages).slice(0, limit);
+    }
+    return response(JSON.stringify(page), {
       headers: { "content-type": "application/json" },
     });
   }
 
   const createMessageMatch = /^\/api\/v10\/channels\/([^/]+)\/messages$/.exec(url.pathname);
   if (url.hostname === "discord.com" && createMessageMatch && method === "POST") {
-    const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
-    if (parsedBody.enforce_nonce && (!parsedBody.nonce || typeof parsedBody.nonce !== "string")) {
-      return response(JSON.stringify({ message: "nonce required" }), { status: 400 });
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let parsedBody;
+    try {
+      parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    } catch {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "invalid JSON body" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "body must be an object" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    if (parsedBody.content !== undefined && typeof parsedBody.content !== "string") {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: "content must be a string" });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    const hasEmbeds = Array.isArray(parsedBody.embeds) && parsedBody.embeds.length > 0;
+    const rawContent = parsedBody.content ?? "";
+    const trimmedContent = rawContent.trim();
+    const contentLength = [...rawContent].length;
+    if ((!trimmedContent && !hasEmbeds) || contentLength > 2000) {
+      const reason = contentLength > 2000 ? "Must be 2000 or fewer in length." : "Cannot send an empty message";
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason });
+      });
+      return response(JSON.stringify({ code: 50035, message: "Invalid Form Body", errors: { content: reason } }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
+    if (parsedBody.enforce_nonce && (!parsedBody.nonce || typeof parsedBody.nonce !== "string" || parsedBody.nonce.length > 25)) {
+      const reason = !parsedBody.nonce || typeof parsedBody.nonce !== "string"
+        ? "nonce required"
+        : "nonce exceeds 25 characters";
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason });
+      });
+      return response(JSON.stringify({ message: reason }), { status: 400 });
     }
     let created;
+    let botUser;
     let crashAfterAccept = false;
     let crashAfterResponseParsed = false;
     updateState((state) => {
       state.fixtures.discord.messages ||= [];
       state.fixtures.discord.reminderRequests ||= [];
       if (parsedBody.content === "👀") state.fixtures.discord.reminderRequests.push({ method: "POST" });
+      const resolvedId = authorForToken(authorization, state);
+      botUser = state.fixtures.discord.botUsers?.[token]
+        ?? (resolvedId === "app" && process.env.CCDM_REMINDER_PROJECT_ROOT && !process.env.CCDM_ROUTER_STATE_DIR
+          ? { id: "app", username: "app", bot: true }
+          : resolveBotUser(state, token));
       // Like Discord, enforce_nonce returns the same author's earlier message
       // only within a few minutes of its creation; afterwards it creates anew.
-      const now = Date.parse(process.env.CCDM_REMINDER_CLOCK_FILE
-        ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim() : new Date().toISOString());
+      const now = process.env.CCDM_REMINDER_CLOCK_FILE
+        ? Date.parse(fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim())
+        : discordClockNowMs(state);
       created = parsedBody.enforce_nonce && state.fixtures.discord.messages.find(entry =>
         entry.channelId === createMessageMatch[1] && entry.requestBody?.nonce === parsedBody.nonce &&
-        entry.authorization === headerValue(init.headers, "Authorization") &&
+        entry.authorization === authorization &&
+        now - Date.parse(entry.timestamp) >= 0 &&
         now - Date.parse(entry.timestamp) <= 3 * 60000);
       if (created) return;
+      const messageTimestamp = process.env.CCDM_REMINDER_CLOCK_FILE
+        ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim()
+        : new Date(discordClockNowMs(state)).toISOString();
       created = {
-        authorization: headerValue(init.headers, "Authorization"),
+        authorId: botUser.id,
+        authorUsername: botUser.username,
+        authorization,
         channelId: createMessageMatch[1],
-        content: parsedBody.content ?? "",
+        content: trimmedContent,
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
         messageReference: parsedBody.message_reference,
+        timestamp: messageTimestamp,
         ...(parsedBody.allowed_mentions ? { allowedMentions: parsedBody.allowed_mentions } : {}),
-        ...(parsedBody.enforce_nonce ? {
-          requestBody: parsedBody,
-          timestamp: process.env.CCDM_REMINDER_CLOCK_FILE
-            ? fs.readFileSync(process.env.CCDM_REMINDER_CLOCK_FILE, "utf8").trim()
-            : new Date().toISOString(),
-        } : {}),
+        ...(parsedBody.enforce_nonce ? { requestBody: parsedBody } : {}),
       };
       state.fixtures.discord.messages.push(created);
+      // Bot posts cross to other connected gateway clients (never back to the poster).
+      (state.fixtures.discord.gatewayBotMessages ||= []).push({
+        seq: nextEventSeq(state),
+        id: created.id,
+        channelId: created.channelId,
+        content: created.content,
+        type: 0,
+        excludeUserId: botUser.id,
+        deliveredTo: [],
+        author: { id: botUser.id, username: botUser.username, bot: true },
+        attachments: [],
+        createdTimestamp: created.timestamp ? Date.parse(created.timestamp) : Date.now(),
+        ...(created.messageReference?.message_id ? { replyTo: created.messageReference.message_id } : {}),
+      });
       // Like Discord, a message posted into an archived, unlocked thread unarchives it.
       const thread = state.fixtures.discord.threads?.[createMessageMatch[1]];
       if (thread?.archived && !thread.locked) {
@@ -786,7 +1133,7 @@ function routeDiscordApi(url, init = {}) {
         const updated = { ...current, archived: false };
         state.fixtures.discord.threads[thread.id] = updated;
         (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous: current,
-          delivered: false });
+          delivered: false, deliveredTo: [], seq: nextEventSeq(state) });
       }
       if (parsedBody.content === "👀" && state.fixtures.discord.crashAfterReminderAccept) {
         crashAfterAccept = true;
@@ -798,19 +1145,32 @@ function routeDiscordApi(url, init = {}) {
       }
     });
     if (crashAfterAccept) process.exit(86);
-    // Discord accepted the reminder, then the gateway failed the response.
+    // Discord accepted the message, then the gateway failed the response.
+    // Rules without `path` keep the original reminder-only (`👀`) matching;
+    // rules with `path` (and optional `authorization`) match that route.
     let acceptedFailure = null;
-    if (parsedBody.content === "👀") {
-      updateState((state) => {
-        acceptedFailure = state.fixtures.discord.restAcceptedFailures?.shift() ?? null;
+    updateState((state) => {
+      const list = state.fixtures.discord.restAcceptedFailures;
+      if (!Array.isArray(list) || list.length === 0) return;
+      const idx = list.findIndex((rule) => {
+        if (rule.authorization && rule.authorization !== authorization) return false;
+        if (rule.path) return rule.path === url.pathname;
+        return parsedBody.content === "👀";
       });
-    }
+      if (idx >= 0) acceptedFailure = list.splice(idx, 1)[0];
+    });
     if (acceptedFailure) {
       return response(JSON.stringify({ message: `status ${acceptedFailure.status}` }), {
         headers: { "content-type": "application/json" }, status: acceptedFailure.status,
       });
     }
-    const sentResponse = response(JSON.stringify({ id: created.id, content: created.content, timestamp: created.timestamp }), {
+    const sentResponse = response(JSON.stringify({
+      id: created.id,
+      channel_id: created.channelId,
+      content: created.content,
+      author: { id: botUser.id, username: botUser.username, bot: true },
+      timestamp: created.timestamp,
+    }), {
       headers: { "content-type": "application/json" },
     });
     if (crashAfterResponseParsed) {
@@ -830,8 +1190,10 @@ function routeDiscordApi(url, init = {}) {
     updateState((state) => {
       state.fixtures.discord.deletes ||= [];
       state.fixtures.discord.reminderRequests ||= [];
+      // `threadArchived`: whether the message's thread was archived when the delete arrived.
       state.fixtures.discord.deletes.push({ authorization: headerValue(init.headers, "Authorization"),
-        channelId: getMessageMatch[1], messageId: getMessageMatch[2] });
+        channelId: getMessageMatch[1], messageId: getMessageMatch[2],
+        threadArchived: Boolean(state.fixtures.discord.threads?.[getMessageMatch[1]]?.archived) });
       state.fixtures.discord.reminderRequests.push({ method: "DELETE", messageId: getMessageMatch[2] });
       const message = state.fixtures.discord.messages?.find(entry => entry.id === getMessageMatch[2]);
       exists = Boolean(message && !message.deleted);
@@ -856,7 +1218,10 @@ function routeDiscordApi(url, init = {}) {
       });
     });
     // Messages the fake knows the channel of: sent through it, seeded, or injected.
-    const known = channelMessage(state, getMessageMatch[2]);
+    const viewerBotId = headerValue(init.headers, "Authorization")
+      ? authorForToken(headerValue(init.headers, "Authorization"), state)
+      : null;
+    const known = channelMessage(state, getMessageMatch[2], viewerBotId);
     if (known) {
       return response(JSON.stringify(known.channel_id === getMessageMatch[1] ? known : { code: 10008, message: "Unknown Message" }), {
         headers: { "content-type": "application/json" },
@@ -879,6 +1244,14 @@ function routeDiscordApi(url, init = {}) {
   const editMessageMatch = /^\/api\/v10\/channels\/([^/]+)\/messages\/([^/]+)$/.exec(url.pathname);
   if (url.hostname === "discord.com" && editMessageMatch && method === "PATCH") {
     const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    // A message the fake sent and then deleted is gone, as in Discord.
+    const gone = readState().fixtures.discord.messages?.some(message => message.id === editMessageMatch[2] && message.deleted);
+    if (gone) {
+      return response(JSON.stringify({ code: 10008, message: "Unknown Message" }), {
+        headers: { "content-type": "application/json" },
+        status: 404,
+      });
+    }
     updateState((state) => {
       state.fixtures.discord.edits ||= [];
       state.fixtures.discord.edits.push({
@@ -887,6 +1260,32 @@ function routeDiscordApi(url, init = {}) {
         content: parsedBody.content ?? "",
         messageId: editMessageMatch[2],
       });
+      // A message the fake sent now reads (GET) with its edited content. The
+      // recorded POST keeps the content it was sent with.
+      const sent = state.fixtures.discord.messages?.find(message => message.id === editMessageMatch[2] && !message.deleted);
+      if (sent && sent.channelId === editMessageMatch[1] && parsedBody.content !== undefined) {
+        const previousContent = sent.editedContent ?? sent.content;
+        sent.editedContent = parsedBody.content;
+        sent.editedTimestamp = Date.now();
+        const editToken = tokenFromAuthorization(headerValue(init.headers, "Authorization"));
+        const editor = editToken ? resolveBotUser(state, editToken) : null;
+        if (editor) {
+          (state.fixtures.discord.gatewayBotMessageUpdates ||= []).push({
+            seq: nextEventSeq(state),
+            id: sent.id,
+            channelId: sent.channelId,
+            oldContent: previousContent,
+            content: parsedBody.content,
+            type: 0,
+            excludeUserId: editor.id,
+            deliveredTo: [],
+            author: { id: sent.authorId ?? editor.id, username: sent.authorUsername ?? editor.username, bot: true },
+            attachments: [],
+            createdTimestamp: sent.timestamp ? Date.parse(sent.timestamp) : Date.now(),
+            editedTimestamp: sent.editedTimestamp,
+          });
+        }
+      }
     });
     return response(JSON.stringify({ id: editMessageMatch[2], content: parsedBody.content ?? "" }), {
       headers: { "content-type": "application/json" },
@@ -895,26 +1294,112 @@ function routeDiscordApi(url, init = {}) {
 
   const reactionMatch = /^\/api\/v10\/channels\/([^/]+)\/messages\/([^/]+)\/reactions\/([^/]+)\/@me$/.exec(url.pathname);
   if (url.hostname === "discord.com" && reactionMatch && method === "PUT") {
+    const authorization = headerValue(init.headers, "Authorization");
+    const token = tokenFromAuthorization(authorization);
+    if (!token) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "missing or invalid Authorization",
+        });
+      });
+      return response(JSON.stringify({ code: 0, message: "401: Unauthorized" }), {
+        headers: { "content-type": "application/json" },
+        status: 401,
+      });
+    }
+    let decodedEmoji;
+    try {
+      decodedEmoji = decodeURIComponent(reactionMatch[3]);
+    } catch {
+      decodedEmoji = "";
+    }
+    if (!decodedEmoji || !decodedEmoji.trim()) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({
+          method,
+          url: url.href,
+          reason: "invalid emoji",
+        });
+      });
+      return response(JSON.stringify({ code: 10014, message: "Unknown Emoji" }), {
+        headers: { "content-type": "application/json" },
+        status: 400,
+      });
+    }
     updateState((state) => {
       state.fixtures.discord.reactions ||= [];
       state.fixtures.discord.reactions.push({
-        authorization: headerValue(init.headers, "Authorization"),
+        authorization,
         channelId: reactionMatch[1],
         emoji: reactionMatch[3],
         messageId: reactionMatch[2],
+        // In a known thread: whether it was archived when the reaction arrived.
+        ...threadArchivedAt(state, reactionMatch[1]),
+      });
+      const resolvedId = authorForToken(authorization, state);
+      const botUser = state.fixtures.discord.botUsers?.[token]
+        ?? (resolvedId === "app" && process.env.CCDM_REMINDER_PROJECT_ROOT && !process.env.CCDM_ROUTER_STATE_DIR
+          ? { id: "app", username: "app", bot: true }
+          : resolveBotUser(state, token));
+      state.fixtures.discord.messageReactions ||= {};
+      const reactionKey = `${reactionMatch[1]}|${reactionMatch[2]}|${decodedEmoji}`;
+      const existingUsers = state.fixtures.discord.messageReactions[reactionKey] ?? [];
+      if (!existingUsers.some(entry => entry.id === botUser.id)) {
+        existingUsers.push({ id: botUser.id, username: botUser.username, bot: true });
+        state.fixtures.discord.messageReactions[reactionKey] = existingUsers;
+      }
+      const targetMessage = channelMessage(state, reactionMatch[2], botUser.id);
+      // Bot reactions cross to other connected gateway clients (never back to the reactor).
+      (state.fixtures.discord.gatewayBotReactions ||= []).push({
+        seq: nextEventSeq(state),
+        id: `bot-reaction-${state.fixtures.discord.reactions.length}`,
+        channelId: reactionMatch[1],
+        messageId: reactionMatch[2],
+        emoji: decodedEmoji,
+        excludeUserId: botUser.id,
+        deliveredTo: [],
+        user: { id: botUser.id, username: botUser.username, bot: true, partial: false },
+        message: targetMessage ? {
+          author: targetMessage.author,
+          content: targetMessage.content ?? "",
+          partial: false,
+          ...(targetMessage.webhook_id ? { webhookId: targetMessage.webhook_id } : {}),
+        } : {
+          author: { id: botUser.id, username: botUser.username, bot: true },
+          content: "",
+          partial: false,
+        },
       });
     });
     return response("", { status: 204 });
   }
   if (url.hostname === "discord.com" && reactionMatch && method === "DELETE") {
+    const authorization = headerValue(init.headers, "Authorization");
+    let decodedEmoji;
+    try {
+      decodedEmoji = decodeURIComponent(reactionMatch[3]);
+    } catch {
+      decodedEmoji = reactionMatch[3];
+    }
     updateState((state) => {
       state.fixtures.discord.reactionDeletes ||= [];
       state.fixtures.discord.reactionDeletes.push({
-        authorization: headerValue(init.headers, "Authorization"),
+        authorization,
         channelId: reactionMatch[1],
         emoji: reactionMatch[3],
         messageId: reactionMatch[2],
+        ...threadArchivedAt(state, reactionMatch[1]),
       });
+      const reactionKey = `${reactionMatch[1]}|${reactionMatch[2]}|${decodedEmoji}`;
+      const list = state.fixtures.discord.messageReactions?.[reactionKey];
+      if (Array.isArray(list) && authorization) {
+        const removerId = authorForToken(authorization, state);
+        state.fixtures.discord.messageReactions[reactionKey] = list.filter(entry => entry.id !== removerId);
+      }
     });
     return response("", { status: 204 });
   }
@@ -990,11 +1475,12 @@ function routeDiscordApi(url, init = {}) {
       state.fixtures.discord.threadCreates ||= [];
       const threadId = messageId ?? String(1600000000000000000n + BigInt(state.fixtures.discord.threadCreates.length + 1));
       thread = { id: threadId, type: messageId ? 11 : (body.type ?? 11), parentId: channelId, parentType: 0,
-        name: body.name, ownerId: authorForToken(authorization), archived: false,
+        name: body.name, ownerId: authorForToken(authorization, state), archived: false,
         autoArchiveDuration: body.auto_archive_duration ?? 4320 };
       state.fixtures.discord.threadCreates.push({ authorization, body, channelId, messageId, threadId });
       (state.fixtures.discord.threads ||= {})[threadId] = thread;
-      (state.fixtures.discord.injectedThreads ||= []).push({ delivered: false, newlyCreated: true, ...thread });
+      (state.fixtures.discord.injectedThreads ||= []).push({ delivered: false, deliveredTo: [],
+        seq: nextEventSeq(state), newlyCreated: true, ...thread });
     });
     return response(JSON.stringify(threadChannel(thread)), {
       headers: { "content-type": "application/json" }, status: 201,
@@ -1035,13 +1521,14 @@ function routeDiscordApi(url, init = {}) {
         const now = Date.now();
         updated.archiveTimestamp = new Date(now).toISOString();
         (state.fixtures.discord.auditLogEntries ||= []).unshift({
-          id: String((BigInt(now) - 1420070400000n) << 22n), user_id: authorForToken(authorization),
+          id: String((BigInt(now) - 1420070400000n) << 22n), user_id: authorForToken(authorization, state),
           target_id: previous.id, action_type: 111,
           changes: [{ key: "archived", old_value: Boolean(previous.archived), new_value: body.archived }],
         });
       }
       state.fixtures.discord.threads[previous.id] = updated;
-      (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous, delivered: false });
+      (state.fixtures.discord.injectedThreads ||= []).push({ ...updated, event: "update", previous,
+        delivered: false, deliveredTo: [], seq: nextEventSeq(state) });
     });
     return response(JSON.stringify(status === 200 ? threadChannel(updated) :
       { code: denied ? 50013 : 10003, message: denied ? "Missing Permissions" : "Unknown Channel" }), {
@@ -1110,7 +1597,11 @@ async function guardedFetch(input, init = {}) {
     const cause = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
     throw Object.assign(new TypeError("fetch failed"), { cause });
   }
-  const routed = routeDiscordApi(url, init) ?? routeDiscordCdn(url, init);
+  const discordRouted = routeDiscordApi(url, init);
+  if (discordRouted && !discordRouted.headers.has("date")) {
+    discordRouted.headers.set("date", new Date(discordClockNowMs()).toUTCString());
+  }
+  const routed = discordRouted ?? routeDiscordCdn(url, init);
   if (routed) {
     if ((init.method || "GET").toUpperCase() === "POST" &&
         /^\/api\/v10\/channels\/[^/]+\/messages$/.test(url.pathname) &&
@@ -1129,6 +1620,12 @@ async function guardedFetch(input, init = {}) {
       updateState(state => { state.fixtures.discord.responsePending = true; });
       await new Promise(resolve => setTimeout(resolve, delay));
       updateState(state => { state.fixtures.discord.responsePending = false; });
+    }
+    // A slow message delete (`restDeleteDelayMs`), answered after the delay.
+    const deleteDelay = readState().fixtures?.discord?.restDeleteDelayMs || 0;
+    if (deleteDelay && (init.method || "GET").toUpperCase() === "DELETE" &&
+        /^\/api\/v10\/channels\/[^/]+\/messages\/[^/]+$/.test(url.pathname)) {
+      await new Promise(resolve => setTimeout(resolve, deleteDelay));
     }
     // Real Discord's round trip for one page of channel history.
     const pageDelay = readState().fixtures?.discord?.historyPageDelayMs || 0;

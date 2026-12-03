@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post a text-only Claude and Codex Usage Report to one Discord channel."""
+"""Post a text-only Claude, Codex and Antigravity Usage Report to one Discord channel."""
 
 import argparse
 import contextlib
@@ -13,6 +13,7 @@ import stat
 import queue
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -367,12 +368,37 @@ def claude_home_services(config_dir):
     return [claude_credentials.credential_file(config_dir)]
 
 
-def discover_claude_accounts():
+def _claude_account_aliases(registry):
+    """Map each ``claude_accounts`` home (resolved) to its first alias."""
+    accounts = registry.get("claude_accounts") if isinstance(registry, dict) else None
+    aliases = {}
+    if not isinstance(accounts, dict):
+        return aliases
+    for alias, raw_home in accounts.items():
+        if not isinstance(alias, str) or not alias.strip() or not isinstance(raw_home, str) or not raw_home.strip():
+            continue
+        try:
+            home = Path(raw_home).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        aliases.setdefault(home, alias)
+    return aliases
+
+
+def _claude_home_label(aliases, config_dir, fallback):
+    try:
+        return aliases.get(config_dir.resolve(), fallback)
+    except (OSError, RuntimeError, ValueError):
+        return fallback
+
+
+def discover_claude_accounts(registry=None):
     """Return each Claude login as ``(services, label, dir_hint, email)``.
 
-    The first entry is always the default ``~/.claude`` home, labelled
-    ``claude-p``; every other OAuth home ``~/.claude-<name>`` is labelled
-    ``claude-<name>``. ``services`` lists every Keychain item that can hold
+    The first entry is always the default ``~/.claude`` home; every other
+    OAuth home ``~/.claude-<name>`` follows. Each is labelled by the
+    registry's ``claude_accounts`` alias for that home, else ``claude`` for
+    the default home and ``claude-<name>`` for the others. ``services`` lists every Keychain item that can hold
     that home's login, and ``email`` is the account the home is logged in to
     (``None`` when unknown); callers read them with ``_read_oauth_credentials``
     and keep only a credential whose profile matches ``email``.
@@ -382,8 +408,10 @@ def discover_claude_accounts():
     candidate for every home whose account is known and never trusted blindly.
     """
     home = Path.home()
+    aliases = _claude_account_aliases(registry)
     default_email = claude_account_email(claude_oauth_account(home / ".claude" / ".claude.json"))
-    accounts = [(claude_home_services(home / ".claude"), "claude-p", "~/.claude", default_email)]
+    default_label = _claude_home_label(aliases, home / ".claude", "claude")
+    accounts = [(claude_home_services(home / ".claude"), default_label, "~/.claude", default_email)]
     try:
         config_dirs = sorted(home.glob(".claude-*"))
     except (OSError, RuntimeError, ValueError):
@@ -402,7 +430,8 @@ def discover_claude_accounts():
         services = claude_home_services(config_dir)
         if email and claude_credentials.uses_keychain():
             services.append(PLAIN_CLAUDE_SERVICE)
-        accounts.append((services, config_dir.name.lstrip("."), f"~/{config_dir.name}", email))
+        label = _claude_home_label(aliases, config_dir, config_dir.name.lstrip("."))
+        accounts.append((services, label, f"~/{config_dir.name}", email))
     return accounts
 
 
@@ -605,8 +634,10 @@ def load_registry(path):
     return registry
 
 
-def load_registry_data(path):
+def load_registry_data(path, require_token=True):
     registry = load_registry(path)
+    if not require_token:
+        return registry, None
     state_dir = Path(os.environ.get("ROOT_DISCORD_STATE_DIR") or "~/.claude/channels/discord").expanduser()
     try:
         lines = (state_dir / ".env").read_text().splitlines()
@@ -805,7 +836,195 @@ def _codex_reset_credit_deadline(reset_credits, now=None):
     return deadline.isoformat() if deadline else None
 
 
-def format_codex_rate_limits(rate_limits, label, reset_credits=None, source_ts=None, now=None):
+CODEX_CREDIT_BALANCE_MAX_LENGTH = 40
+# Used credits are summed over these trailing windows of the poster's history.
+CODEX_CREDIT_USAGE_WINDOWS = (("24h", timedelta(hours=24)), ("7d", timedelta(days=7)))
+# A window's baseline is the last stored balance at or before its start, and
+# must be no older than this; otherwise history cannot cover the window.
+CODEX_CREDIT_BASELINE_MAX_AGE = timedelta(hours=6)
+CODEX_CREDIT_ACCOUNT_KEY_PATTERN = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _codex_credit_account_key(account_id):
+    """Return a short salted hash of the app-server ``accountId``, or ``None``.
+
+    Only this hash is kept, so credit history can tell accounts apart (a home
+    that switches ChatGPT accounts, or a label that moves) without storing the
+    identifier itself.
+    """
+    if not isinstance(account_id, str) or not account_id.strip():
+        return None
+    return hashlib.sha256(f"ccdm-credits:{account_id}".encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_codex_credit_balance(value):
+    """Return a finite, non-negative credit balance from a decimal string, or ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    if not text or len(text) > CODEX_CREDIT_BALANCE_MAX_LENGTH:
+        return None
+    try:
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or amount < 0:
+        return None
+    # abs() turns "-0" into 0 so it never renders as "-0".
+    balance = float(abs(amount))
+    return balance if math.isfinite(balance) else None
+
+
+def _codex_credits(rate_limits):
+    """Return ``{"unlimited": True}``, ``{"balance": float}``, or ``None`` to show nothing."""
+    credits = rate_limits.get("credits") if isinstance(rate_limits, dict) else None
+    if not isinstance(credits, dict):
+        return None
+    if credits.get("unlimited") is True:
+        return {"unlimited": True}
+    balance = _parse_codex_credit_balance(credits.get("balance"))
+    if balance is None or (credits.get("hasCredits") is not True and balance <= 0):
+        return None
+    return {"balance": balance}
+
+
+def _fmt_credits(value):
+    """Format a credit amount with thousands separators and no false precision."""
+    if value >= 100:
+        return f"{value:,.0f}"
+    text = f"{value:,.1f}" if value >= 10 else f"{value:,.2f}"
+    return text.rstrip("0").rstrip(".")
+
+
+def _codex_credit_marker(rate_limits, credits):
+    """Return a short spend-state marker, or ``None`` when ordinary usage applies."""
+    if rate_limits.get("spendControlReached") is True:
+        return "spend limit reached"
+    reached = rate_limits.get("rateLimitReachedType")
+    if isinstance(reached, str) and reached.endswith("credits_depleted"):
+        return "credits depleted"
+    weekly = _codex_weekly_limit(rate_limits)
+    used = _safe_percentage(weekly.get("usedPercent", weekly.get("used_percent"))) if isinstance(weekly, dict) else None
+    limit_reached = reached == "rate_limit_reached" or (used is not None and used >= 100)
+    has_balance = credits.get("unlimited") is True or credits.get("balance", 0) > 0
+    return "running on credits" if limit_reached and has_balance else None
+
+
+def format_codex_credits(rate_limits, credits_used=None):
+    """Return the Codex credits line, or ``None`` when the account reports none.
+
+    ``credits_used`` maps a window label (``24h``/``7d``) to the credits used
+    in that window; a window history cannot cover yet is ``None`` and omitted.
+    """
+    credits = _codex_credits(rate_limits)
+    if credits is None:
+        return None
+    if credits.get("unlimited"):
+        line = "Credits: **unlimited**"
+    else:
+        line = f"Credits: **{_fmt_credits(credits['balance'])}** left"
+        used = [
+            f"{_fmt_credits(credits_used[window])} in {window}"
+            for window, _ in CODEX_CREDIT_USAGE_WINDOWS
+            if isinstance(credits_used, dict) and credits_used.get(window) is not None
+        ]
+        if used:
+            line += " · used " + " · ".join(used)
+    marker = _codex_credit_marker(rate_limits, credits)
+    return f"{line} · {marker}" if marker else line
+
+
+def _codex_credits_used(points, balance, now):
+    """Sum credit-balance decreases per trailing window from ``(time, balance)`` points.
+
+    ``points`` must all belong to the current account. ``balance`` is the
+    current live balance, taken as the last point at ``now``. Each window starts
+    from its baseline, the last point at or before the window start; without a
+    baseline no older than ``CODEX_CREDIT_BASELINE_MAX_AGE`` the window is
+    ``None``. Increases between consecutive points are top-ups and are ignored.
+    """
+    ordered = sorted(points)
+    used = {}
+    for window, length in CODEX_CREDIT_USAGE_WINDOWS:
+        start = now - length
+        baseline = [point for point in ordered if point[0] <= start][-1:]
+        if not baseline or baseline[0][0] < start - CODEX_CREDIT_BASELINE_MAX_AGE:
+            used[window] = None
+            continue
+        series = baseline + [point for point in ordered if start < point[0] <= now]
+        values = [value for _, value in series] + [balance]
+        used[window] = sum(max(0.0, before - after) for before, after in zip(values, values[1:]))
+    return used
+
+
+def _history_credit_balance(value):
+    """Return a stored balance only when it is a finite, non-negative number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def read_codex_credit_history(db_path, since):
+    """Read stored Codex credit balances per label since ``since``.
+
+    Returns ``{label: [(slot, balance, account_key)]}``; ``account_key`` is the
+    stored account hash, or ``None`` when absent (such a point is never
+    compared with a live balance).
+
+    The read is read-only and best effort: a missing, locked, unreadable, or
+    malformed history returns ``{}`` (no used figures), never an error, so the
+    manual post path cannot fail because of history.
+    """
+    try:
+        path = Path(db_path).expanduser()
+        if not path.is_absolute():
+            return {}
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return {}
+        # The store always uses a rollback journal. A WAL sidecar is foreign,
+        # and even a read-only open would write its shared-memory file, so skip.
+        if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm")):
+            return {}
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = connection.execute(
+                "SELECT slot_utc, payload_json FROM snapshots WHERE slot_utc >= ? ORDER BY slot_utc",
+                (_iso_utc(since),),
+            ).fetchall()
+        finally:
+            connection.close()
+    except Exception:  # noqa: BLE001 - history only adds optional used figures.
+        return {}
+    history = {}
+    for slot_utc, encoded in rows:
+        try:
+            slot = datetime.fromisoformat(str(slot_utc).replace("Z", "+00:00"))
+            payload = json.loads(encoded)
+        except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
+            continue
+        cards = payload.get("cards") if isinstance(payload, dict) else None
+        if slot.tzinfo is None or not isinstance(cards, list):
+            continue
+        seen = set()
+        for card in cards:
+            if not isinstance(card, dict) or card.get("provider") != "codex":
+                continue
+            account = card.get("account")
+            balance = _history_credit_balance(card.get("credits_balance"))
+            if not isinstance(account, str) or balance is None or account in seen:
+                continue
+            seen.add(account)
+            key = card.get("credits_account")
+            key = key if isinstance(key, str) and CODEX_CREDIT_ACCOUNT_KEY_PATTERN.match(key) else None
+            history.setdefault(account, []).append((slot, balance, key))
+    return history
+
+
+def format_codex_rate_limits(rate_limits, label, reset_credits=None, source_ts=None, now=None, credits_used=None):
     plan = _format_plan(rate_limits.get("planType", rate_limits.get("plan_type")))
     lines = [f"**{label}** ({plan})"]
     data = _codex_weekly_limit(rate_limits)
@@ -815,6 +1034,9 @@ def format_codex_rate_limits(rate_limits, label, reset_credits=None, source_ts=N
         reset_part = f"  resets in {reset}" if reset else ""
         value_text = text_bar(used_percent) if used_percent is not None else "*unavailable*"
         lines.append(f"Weekly: {value_text}{reset_part}")
+    credits_line = format_codex_credits(rate_limits, credits_used)
+    if credits_line:
+        lines.append(credits_line)
     if reset_credits is None:
         reset_credits = rate_limits.get("rateLimitResetCredits")
     if isinstance(reset_credits, dict) and isinstance(reset_credits.get("availableCount"), int):
@@ -1003,6 +1225,10 @@ def read_codex_rate_limits(codex_home):
         rate_limits = dict(rate_limits)
         if "rateLimitResetCredits" in result:
             rate_limits["rateLimitResetCredits"] = result["rateLimitResetCredits"]
+        # Keep only a salted hash of the account id, for credit history.
+        account_key = _codex_credit_account_key(result.get("accountId"))
+        if account_key:
+            rate_limits["creditAccountKey"] = account_key
         return rate_limits
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -1238,17 +1464,50 @@ def _claude_headers(oauth, client_version=None):
     }
 
 
-def format_claude_limit_resets(status, now=None):
+# Scoped weekly buckets whose suffix names a model, e.g. ``seven_day_opus``.
+CLAUDE_RESET_MODEL_BUCKETS = {"fable": "Fable", "opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku"}
+
+
+def _claude_reset_group(grant, scope_name):
+    """Return a reset grant's display group, or ``None`` for an unknown shape.
+
+    A grant that clears the all-models ``seven_day`` bucket, or the 5-hour
+    session without any 7-day bucket, is a general reset. One that clears only
+    a scoped weekly bucket (``seven_day_<bucket>``) resets a single model's
+    allowance: it takes the model named by the bucket (``seven_day_opus``),
+    else the account's one model-scoped weekly limit, else "Fable" when its
+    label says so, else "model". A grant without a ``clears`` list is ignored.
+    """
+    clears = grant.get("clears")
+    if not isinstance(clears, list):
+        return None
+    buckets = [bucket for bucket in clears if isinstance(bucket, str)]
+    if "seven_day" in buckets:
+        return "general"
+    scoped = [bucket[len("seven_day_"):] for bucket in buckets if bucket.startswith("seven_day_")]
+    if not scoped:
+        return "general" if "five_hour" in buckets else None
+    named = next((CLAUDE_RESET_MODEL_BUCKETS[name] for name in scoped if name in CLAUDE_RESET_MODEL_BUCKETS), None)
+    if named:
+        return named
+    if scope_name:
+        return scope_name
+    label = grant.get("label")
+    return "Fable" if isinstance(label, str) and "fable" in label.lower() else "model"
+
+
+def format_claude_limit_resets(status, now=None, scope_name=None):
     """Return the limit-reset line for a usage ``cedar_ember`` block, if any.
 
-    Ineligible accounts get no line. Paused and expired grants are not usable,
-    so they are left out of the count and the use-by deadline.
+    Ineligible accounts get no line. Paused, expired, and used-up grants are
+    not usable, so they are left out of every count and use-by deadline.
+    General resets and model-scoped (Fable) resets are counted separately,
+    each with its own earliest deadline; a group with none is omitted.
     """
     if not isinstance(status, dict) or status.get("eligible") is not True:
         return None
     now = now or datetime.now(timezone.utc)
-    available = 0
-    deadline = None
+    groups = {}
     grants = status.get("grants")
     for grant in grants if isinstance(grants, list) else []:
         if not isinstance(grant, dict) or grant.get("paused") is True:
@@ -1256,17 +1515,29 @@ def format_claude_limit_resets(status, now=None):
         left = grant.get("resets_left")
         if isinstance(left, bool) or not isinstance(left, int) or left <= 0:
             continue
+        group = _claude_reset_group(grant, scope_name)
+        if group is None:
+            continue
         ends_at = _normalise_reset_timestamp(grant.get("ends_at"))
-        if ends_at:
-            ends = datetime.fromisoformat(ends_at.replace("Z", "+00:00"))
-            if ends <= now:
-                continue
+        ends = datetime.fromisoformat(ends_at.replace("Z", "+00:00")) if ends_at else None
+        if ends is not None and ends <= now:
+            continue
+        count, deadline = groups.get(group, (0, None))
+        if ends is not None:
             deadline = min(deadline, ends) if deadline else ends
-        available += left
-    line = f"Limit resets available: **{available}**"
-    if deadline:
-        line += f"  use within {fmt_reset(deadline.isoformat(), now)}"
-    return line
+        groups[group] = (count + left, deadline)
+    if not groups:
+        return "Resets: **0** available"
+    # General resets first, then model-scoped groups in the order seen.
+    order = sorted(groups, key=lambda group: group != "general")
+    parts = []
+    for group in order:
+        count, deadline = groups[group]
+        part = f"**{count}** {group}"
+        if deadline:
+            part += f" (use within {fmt_reset(deadline.isoformat(), now)})"
+        parts.append(part)
+    return "Resets: " + " · ".join(parts)
 
 
 def _profile_email(profile):
@@ -1330,6 +1601,77 @@ def _claude_refresh_target(services, cache, config_dir):
     if config_dir == Path.home() / ".claude" and isinstance(plain, dict) and plain.get("refreshToken"):
         return (None,)
     return None
+
+
+def _claude_limit_entry(window, raw_percent, resets_at, scope=None):
+    """Return one sanitized Claude limit; a bad percentage is unavailable, never 0%."""
+    try:
+        percent = float(raw_percent)
+        if isinstance(raw_percent, bool) or not math.isfinite(percent):
+            raise ValueError
+    except (TypeError, ValueError):
+        percent = None
+    entry = {
+        "window": f"{window} ({scope})" if scope else window,
+        "used_percent": max(0.0, min(100.0, percent)) if percent is not None else None,
+        "available": percent is not None,
+        "status": "available" if percent is not None else "unavailable",
+        "reason": None if percent is not None else "Usage percentage unavailable",
+        "resets_at": _normalise_reset_timestamp(resets_at),
+    }
+    if scope:
+        entry["scope"] = scope
+    return entry
+
+
+def _claude_usage_limits(usage):
+    limits = usage.get("limits") if isinstance(usage, dict) else None
+    return [entry for entry in limits if isinstance(entry, dict)] if isinstance(limits, list) else []
+
+
+def _claude_unscoped_limits(usage):
+    """Return the first unscoped ``session`` and ``weekly_all`` entries by kind."""
+    found = {}
+    for entry in _claude_usage_limits(usage):
+        kind = entry.get("kind")
+        if kind in {"session", "weekly_all"} and entry.get("scope") is None and kind not in found:
+            found[kind] = entry
+    return found
+
+
+CLAUDE_SCOPE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9 ._+-]")
+
+
+def _claude_scope_name(scope):
+    """Return a model-only scope's display name, or ``None`` to ignore the entry.
+
+    A scope naming a surface (alone or with a model) is not a whole-model
+    allowance, so it is never shown under the model's name.
+    """
+    if not isinstance(scope, dict) or scope.get("surface") is not None:
+        return None
+    model = scope.get("model")
+    name = model.get("display_name") if isinstance(model, dict) else None
+    if not isinstance(name, str):
+        return None
+    # The name is rendered inside Discord markdown and stored in history.
+    cleaned = " ".join(CLAUDE_SCOPE_NAME_PATTERN.sub("", name).split())[:32].strip()
+    return cleaned or None
+
+
+def _claude_scoped_limits(usage):
+    """Return one 7-day limit per model from ``weekly_scoped`` entries, first wins."""
+    scoped = []
+    seen = set()
+    for entry in _claude_usage_limits(usage):
+        if entry.get("kind") != "weekly_scoped":
+            continue
+        name = _claude_scope_name(entry.get("scope"))
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        scoped.append(_claude_limit_entry("7-day", entry.get("percent"), entry.get("resets_at"), scope=name))
+    return scoped
 
 
 def _collect_claude_oauth_metric(
@@ -1426,52 +1768,59 @@ def _collect_claude_oauth_metric(
     organization = profile.get("organization") if isinstance(profile, dict) else None
     organization_type = organization.get("organization_type") if isinstance(organization, dict) else None
     metric["plan"] = str(organization_type or "N/A").replace("_", " ").title()
-    for key, window in (("five_hour", "5-hour"), ("seven_day", "7-day")):
+    unscoped_limits = _claude_unscoped_limits(usage)
+    for key, kind, window in (("five_hour", "session", "5-hour"), ("seven_day", "weekly_all", "7-day")):
         data = usage.get(key) if isinstance(usage, dict) else None
-        if not isinstance(data, dict):
-            continue
-        raw_percent = data.get("utilization")
-        try:
-            percent = float(raw_percent)
-            if isinstance(raw_percent, bool) or not math.isfinite(percent):
-                raise ValueError
-        except (TypeError, ValueError):
-            percent = None
-        metric["limits"].append({
-            "window": window,
-            "used_percent": max(0.0, min(100.0, percent)) if percent is not None else None,
-            "available": percent is not None,
-            "status": "available" if percent is not None else "unavailable",
-            "reason": None if percent is not None else "Usage percentage unavailable",
-            "resets_at": _normalise_reset_timestamp(data.get("resets_at")),
-        })
+        # The legacy field comes first; when it is absent or its percentage is
+        # unusable, the newer ``limits`` array's entry for the window is used.
+        sources = []
+        if isinstance(data, dict):
+            sources.append(_claude_limit_entry(window, data.get("utilization"), data.get("resets_at")))
+        if kind in unscoped_limits:
+            entry = unscoped_limits[kind]
+            sources.append(_claude_limit_entry(window, entry.get("percent"), entry.get("resets_at")))
+        if sources:
+            metric["limits"].append(next((source for source in sources if source["available"]), sources[0]))
+    metric["limits"].extend(_claude_scoped_limits(usage))
     if not metric["limits"]:
         metric["status"] = "unavailable"
         metric["reason"] = "No rate-limit data"
     lines = [f"**{label}** ({metric['plan']})"]
+    scoped = any(limit.get("scope") for limit in metric["limits"])
     for limit in metric["limits"]:
         reset = fmt_reset(limit.get("resets_at"), datetime.now(timezone.utc))
         reset_part = f"  resets in {reset}" if reset else ""
         value_text = text_bar(limit["used_percent"]) if limit["available"] else "*unavailable*"
-        lines.append(f"{'5-Hour' if limit['window'] == '5-hour' else '7-Day'}: {value_text}{reset_part}")
+        if limit.get("scope"):
+            name = f"7-Day ({limit['scope']})"
+        elif limit["window"] == "5-hour":
+            name = "5-Hour"
+        else:
+            # Name the all-models row only when a model-scoped row sits beside it.
+            name = "7-Day (all)" if scoped else "7-Day"
+        lines.append(f"{name}: {value_text}{reset_part}")
     extra_usage = usage.get("extra_usage", {}) if isinstance(usage, dict) else {}
     if isinstance(extra_usage, dict) and extra_usage.get("is_enabled"):
         lines.append(f"Extra usage: **${_safe_int(extra_usage.get('used_credits')) / 100:.2f}** spent")
-    reset_line = format_claude_limit_resets(usage.get("cedar_ember") if isinstance(usage, dict) else None)
+    scoped_names = [limit["scope"] for limit in metric["limits"] if limit.get("scope")]
+    reset_line = format_claude_limit_resets(
+        usage.get("cedar_ember") if isinstance(usage, dict) else None,
+        scope_name=scoped_names[0] if len(scoped_names) == 1 else None,
+    )
     if reset_line:
         lines.append(reset_line)
     metric["text"] = "\n".join(lines)
     return metric
 
 
-def collect_claude_metrics(config):
+def collect_claude_metrics(config, registry=None):
     """Return structured current Claude metrics for history and rendering."""
     metrics = []
     cache = {}
     executable = claude_code_executable()
     client_version = claude_code_client_version(executable) if executable else None
     refresher = (lambda config_dir: refresh_claude_login(executable, config_dir)) if executable else None
-    for index, (services, label, dir_hint, email) in enumerate(discover_claude_accounts()):
+    for index, (services, label, dir_hint, email) in enumerate(discover_claude_accounts(registry)):
         metric = _collect_claude_oauth_metric(
             config["anthropic_base_url"], services, label, dir_hint, email, cache, client_version, refresher
         )
@@ -1545,7 +1894,7 @@ def _codex_weekly_limit(rate_limits):
     return candidates[0][1] if candidates else None
 
 
-def _metric_from_codex_rate_limits(rate_limits, label, source="live", source_ts=None):
+def _metric_from_codex_rate_limits(rate_limits, label, source="live", source_ts=None, credit_history=None, now=None):
     metric = {"provider": "codex", "account": label, "limits": [], "source": source}
     if not isinstance(rate_limits, dict):
         metric["status"] = "unavailable"
@@ -1566,7 +1915,24 @@ def _metric_from_codex_rate_limits(rate_limits, label, source="live", source_ts=
     if not metric["limits"]:
         metric["status"] = "unavailable"
         metric["reason"] = "No rate-limit data"
-    metric["text"] = format_codex_rate_limits(rate_limits, label, source_ts=source_ts)
+    credits_used = None
+    credits = _codex_credits(rate_limits)
+    if source == "live" and credits and "balance" in credits:
+        # Only a live balance is recorded and compared: a stale session-file
+        # balance would date old spending to this slot.
+        metric["credits_balance"] = credits["balance"]
+        account_key = rate_limits.get("creditAccountKey")
+        if isinstance(account_key, str) and CODEX_CREDIT_ACCOUNT_KEY_PATTERN.match(account_key):
+            # Compare only balances from this same account: a home that
+            # switched accounts, or a label that moved, starts a new series.
+            metric["credits_account"] = account_key
+            points = [
+                (at, value)
+                for at, value, key in (credit_history or {}).get(_safe_label(label, "unknown"), [])
+                if key == account_key
+            ]
+            credits_used = _codex_credits_used(points, credits["balance"], now or datetime.now(timezone.utc))
+    metric["text"] = format_codex_rate_limits(rate_limits, label, source_ts=source_ts, credits_used=credits_used)
     if source_ts:
         metric["source_ts"] = source_ts
     return metric
@@ -2092,7 +2458,9 @@ def _deepseek_home_report(home, label, now=None, usage_module=_DEEPSEEK_USAGE_UN
     return "\n".join([f"**{label}** (API)"] + text_lines)
 
 
-def collect_codex_metrics(registry, config=None, now=None, deepseek_usage=_DEEPSEEK_USAGE_UNSET, deepseek_balance=None):
+def collect_codex_metrics(
+    registry, config=None, now=None, deepseek_usage=_DEEPSEEK_USAGE_UNSET, deepseek_balance=None, credit_history=None
+):
     """Return structured current Codex metrics without retaining source paths.
 
     DeepSeek homes bypass the subscription rate-limit request: their live
@@ -2102,6 +2470,7 @@ def collect_codex_metrics(registry, config=None, now=None, deepseek_usage=_DEEPS
     app-server; only this rate-limit query is skipped.
     """
     metrics = []
+    credit_now = now or _utc_now()
     for account in discover_codex_accounts(registry):
         home = account["home"]
         label = account["label"]
@@ -2117,7 +2486,7 @@ def collect_codex_metrics(registry, config=None, now=None, deepseek_usage=_DEEPS
             continue
         live = read_codex_rate_limits(home)
         if isinstance(live, dict):
-            metrics.append(_metric_from_codex_rate_limits(live, label))
+            metrics.append(_metric_from_codex_rate_limits(live, label, credit_history=credit_history, now=credit_now))
             continue
         session_data = _latest_codex_session_data(home)
         if session_data is not None and isinstance(session_data[0], dict):
@@ -2149,42 +2518,407 @@ def collect_codex_metrics(registry, config=None, now=None, deepseek_usage=_DEEPS
     )
 
 
+# Google Antigravity CLI (``agy``) subscription quota.  ``agy -p /usage`` is a
+# read-only print-mode slash command: it answers from the account's quota
+# summary without starting an agent turn, spending quota, or leaving a
+# conversation behind.  Its JSON form carries one group per model family
+# (Gemini, Claude + GPT, the separate Argon cap), each with 5-hour and/or
+# weekly buckets of ``remaining_fraction`` and a UTC ``reset_time``.
+#
+# Each home in registry ``gemini_accounts`` is a separate agy sign-in (agy
+# keeps it under ``$HOME/.gemini``), so each is asked with that home as HOME
+# and gets its own blocks, headed by its alias.  The user's own home is the
+# alias that names it, else ``agy``.
+AGY_BIN_ENV = "CCDM_AGY_BIN"
+AGY_TIMEOUT_ENV = "CCDM_AGY_TIMEOUT_SECONDS"
+AGY_DEFAULT_TIMEOUT_SECONDS = 30
+AGY_OUTPUT_MAX_BYTES = 256 * 1024
+AGY_PROVIDER = "antigravity"
+AGY_ACCOUNT = "agy"
+AGY_FIELD_NAME = "Antigravity"
+AGY_MAX_GROUPS = 8
+AGY_MAX_BUCKETS = 8
+# window -> (history window, display label, display order)
+AGY_WINDOWS = {"5h": ("5-hour", "5-Hour", 0), "weekly": ("weekly", "Weekly", 1)}
+AGY_NAME_PATTERN = re.compile(r"[^A-Za-z0-9 .,+&()-]")
+AGY_SIGN_IN_PATTERN = re.compile(
+    r"not (?:logged|signed) in|log ?in|sign ?in|unauthenticated|authenticat|re-?auth|oauth|token (?:expired|revoked)",
+    re.IGNORECASE,
+)
+
+
+def _agy_binary():
+    """Return ``(binary, expected)`` for the Antigravity CLI.
+
+    ``CCDM_AGY_BIN`` wins when set; otherwise ``agy`` on PATH, then the
+    installer's ``~/.local/bin/agy`` (LaunchAgents do not add it to PATH), or
+    ``%LOCALAPPDATA%\\agy\\bin\\agy.exe`` on Windows.
+    ``expected`` is true when agy was configured or its data directory exists,
+    so a machine that never used agy shows no section at all, while a missing
+    binary on a machine that did use it renders an unavailable line.
+    """
+    override = os.environ.get(AGY_BIN_ENV)
+    if override is not None and override.strip():
+        return Path(override.strip()).expanduser(), True
+    found = shutil.which("agy")
+    if found:
+        return Path(found), True
+    if WIN32:
+        default = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "agy" / "bin" / "agy.exe"
+    else:
+        default = Path.home() / ".local" / "bin" / "agy"
+    if default.is_file():
+        return default, True
+    return None, (Path.home() / ".gemini" / "antigravity-cli").is_dir()
+
+
+def _agy_timeout():
+    try:
+        value = float(os.environ.get(AGY_TIMEOUT_ENV) or AGY_DEFAULT_TIMEOUT_SECONDS)
+    except ValueError:
+        value = AGY_DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(value):
+        value = AGY_DEFAULT_TIMEOUT_SECONDS
+    return max(1.0, min(120.0, value))
+
+
+def _agy_name(value, limit=48):
+    """Return a short display-safe name from agy payload text, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(AGY_NAME_PATTERN.sub("", value).split())[:limit].strip()
+    return cleaned or None
+
+
+def _read_agy_output(handle):
+    handle.seek(0)
+    return handle.read(AGY_OUTPUT_MAX_BYTES).decode("utf-8", "replace")
+
+
+def _agy_spawn_options():
+    if WIN32:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def _kill_agy_tree(process):
+    """agy and everything it started: its process group, or on Windows its process tree."""
+    if WIN32:
+        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        with contextlib.suppress(OSError):
+            process.kill()
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def discover_agy_accounts(registry):
+    """Return ``[(alias, home)]``: the user's own agy (home ``None``) first,
+    then each other home in ``gemini_accounts``, in registry order (macOS and
+    Linux only)."""
+    named = registry.get("gemini_accounts") if isinstance(registry, dict) else None
+    real = os.path.normpath(str(Path.home()))
+    main, others, seen = None, [], {real}
+    for alias, raw in (named.items() if isinstance(named, dict) else ()):
+        name = _agy_name(alias)
+        if not name or not isinstance(raw, str) or not raw.strip():
+            continue
+        home = os.path.normpath(os.path.expanduser(raw.strip()))
+        if home == real:
+            main = main or name
+        elif home not in seen:
+            seen.add(home)
+            others.append((name, Path(home)))
+    # agy on Windows does not take its account from HOME, so other homes are
+    # not separate accounts there; Gemini accounts are refused on Windows.
+    if WIN32:
+        others = []
+    accounts = [(main or AGY_ACCOUNT, None), *others]
+    # Two aliases that clean to one name (agy_work, agywork) stay apart in
+    # the report and in history.
+    names, unique = set(), []
+    for name, home in accounts:
+        label, n = name, 2
+        while label in names:
+            label, n = f"{name} {n}", n + 1
+        names.add(label)
+        unique.append((label, home))
+    return unique
+
+
+def read_agy_usage(binary, timeout=None, home=None):
+    """Run ``agy -p /usage`` once and return ``(payload, None)`` or ``(None, reason)``.
+
+    agy runs with the repository as its workspace (never the home folder),
+    stdin closed, its log sent to /dev/null (no log file per run), and a
+    strict wall-clock limit; on timeout its whole process group (on Windows,
+    its process tree) is killed.
+    Output goes to temporary files so a lingering grandchild holding a pipe
+    cannot stall the poster.  ``home``, a Gemini account's home, is agy's HOME.
+    """
+    timeout = timeout or _agy_timeout()
+    print_timeout = max(1, int(timeout) - 5)
+    args = [
+        str(binary), "-p", "/usage", "--output-format", "json",
+        "--print-timeout", f"{print_timeout}s", "--log-file", os.devnull,
+    ]
+    env = {**os.environ, "NO_COLOR": "1", **({"HOME": str(home)} if home else {})}
+    try:
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            try:
+                process = subprocess.Popen(
+                    args, cwd=ROOT_DIR, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                    env=env, **_agy_spawn_options(),
+                )
+            except FileNotFoundError:
+                return None, "agy not found"
+            except OSError:
+                return None, "agy could not be started"
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_agy_tree(process)
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    process.wait(timeout=5)
+                return None, "timed out"
+            out_text = _read_agy_output(stdout)
+            err_text = _read_agy_output(stderr)
+    except OSError:
+        return None, "agy output unreadable"
+    if code == 3:
+        return None, "timed out"
+    payload = None
+    with contextlib.suppress(ValueError):
+        payload = json.loads(out_text)
+    detail = err_text
+    if isinstance(payload, dict):
+        detail = " ".join(str(payload.get(key) or "") for key in ("status", "error", "response")) + " " + err_text
+    if code != 0 or not isinstance(payload, dict) or payload.get("status") not in (None, "SUCCESS"):
+        if AGY_SIGN_IN_PATTERN.search(detail):
+            return None, "sign-in required (run agy to sign in)"
+        if code != 0:
+            return None, f"agy exited with code {code}"
+        return None, "unreadable agy output"
+    return payload, None
+
+
+def parse_agy_usage(payload):
+    """Return sanitized quota groups from ``agy -p /usage --output-format json``.
+
+    Each group is ``{"name", "limits"}``; a bucket's used percentage is
+    ``100 * (1 - remaining_fraction)``, and a bad fraction is unavailable,
+    never 0%.  Returns ``None`` when no group has a usable bucket.
+    """
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) and command.get("name") == "usage" else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+    result = []
+    for group in groups[:AGY_MAX_GROUPS]:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        limits = []
+        for bucket in group["buckets"][:AGY_MAX_BUCKETS]:
+            if not isinstance(bucket, dict):
+                continue
+            known = AGY_WINDOWS.get(bucket.get("window"))
+            if known:
+                window, label, order = known
+            else:
+                label = _agy_name(bucket.get("name"), 32) or "Limit"
+                window, order = label.lower(), 2
+            remaining = bucket.get("remaining_fraction")
+            used = None
+            if not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining):
+                used = round(100.0 * (1.0 - max(0.0, min(1.0, float(remaining)))), 4)
+            limits.append({
+                "label": label, "order": order, "window": window, "used_percent": used,
+                "resets_at": _normalise_reset_timestamp(bucket.get("reset_time")),
+            })
+        if limits:
+            limits.sort(key=lambda limit: limit["order"])
+            result.append({"name": _agy_name(group.get("name")) or "Models", "limits": limits})
+    return result or None
+
+
+def _agy_unavailable_metric(reason, account=AGY_ACCOUNT):
+    return {
+        "provider": AGY_PROVIDER, "account": account, "limits": [],
+        "status": "unavailable", "reason": reason,
+        "text": f"**{account}**\n*Usage unavailable: {reason}*",
+    }
+
+
+_AGY_UNSET = object()
+
+
+def collect_agy_metrics(now=None, binary=_AGY_UNSET, registry=None):
+    """Return Antigravity quota metrics, one per account and model group; never raises.
+
+    A machine without agy (no binary, no data directory, no override, no
+    other account) yields no metrics, so the report has no Antigravity field.
+    Every failure after that is one short unavailable block per account.
+    """
+    now = now or _utc_now()
+    try:
+        accounts = discover_agy_accounts(registry)
+    except Exception:  # noqa: BLE001 - a bad registry entry must not hide the user's own agy
+        accounts = [(AGY_ACCOUNT, None)]
+    if binary is _AGY_UNSET:
+        binary, expected = _agy_binary()
+        if binary is None:
+            return [_agy_unavailable_metric("agy not found", accounts[0][0])] if expected or len(accounts) > 1 else []
+    metrics = []
+    for account, home in accounts:
+        metrics += _collect_agy_account(now, binary, account, home, len(accounts) > 1)
+    return metrics
+
+
+def _collect_agy_account(now, binary, account, home, named):
+    """One account's metrics; ``named`` heads each group with the account's alias."""
+    if home is not None and not home.is_dir():
+        return [_agy_unavailable_metric("account home missing", account)]
+    try:
+        payload, reason = read_agy_usage(binary, home=home)
+        groups = parse_agy_usage(payload) if reason is None else None
+    except Exception:  # noqa: BLE001 - agy must never break the rest of the report
+        payload, reason, groups = None, "agy check failed", None
+    if reason is None and groups is None:
+        reason = "no quota data in agy output"
+    if reason is not None:
+        return [_agy_unavailable_metric(reason, account)]
+    metrics = []
+    for group in groups:
+        lines = [f"**{account} · {group['name']}**" if named else f"**{group['name']}**"]
+        limits = []
+        for limit in group["limits"]:
+            used = limit["used_percent"]
+            # An untouched bucket's reset_time is just now + its window (the
+            # window has not started), so like Claude's null reset it is hidden.
+            reset = fmt_reset(limit["resets_at"], now) if used else None
+            reset_part = f"  resets in {reset}" if reset else ""
+            lines.append(f"{limit['label']}: {text_bar(used) if used is not None else '*unavailable*'}{reset_part}")
+            limits.append({
+                "window": f"{limit['window']} ({group['name']})",
+                "scope": group["name"],
+                "available": used is not None,
+                "status": "available" if used is not None else "unavailable",
+                "reason": None if used is not None else "Usage percentage unavailable",
+                "used_percent": used,
+                "resets_at": limit["resets_at"],
+            })
+        metrics.append({
+            "provider": AGY_PROVIDER, "account": account, "group": group["name"],
+            "limits": limits, "text": "\n".join(lines),
+        })
+    return metrics
+
+
+def _agy_report_values(agy_metrics):
+    """Return the Antigravity field values, or ``None`` when there is no section."""
+    blocks = [metric["text"] for metric in agy_metrics or [] if isinstance(metric.get("text"), str) and metric["text"]]
+    return _pack_field_values(blocks) or None
+
+
+# Discord embed limits: a field value, the field count, and the whole embed.
+DISCORD_FIELD_VALUE_LIMIT = 1024
+DISCORD_EMBED_FIELD_LIMIT = 25
+DISCORD_EMBED_TOTAL_LIMIT = 6000
+TRUNCATED_MARK = "\n*truncated*"
+
+
+def _truncate_block(block, limit):
+    """Cut one block to ``limit`` characters at a line boundary, marked truncated."""
+    if len(block) <= limit:
+        return block
+    room = limit - len(TRUNCATED_MARK)
+    kept = ""
+    for line in block.split("\n"):
+        candidate = f"{kept}\n{line}" if kept else line
+        if len(candidate) > room:
+            break
+        kept = candidate
+    # A first line longer than the whole field is cut where it must be.
+    return (kept or block[:room]).rstrip() + TRUNCATED_MARK
+
+
+def _pack_field_values(blocks):
+    """Pack account blocks into field values of at most 1024 characters.
+
+    Blocks are never split across fields; only a block longer than a whole
+    field on its own is truncated.
+    """
+    values = []
+    for block in blocks:
+        block = _truncate_block(block, DISCORD_FIELD_VALUE_LIMIT)
+        if values and len(values[-1]) + 2 + len(block) <= DISCORD_FIELD_VALUE_LIMIT:
+            values[-1] = f"{values[-1]}\n\n{block}"
+        else:
+            values.append(block)
+    return values
+
+
 def _usage_report_values(claude_metrics, codex_metrics):
-    """Build the bounded text fields used by manual and scheduled reports."""
-    claude_value = "\n\n".join(
-        metric["text"]
-        for metric in claude_metrics
-        if isinstance(metric.get("text"), str) and metric["text"]
-    )
-    codex_value = "\n\n".join(
-        metric["text"]
-        for metric in codex_metrics
-        if isinstance(metric.get("text"), str) and metric["text"]
-    ) or None
-    if len(claude_value) > 1024:
-        claude_value = claude_value[:1000].rstrip() + "\n*truncated*"
-    if len(codex_value or "") > 1024:
-        codex_value = codex_value[:1000].rstrip() + "\n*truncated*"
-    return claude_value, codex_value
+    """Build the bounded text field values used by manual and scheduled reports.
+
+    Returns ``(claude_values, codex_values)``: lists of field values, one field
+    per list item, with ``codex_values`` ``None`` when there is no Codex text.
+    """
+    def blocks(metrics):
+        return [metric["text"] for metric in metrics if isinstance(metric.get("text"), str) and metric["text"]]
+
+    return _pack_field_values(blocks(claude_metrics)) or [""], _pack_field_values(blocks(codex_metrics)) or None
 
 
-def _usage_report_embed(claude_value, codex_value=None):
-    """Return the original text-only Usage Report embed."""
+def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
+    """Return the original text-only Usage Report embed.
+
+    Each value may be one string or a list of field values; a provider's
+    second and later fields are named ``<provider> (cont.)``. Over Discord's
+    field-count or total-length limit, the provider with the most fields loses
+    its last field, and its new last field is marked truncated, until the
+    embed fits; each provider keeps at least its first field.
+    """
     timestamp = datetime.now().strftime("%b %d, %H:%M")
     embed = {
         "title": "Usage Report",
         "color": 0x5865F2,
-        "fields": [{"name": "Claude Code", "value": claude_value, "inline": True}],
+        "fields": [],
         "footer": {"text": timestamp},
     }
-    if codex_value is not None:
-        embed["fields"].append({"name": "Codex", "value": codex_value, "inline": True})
+    providers = []
+    for name, values in (("Claude Code", claude_value), ("Codex", codex_value), (AGY_FIELD_NAME, agy_value)):
+        if values is not None:
+            providers.append([
+                {"name": name if index == 0 else f"{name} (cont.)", "value": value, "inline": True}
+                for index, value in enumerate([values] if isinstance(values, str) else values)
+            ])
+
+    def over_limit():
+        fields = [field for provider in providers for field in provider]
+        size = len(embed["title"]) + len(timestamp) + sum(len(f["name"]) + len(f["value"]) for f in fields)
+        return len(fields) > DISCORD_EMBED_FIELD_LIMIT or size > DISCORD_EMBED_TOTAL_LIMIT
+
+    while over_limit():
+        provider = max(providers, key=len)
+        if len(provider) < 2:
+            break
+        provider.pop()
+        last = provider[-1]
+        if not last["value"].endswith(TRUNCATED_MARK):
+            last["value"] = _truncate_block(last["value"] + TRUNCATED_MARK, DISCORD_FIELD_VALUE_LIMIT)
+    embed["fields"] = [field for provider in providers for field in provider]
     return embed
 
 
-def post_to_discord(config, bot_token, claude_value, codex_value=None):
+def post_to_discord(config, bot_token, claude_value, codex_value=None, agy_value=None):
     """Post the existing text-only Usage Report and return the Discord message id."""
-    embed = _usage_report_embed(claude_value, codex_value)
+    embed = _usage_report_embed(claude_value, codex_value, agy_value)
     request = Request(
         f"{config['discord_base_url'].rstrip('/')}/api/v10/channels/{config['discord_channel_id']}/messages",
         data=json.dumps({"embeds": [embed]}).encode("utf-8"),
@@ -2289,6 +3023,7 @@ def _safe_history_cards(metrics):
         limits = metric.get("limits")
         if not isinstance(limits, list):
             limits = []
+        first_card = len(cards)
         for index, limit in enumerate(limits):
             if not isinstance(limit, dict):
                 continue
@@ -2302,6 +3037,11 @@ def _safe_history_cards(metrics):
                 "available": bool(available),
                 "status": "available" if available else "unavailable",
             }
+            # A model-scoped limit (Claude's 7-day Fable allowance) already has
+            # its own window, e.g. "7-day (Fable)", so it is a separate series
+            # and never mixes into the all-models "7-day" one.
+            if isinstance(limit.get("scope"), str) and limit["scope"].strip():
+                card["scope"] = _safe_label(limit["scope"], "")[:32]
             if available:
                 card["used_percent"] = max(0.0, min(100.0, value))
             reason = limit.get("reason") or metric.get("reason")
@@ -2320,6 +3060,14 @@ def _safe_history_cards(metrics):
                 "status": "unavailable",
                 "reason": _safe_label(metric.get("reason"), "Data unavailable"),
             })
+        # A Codex credit balance is a plain number (no credential or payload),
+        # kept once per account on its first card for used-credit history.
+        balance = _history_credit_balance(metric.get("credits_balance"))
+        if provider == "codex" and balance is not None and len(cards) > first_card:
+            cards[first_card]["credits_balance"] = round(balance, 4)
+            key = metric.get("credits_account")
+            if isinstance(key, str) and CODEX_CREDIT_ACCOUNT_KEY_PATTERN.match(key):
+                cards[first_card]["credits_account"] = key
     return cards
 
 
@@ -2798,6 +3546,12 @@ def post_dashboard_to_discord(config, bot_token, image_paths, claude_value, code
     return result.get("id", "unknown") if isinstance(result, dict) else "unknown"
 
 
+def _codex_credit_history(config, now):
+    """Read the credit balances that the used-credit windows can need."""
+    longest = max(length for _, length in CODEX_CREDIT_USAGE_WINDOWS)
+    return read_codex_credit_history(config["history_db_path"], now - longest - CODEX_CREDIT_BASELINE_MAX_AGE)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="poster config JSON path")
@@ -2817,6 +3571,11 @@ def build_parser():
         help="run the LaunchAgent behavior: post the text Usage Report once per UTC 30-minute slot",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="collect and print the Usage Report to stdout without posting, reading the bot token, or writing history",
+    )
+    parser.add_argument(
         "--post-now",
         action="store_true",
         help="alias for --scheduled, kept for compatibility (the posts ledger still allows one post per slot)",
@@ -2834,10 +3593,21 @@ def main(argv=None):
         if args.validate_config:
             print("Poster configuration is valid")
             return 0
+        if args.dry_run:
+            # Collection only: no bot token, no post, and history is only
+            # read (best effort) for used credits, exactly like a manual post.
+            registry, _ = load_registry_data(REGISTRY_PATH, require_token=False)
+            claude_metrics = collect_claude_metrics(config, registry)
+            codex_metrics = collect_codex_metrics(
+                registry, config, credit_history=_codex_credit_history(config, _utc_now())
+            )
+            claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
+            embed = _usage_report_embed(claude_value, codex_value, _agy_report_values(collect_agy_metrics(registry=registry)))
+            print("\n\n".join(f"## {field['name']}\n{field['value']}" for field in embed["fields"]))
+            print("\n(dry run: nothing was posted or recorded)")
+            return 0
         # Windows never posts, so it never reads root's bot token.
-        registry, bot_token = (
-            (load_registry(REGISTRY_PATH), None) if COLLECT_ONLY_PLATFORM else load_registry_data(REGISTRY_PATH)
-        )
+        registry, bot_token = load_registry_data(REGISTRY_PATH, require_token=not COLLECT_ONLY_PLATFORM)
         scheduled = (
             args.scheduled
             or args.post_now
@@ -2849,18 +3619,27 @@ def main(argv=None):
         # operation.  In particular, a broken or unwritable history path must
         # never prevent an operator from posting the existing JSON embed.
         if not scheduled:
-            claude_metrics = collect_claude_metrics(config)
-            codex_metrics = collect_codex_metrics(registry, config)
+            claude_metrics = collect_claude_metrics(config, registry)
+            # History is only read (best effort) for used credits; it is never
+            # created, locked, or written here.
+            codex_metrics = collect_codex_metrics(
+                registry, config, credit_history=_codex_credit_history(config, _utc_now())
+            )
             claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
-            message_id = post_to_discord(config, bot_token, claude_value, codex_value)
+            agy_value = _agy_report_values(collect_agy_metrics(registry=registry))
+            message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
             print(f"Posted (message ID: {message_id})")
             return 0
 
         now = _utc_now()
-        claude_metrics = collect_claude_metrics(config)
-        codex_metrics = collect_codex_metrics(registry, config, now=now)
-        metrics = claude_metrics + codex_metrics
+        claude_metrics = collect_claude_metrics(config, registry)
+        codex_metrics = collect_codex_metrics(
+            registry, config, now=now, credit_history=_codex_credit_history(config, now)
+        )
+        agy_metrics = collect_agy_metrics(now=now, registry=registry)
+        metrics = claude_metrics + codex_metrics + agy_metrics
         claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
+        agy_value = _agy_report_values(agy_metrics)
         current_payload = {
             "schema_version": 1,
             "generated_at": _iso_utc(_floor_utc(now, 10)),
@@ -2887,7 +3666,7 @@ def main(argv=None):
                 # produced.  The retired renderer/upload helpers stay defined
                 # for API back-compat but are never invoked here.
                 try:
-                    message_id = post_to_discord(config, bot_token, claude_value, codex_value)
+                    message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
                 except AmbiguousPostError:
                     # Prefer a possibly missed slot over a duplicate report:
                     # later runs in this slot must not post again.

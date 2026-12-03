@@ -32,8 +32,11 @@ const { createRouterServer } = require("./router/server.js");
 const { deleteWebhook, ensureWebhook } = require("./router/webhooks.js");
 
 const OFFLINE_EMOJI = "💤";
-// Thread bits granted at the guild rather than in a project channel.
+// Thread bits granted at the guild rather than in a project channel: optional.
 const GUILD_THREAD_PERMISSIONS = ["ViewAuditLog"];
+
+// How long `router status` waits for the status op.
+const STATUS_TIMEOUT_MS = 30000;
 
 function log(line) {
   console.log(`[router] ${line}`);
@@ -53,10 +56,14 @@ async function serve() {
   const bot = { id: null };
   // The gateway client, for `status` to check root's channel permissions.
   const discord = { client: null };
+  // Settles once the gateway is ready. The socket listens before login, so a
+  // hello whose check needs Discord (a thread's) waits for this first.
+  let markGatewayReady;
+  const gatewayReady = new Promise(resolve => { markGatewayReady = resolve; });
   const server = createRouterServer({
     stateDir: stateDir(), socketPath: socketPath(), getTable: () => table, gateway, registry,
     context: {
-      stateDir: stateDir(), registryFile: registryPath(), token, attachments, bot, discord, log,
+      stateDir: stateDir(), registryFile: registryPath(), token, attachments, bot, discord, log, gatewayReady,
       // A failed reminder update is logged; the reply it heals still goes out.
       assignmentChanged: project => assignmentChanged(project, { registryFile: registryPath() })
         .then(() => log(`assignment_changed project=${project}`), error => log(`assignment_changed_failed ${error.message}`)),
@@ -83,7 +90,7 @@ async function serve() {
       GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent],
     partials: [Partials.Message, Partials.Reaction, Partials.User],
   });
-  const ready = new Promise(resolve => client.once("ready", resolve));
+  const ready = new Promise(resolve => client.once("clientReady", resolve));
   discord.client = client;
 
   const markOffline = (channelId, messageId) => discordRequest("PUT",
@@ -108,10 +115,15 @@ async function serve() {
   }
 
   client.on("messageCreate", async message => {
+    const channelId = String(message.channelId ?? message.channel?.id);
+    if (table.peerChannelId && channelId === table.peerChannelId) {
+      server.handlePeerMessage(message);
+      return;
+    }
     // System notices are not conversation activity, including for observers.
     if (message.type !== 0 && message.type !== 19) return;
     try {
-      const thread = await threadRoute(table, String(message.channelId ?? message.channel?.id), message.channel, client);
+      const thread = await threadRoute(table, channelId, message.channel, client);
       const observed = observedMessage(table, message, thread);
       if (observed) server.deliverObserver(observed);
       if (thread) return await routeThreadMessage(message, thread);
@@ -135,6 +147,10 @@ async function serve() {
   client.on("messageReactionAdd", async (reaction, user) => {
     try {
       const channelId = String(reaction.message.channelId ?? reaction.message.channel?.id);
+      if (table.peerChannelId && channelId === table.peerChannelId) {
+        server.handlePeerReaction(reaction, user);
+        return;
+      }
       const thread = await threadRoute(table, channelId, reaction.message.channel, client);
       const routed = await classifyReaction(table, reaction, user, client.user?.id, thread);
       if (!routed) return;
@@ -178,9 +194,15 @@ async function serve() {
   client.on("threadDelete", thread => threadEvent("thread_delete", thread));
   // A resumed or re-established Gateway may have missed events; the first
   // shardReady is the initial connection, before the client is ready.
-  client.on("shardResume", () => server.deliverSupervisor({ event: "gateway_resumed" }));
+  client.on("shardResume", () => {
+    server.deliverSupervisor({ event: "gateway_resumed" });
+    server.catchUpPeerChannel("shard_resume").catch(error => log(`peer_catch_up_failed trigger=shard_resume error=${error.message}`));
+  });
   client.on("shardReady", () => {
-    if (gateway.state === "ready") server.deliverSupervisor({ event: "gateway_resumed" });
+    if (gateway.state === "ready") {
+      server.deliverSupervisor({ event: "gateway_resumed" });
+      server.catchUpPeerChannel("shard_ready").catch(error => log(`peer_catch_up_failed trigger=shard_ready error=${error.message}`));
+    }
   });
 
   const stop = () => {
@@ -196,6 +218,12 @@ async function serve() {
   await ready;
   bot.id = client.user.id;
   gateway.state = "ready";
+  markGatewayReady();
+  if (table.peerChannelId) {
+    server.catchUpPeerChannel("startup").catch(error => log(`peer_catch_up_failed trigger=startup error=${error.message}`));
+  } else {
+    server.onPeerStartupReady();
+  }
   log(`router ready: ${table.projects.size} router project(s), socket ${socketPath()}`);
 }
 
@@ -218,7 +246,10 @@ function reportServiceState() {
 }
 
 async function status(json = false) {
-  const client = new RouterClient({ role: "status", timeoutMs: 5000 });
+  // Status reads root's permissions in every registered channel, which takes
+  // seconds with dozens of projects. Callers that run this as a subprocess
+  // allow 45 s.
+  const client = new RouterClient({ role: "status", timeoutMs: STATUS_TIMEOUT_MS });
   let result;
   try {
     await client.connect();
@@ -233,7 +264,10 @@ async function status(json = false) {
   }
   result.threads_enabled = threadsEnabled(result);
   if (!result.threads_enabled) {
-    for (const project of result.projects) delete project.missing_thread_permissions;
+    for (const project of result.projects) {
+      delete project.missing_thread_permissions;
+      delete project.missing_optional_thread_permissions;
+    }
   }
   if (json) return console.log(JSON.stringify(result));
   console.log(`gateway: ${result.gateway}`);
@@ -252,15 +286,21 @@ async function status(json = false) {
     const missing = project.missing_permissions;
     const access = missing === null ? "unknown" : missing.length ? `missing ${missing.join(",")}` : "ok";
     const threads = result.threads_enabled ? ` thread_permissions=${permissionState(project.missing_thread_permissions,
-      flag => !GUILD_THREAD_PERMISSIONS.includes(flag))}` : "";
-    console.log(`  ${project.project} channel=${project.channel_id} webhook=${project.webhook ? "present" : "missing"} root_permissions=${access}${threads}`);
+      () => true)}` : "";
+    const gone = project.channel_missing ? " channel_missing" : "";
+    console.log(`  ${project.project} channel=${project.channel_id} webhook=${project.webhook ? "present" : "missing"} root_permissions=${access}${threads}${gone}`);
+  }
+  // Registered channels Discord no longer has: those projects cannot be served.
+  const missingChannels = result.projects.filter(project => project.channel_missing);
+  if (missingChannels.length) {
+    console.log(`missing channels: ${missingChannels.map(project => `${project.project} (${project.channel_id})`).join(", ")}`);
   }
   if (result.threads_enabled) {
     // Guild permissions read the same through every channel; any channel's answer is the guild's.
-    const known = result.projects.find(project => project.missing_thread_permissions);
-    const guild = known ? permissionState(known.missing_thread_permissions, flag => GUILD_THREAD_PERMISSIONS.includes(flag))
-      : "unknown";
-    console.log(`guild permissions: ${guild}`);
+    const known = result.projects.find(project => project.missing_optional_thread_permissions);
+    const guild = known ? permissionState(known.missing_optional_thread_permissions,
+      flag => GUILD_THREAD_PERMISSIONS.includes(flag)) : "unknown";
+    console.log(`guild permissions (optional): ${guild}`);
   }
   // A shared root channel must be private: warn when it is not, say nothing when it is.
   for (const { channel_id: channelId, everyone_can_view: view } of result.shared_root_channels ?? []) {
@@ -271,6 +311,51 @@ async function status(json = false) {
   for (const violation of result.scope_violations) {
     console.log(`  ${violation.at} project=${violation.project} op=${violation.op} target=${violation.target}`);
   }
+  if (result.agent_messages) {
+    const { ledger, open_requests: openRequests, recent_refusals: recentRefusals } = result.agent_messages;
+    console.log(ledger.ok ? "agent messages: ledger ok"
+      : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
+    console.log(`open agent requests: ${openRequests.length}`);
+    for (const req of openRequests) {
+      const peerState = req.peer_state ? ` peer_state=${req.peer_state}` : "";
+      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}${peerState}`);
+    }
+    console.log(`recent agent refusals: ${recentRefusals.length}`);
+    for (const refusal of recentRefusals) {
+      console.log(`  ${refusal.at} from=${formatAgentConversation(refusal.from)} target=${refusal.target} code=${refusal.code}`);
+    }
+  }
+  if (result.peer) {
+    const peers = result.peer.peers ?? [];
+    if (result.peer.label || result.peer.legacy_label || result.peer.channel_id || peers.length) {
+      const label = result.peer.label ?? "none";
+      const channel = result.peer.channel_id ?? "none";
+      const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
+      console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
+      if (result.peer.legacy_label) {
+        console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
+      }
+      for (const peer of peers) {
+        const ignored = peer.ignored ? " ignored (own bot)" : "";
+        console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      if (result.peer.channel_id && result.peer.channel_exists === false) {
+        console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
+      }
+      if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
+        console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
+      }
+      if (result.peer.channel_id && result.peer.everyone_can_view === true) {
+        console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+      }
+    }
+  }
+}
+
+function formatAgentConversation(conversation) {
+  const suffix = conversation.thread_id ?? conversation.thread;
+  const base = suffix ? `${conversation.project}/${suffix}` : conversation.project;
+  return conversation.machine ? `${conversation.machine}:${base}` : base;
 }
 
 // Thread Conversations are enabled once the supervisor is installed, configured, or connected.

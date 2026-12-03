@@ -37,11 +37,12 @@ const FALLBACK_ENV = {
   CCDM_ROUTER_RECONNECT_MAX_MS: "200",
 };
 
-function rootWorkspace() {
+function rootWorkspace(registryOverrides = {}) {
   const workspace = createRouterWorkspace({
     ...routerRegistry(),
     root_channels: ["root-channel", "other-root-channel"],
     root_allowed_user_ids: ["helper-id"],
+    ...registryOverrides,
   });
   fs.mkdirSync(path.join(workspace.homeDir, ".codex"), { recursive: true });
   return workspace;
@@ -311,4 +312,20 @@ test("root's emergency fallback engages after about two minutes by default, over
 
   assert.equal(fallbackThresholdMs({}), 120000);
   assert.equal(fallbackThresholdMs({ CCDM_ROOT_FALLBACK_AFTER_MS: "1000" }), 1000);
+});
+
+test("root's emergency fallback engages and serves root-channel messages on a legacy Windows registry", async () => {
+  const workspace = rootWorkspace({ machine: { id: "win", label: "Windows" } });
+  const router = await routerWithWebhooks(workspace, ["demo"]);
+  const root = await MODES.claude.launch(workspace);
+
+  killRouter(router);
+  await router.closed;
+
+  const engaged = await waitForState(workspace, (next) => next.fixtures.discord.messages.length > 0, 15000);
+  assert.equal(engaged.fixtures.discord.messages[0].channelId, "root-channel");
+  assert.equal(engaged.fixtures.discord.messages[0].content, NOTICE);
+
+  owner(workspace, { id: "legacy-fallback-msg", channelId: "root-channel", content: "status?" });
+  await waitFor(() => root.delivered().includes("legacy-fallback-msg"), () => `legacy fallback delivery: ${JSON.stringify(root.delivered())}`, 15000);
 });

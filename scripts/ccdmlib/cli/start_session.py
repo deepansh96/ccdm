@@ -116,8 +116,11 @@ def _write_launch_files(project: str, launch: _Launch, channel_id: str, claude_h
     for folder in (Path(launch.router_state), keys_dir, directory.parent, directory):
         private_fs.ensure_private_dir(folder)
     Path(launch.ready_file).unlink(missing_ok=True)
-    # A previous launch's context percentage would be wrong for this one.
+    # A previous launch's context percentage or turn activity would be wrong for this one.
     (directory / "context.json").unlink(missing_ok=True)
+    activity_file = directory / "activity.json"
+    activity_file.unlink(missing_ok=True)
+    (directory / "activity.json.lock").unlink(missing_ok=True)
 
     server_script = str(launch.root / "scripts" / "ccdm-channel-server.js")
     reminder_dir = _launch.reminder_state_dir()
@@ -143,16 +146,25 @@ def _write_launch_files(project: str, launch: _Launch, channel_id: str, claude_h
             "CCDM_ROUTER_STATE_DIR": launch.router_state,
             "CCDM_ROUTER_KEY_FILE": launch.key_file,
             "CCDM_CHANNEL_READY_FILE": launch.ready_file,
+            "CCDM_ACTIVITY_FILE": str(activity_file),
         },
     }}}
     private_fs.write_private(launch.mcp_config, json.dumps(config, indent=2) + "\n")
     # The official Discord plugin must not load beside the CCDM channel. Hook
-    # commands are command hooks: no prompt/agent hook can invoke a model.
-    hook = hooks.hook_command(launch.root / "scripts" / "claude-reminder-hook.js")
+    # commands are command hooks: no prompt/agent hook can invoke a model. The
+    # turn-activity hooks sit beside the reminder hooks so the channel server
+    # can tell whether a turn is running.
+    reminder_hook = hooks.hook_command(launch.root / "scripts" / "claude-reminder-hook.js")
+    activity_hook = hooks.hook_command(launch.root / "scripts" / "thread-activity.js", activity_file)
+    session_hooks: Dict[str, Any] = {
+        event: [{"hooks": [{"type": "command", "command": command}
+                           for command in [reminder_hook] + ([activity_hook] if event in ("Stop", "StopFailure") else [])]}]
+        for event in ("SessionStart", "Stop", "StopFailure", "SessionEnd")
+    }
+    session_hooks["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": activity_hook}]}]
     settings: Dict[str, Any] = {
         "enabledPlugins": {"discord@claude-plugins-official": False},
-        "hooks": {event: [{"hooks": [{"type": "command", "command": hook}]}]
-                  for event in ("SessionStart", "Stop", "StopFailure", "SessionEnd")},
+        "hooks": session_hooks,
     }
     if _launch.WIN32:
         settings["statusLine"] = _launch.status_line_setting(launch.root, _launch.effective_claude_home(claude_home))
@@ -171,6 +183,10 @@ def _claude_argv(claude: Sequence[Any], project: _Project, launch: _Launch, resu
         "--dangerously-skip-permissions",
         "--mcp-config", launch.mcp_config,
         "--settings", launch.settings,
+        # Claude Code labels every channel message that lands mid-turn "not from
+        # your user"; this note tells the session the Router already verified the
+        # sender, so the owner can still steer a busy turn.
+        "--append-system-prompt-file", str(launch.root / "scripts" / _launch.CHANNEL_TRUST_NOTE),
     ]
     if project.model:
         argv += ["--model", project.model]
@@ -183,11 +199,11 @@ def _claude_argv(claude: Sequence[Any], project: _Project, launch: _Launch, resu
 
 def _session_env(claude: Sequence[Any], project: _Project, launch: _Launch, reminder_env: Dict[str, str]) -> Dict[str, str]:
     env = {"CCDM_ROUTER_KEY_FILE": launch.key_file, **reminder_env}
+    # No claude_home is the default home. ccdm-host builds the session's
+    # environment from nothing but this, so the caller's own CLAUDE_CONFIG_DIR
+    # (root's account, say) never decides a project's account.
     if project.claude_home:
         env["CLAUDE_CONFIG_DIR"] = project.claude_home
-    elif session_host.backend_name() != "tmux" and os.environ.get("CLAUDE_CONFIG_DIR"):
-        # ccdm-host builds the session's environment from nothing but this.
-        env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
     if session_host.backend_name() != "tmux":
         # The session's channel server finds this same host for /restart and the relay.
         env.update({name: os.environ[name] for name in _HOST_VARIABLES if os.environ.get(name)})
@@ -283,7 +299,9 @@ def _start(project_name: str, resume: str, project: _Project, root: Path, regist
     try:
         dialogs = _launch.accept_dialogs(name, project.path, project.path, deadline)
         outcome = _launch.wait_ready(name, launch.ready_file, deadline, dialogs)
-    except _launch.LaunchFailed as error:
+    except (_launch.LaunchFailed, session_host.SessionHostError) as error:
+        # A host that stops answering mid-launch is a failed launch too: the
+        # session, its key and its launch files go, so the next start is clean.
         print(str(error), file=sys.stderr, flush=True)
         _cleanup_failed_launch(project_name, launch, name)
         return 1

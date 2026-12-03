@@ -99,8 +99,8 @@ def _shell_quote(value: str) -> str:
     return "'" + str(value).replace("'", "'\\''") + "'"
 
 
-# Today's launch strings quote every value but leave these two words bare.
-_BARE_WORDS = frozenset(("server:ccdm", "scripts/codex-bridge.js"))
+# Today's launch strings quote every value but leave these words bare.
+_BARE_WORDS = frozenset(("server:ccdm", "scripts/codex-bridge.js", "scripts/gemini-bridge.js"))
 _BARE_PROGRAM = re.compile(r"^[A-Za-z0-9_./-]+$")
 _BARE_FLAG = re.compile(r"^--?[A-Za-z0-9-]+$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -112,6 +112,9 @@ def _shell_word(arg: str, index: int) -> str:
     else:
         bare = bool(_BARE_FLAG.match(arg)) or arg in _BARE_WORDS
     return arg if bare else _shell_quote(arg)
+
+
+TMUX_SHELL = ("env", "DISABLE_AUTO_UPDATE=true", "DISABLE_UPDATE_PROMPT=true", "zsh", "-ic")
 
 
 def tmux_launch_command(
@@ -396,7 +399,9 @@ def start(
     request = _launch_request(name, argv, cwd, env, pty, str(kind))
     if _is_tmux():
         command = tmux_launch_command(name, argv, cwd, env, request["kind"])
-        result = _tmux(["new-session", "-d", "-s", name, "--", "zsh", "-ic", command])
+        # zsh -i loads ~/.zshrc, so prompts there (oh-my-zsh's update prompt) must be
+        # switched off or a headless launch blocks before it starts anything.
+        result = _tmux(["new-session", "-d", "-s", name, "--", *TMUX_SHELL, command])
         if result.returncode != 0:
             code = _DUPLICATE_SESSION if "duplicate session" in result.stderr else _SPAWN_FAILED
             raise SessionHostError(code, result.stderr.strip() or f"tmux could not start session {name}")
