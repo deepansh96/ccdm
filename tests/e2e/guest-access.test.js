@@ -200,15 +200,18 @@ test("guest invite configures role-gated channel access before returning the lin
 });
 
 test("guest invite skips permission writes for registered channels Discord no longer has", async () => {
-  const workspace = guestWorkspace();
-  const state = readState(workspace.stateDir);
-  state.fixtures.discord.channels = state.fixtures.discord.channels.filter(channel => channel.id !== "channel-beta");
-  writeState(state, workspace.stateDir);
+  const workspace = guestWorkspace(undefined, (_registry, discord) => {
+    discord.channels = discord.channels.filter(channel => channel.id !== "channel-beta");
+  });
 
   const result = await guestAccess(workspace, "invite", "alpha", GUEST_ID);
 
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-  assert.equal(discordCalls(workspace).some(call => call.includes("/channels/channel-beta/")), false);
+  assert.match(result.stderr, /Warning: skipping missing Discord channel channel-beta \(project 'beta'\)\./);
+  assert.deepEqual(
+    discordCalls(workspace),
+    ROLE_MODE_CALLS.slice(0, 13).filter(call => !call.includes("/channels/channel-beta/"))
+  );
   assert.deepEqual(readRegistry(workspace).projects.alpha.guest_user_ids, [GUEST_ID]);
 });
 
@@ -251,6 +254,7 @@ test("guest invite tolerates permission setup before the user joins the guild", 
   const workspace = createWorkspace();
   seedRegistry(workspace, buildRegistry(workspace));
   const state = readState(workspace.stateDir);
+  state.fixtures.discord.channels = structuredClone(SERVER_CHANNELS);
   state.fixtures.discord.memberRolePut404UserIds = [GUEST_ID];
   writeState(state, workspace.stateDir);
 
@@ -265,6 +269,10 @@ test("guest invite tolerates permission setup before the user joins the guild", 
   assert.deepEqual(registry.projects.alpha.guest_user_ids, [GUEST_ID]);
   assert.deepEqual(registry.projects.alpha.guest_invites, { [GUEST_ID]: ["fake-invite-1"] });
   const discord = readState(workspace.stateDir).fixtures.discord;
+  assert.deepEqual(
+    discord.permissionOverwrites.filter((entry) => entry.type === 0).map((entry) => entry.channelId),
+    ["category-a", "unregistered-child", "channel-beta", "channel-alpha"]
+  );
   assert.equal(discord.permissionOverwrites.some((entry) => entry.overwriteId === GUEST_ID), false);
   assert.deepEqual(discord.memberRolePuts, []);
 });
@@ -273,6 +281,7 @@ test("guest grant fails when the user is not in the guild", async () => {
   const workspace = createWorkspace();
   seedRegistry(workspace, buildRegistry(workspace));
   const state = readState(workspace.stateDir);
+  state.fixtures.discord.channels = structuredClone(SERVER_CHANNELS);
   state.fixtures.discord.memberRolePut404UserIds = [GUEST_ID];
   writeState(state, workspace.stateDir);
 
@@ -284,6 +293,10 @@ test("guest grant fails when the user is not in the guild", async () => {
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr, /Unknown Member/);
   assert.equal(readRegistry(workspace).projects.alpha.guest_user_ids, undefined);
+  assert.equal(
+    readState(workspace.stateDir).fixtures.discord.permissionOverwrites.some((entry) => entry.channelId === "channel-alpha"),
+    false
+  );
   assert.deepEqual(perBotAccessFiles(workspace), []);
 });
 
@@ -343,6 +356,9 @@ test("guest access fails before Discord writes when root credentials are missing
 test("guest access reads an explicitly selected root state directory", async () => {
   const workspace = createWorkspace();
   seedRegistry(workspace, buildRegistry(workspace));
+  const state = readState(workspace.stateDir);
+  state.fixtures.discord.channels = structuredClone(SERVER_CHANNELS);
+  writeState(state, workspace.stateDir);
   const custom = path.join(workspace.homeDir, "custom root");
   fs.mkdirSync(custom);
   fs.writeFileSync(path.join(custom, ".env"), 'DISCORD_BOT_TOKEN="custom-root-token"\n');
@@ -365,6 +381,9 @@ async function overlappingGuestChanges(first, second, mode) {
   registry.projects.alpha.guest_user_ids = [GUEST_ID];
   registry.projects.alpha.guest_invites = { [GUEST_ID]: ["fake-invite-1"] };
   seedRegistry(workspace, registry);
+  const state = readState(workspace.stateDir);
+  state.fixtures.discord.channels = structuredClone(SERVER_CHANNELS);
+  writeState(state, workspace.stateDir);
   const hold = path.join(workspace.tmpDir, "registry-hold");
   const env = { ...preloadEnv(workspace), CCDM_TEST_REGISTRY_HOLD: hold };
   const run = args => runNodeEntrypoint(workspace, "scripts/guest-access.js", { args, env, timeoutMs: 20000 });
@@ -1005,4 +1024,109 @@ test("an invalid guest_mode keeps the Router's last good table and shows in rout
   inject("after-fix");
   await waitFor(() => demo.events.length > 1, () => `owner message after the fix:\n${router.stdout}`);
   assert.deepEqual(demo.events.map(event => event.message_id), ["while-invalid", "after-fix"]);
+});
+
+test("member-overwrites grant and sync skip deleted sibling, category, and deny-list channels with warnings", async () => {
+  const workspace = guestWorkspace(MEMBER_MODE, (registry, discord) => {
+    registry.category_ids = ["category-a", "deleted-cat"];
+    registry.guest_deny_channel_ids = ["deny-category", "deleted-deny"];
+    discord.channels = discord.channels.filter(channel => channel.id !== "channel-beta");
+  });
+
+  const granted = await guestAccess(workspace, "grant", "alpha", GUEST_ID);
+  assert.equal(granted.exitCode, 0, granted.stderr || granted.stdout);
+  assert.match(granted.stderr, /Warning: skipping missing Discord channel deleted-cat \(category_ids\)\./);
+  assert.match(granted.stderr, /Warning: skipping missing Discord channel deleted-deny \(guest_deny_channel_ids\)\./);
+  assert.match(granted.stderr, /Warning: skipping missing Discord channel channel-beta \(project 'beta'\)\./);
+  assert.doesNotMatch(granted.stdout, /not in the server/);
+  assert.deepEqual(
+    discordCalls(workspace),
+    memberOverwriteCalls(GUEST_ID).filter(call => !call.includes("/channels/channel-beta/"))
+  );
+  assert.deepEqual(readRegistry(workspace).projects.alpha.guest_user_ids, [GUEST_ID]);
+
+  const synced = await guestAccess(workspace, "sync", "alpha");
+  assert.equal(synced.exitCode, 0, synced.stderr || synced.stdout);
+  assert.match(synced.stderr, /Warning: skipping missing Discord channel channel-beta \(project 'beta'\)\./);
+  assert.equal(discordCalls(workspace).some(call => /\/channels\/(channel-beta|deleted-cat|deleted-deny)\//.test(call)), false);
+});
+
+test("bare sync skips projects whose own channel is deleted in both modes while targeted commands fail closed", async () => {
+  for (const mode of ["roles", MEMBER_MODE]) {
+    const workspace = guestWorkspace(mode, (registry, discord) => {
+      // Put beta (whose channel is deleted) first so we prove alpha after it still syncs.
+      registry.projects = {
+        beta: {
+          ...registry.projects.beta,
+          ...(mode === "roles" ? { guest_role_id: "beta-role" } : {}),
+          guest_user_ids: [SECOND_ID],
+        },
+        alpha: {
+          ...registry.projects.alpha,
+          ...(mode === "roles" ? { guest_role_id: "alpha-role" } : {}),
+          guest_user_ids: [GUEST_ID],
+        },
+      };
+      discord.channels = discord.channels.filter(channel => channel.id !== "channel-beta");
+    });
+
+    const bare = await guestAccess(workspace, "sync");
+    assert.equal(bare.exitCode, 0, `${mode} bare sync: ${bare.stderr || bare.stdout}`);
+    assert.match(bare.stderr, /Warning: skipping project 'beta': Discord channel channel-beta no longer exists\./);
+    assert.match(bare.stdout, /Synced alpha\./);
+    assert.doesNotMatch(bare.stdout, /Synced beta\./);
+    assert.doesNotMatch(bare.stdout, /not in the server/);
+    assert.equal(discordCalls(workspace).some(call => call.includes("/channels/channel-beta/")), false);
+
+    // Targeted sync, invite, and grant on the deleted project's own channel must fail closed.
+    for (const args of [["sync", "beta"], ["invite", "beta", GUEST_ID], ["grant", "beta", GUEST_ID]]) {
+      const targeted = await guestAccess(workspace, ...args);
+      assert.notEqual(targeted.exitCode, 0, `${mode} ${args.join(" ")} should fail`);
+      assert.match(targeted.stderr, /channel-beta/);
+    }
+  }
+});
+
+test("mid-run 404 Unknown Channel on a denied channel is skipped without misreporting missing member, while 403 fails closed", async () => {
+  // Channel present in GET /guilds/.../channels but deleted before PUT (TOCTOU).
+  const toctou = guestWorkspace(MEMBER_MODE, (_registry, discord) => {
+    discord.missingChannels = ["channel-beta"];
+  });
+  const invited = await guestAccess(toctou, "invite", "alpha", GUEST_ID);
+  assert.equal(invited.exitCode, 0, invited.stderr || invited.stdout);
+  assert.match(invited.stderr, /Warning: skipping deleted Discord channel channel-beta while writing guest deny overwrites\./);
+  assert.doesNotMatch(invited.stdout, /not in the server/);
+  assert.deepEqual(readRegistry(toctou).projects.alpha.guest_user_ids, [GUEST_ID]);
+
+  // 403 Missing Permissions on a denied channel must fail closed.
+  const forbidden = guestWorkspace(MEMBER_MODE, (_registry, discord) => {
+    discord.permissionPut403ChannelIds = ["channel-beta"];
+  });
+  const denied = await guestAccess(forbidden, "invite", "alpha", GUEST_ID);
+  assert.notEqual(denied.exitCode, 0);
+  assert.match(denied.stderr, /403/);
+  assert.equal(readRegistry(forbidden).projects.alpha.guest_user_ids, undefined);
+});
+
+test("unsafe numeric snowflakes fail closed and member-overwrites revoke tolerates a deleted own channel", async () => {
+  const unsafe = guestWorkspace(MEMBER_MODE, (registry) => {
+    // Exceeds Number.MAX_SAFE_INTEGER (precision loss in JSON).
+    registry.guest_deny_channel_ids = [1234567890123456789];
+  });
+  const refused = await guestAccess(unsafe, "grant", "alpha", GUEST_ID);
+  assert.notEqual(refused.exitCode, 0);
+  assert.match(refused.stderr, /exceeds safe integer precision/);
+  assert.equal(readRegistry(unsafe).projects.alpha.guest_user_ids, undefined);
+
+  // Member-overwrites revoke on a deleted own channel still removes the guest cleanly.
+  const deletedOwn = guestWorkspace(MEMBER_MODE, (registry, discord) => {
+    registry.projects.alpha.guest_user_ids = [GUEST_ID];
+    registry.projects.alpha.guest_invites = { [GUEST_ID]: ["fake-invite-1"] };
+    discord.channels = discord.channels.filter(channel => channel.id !== "channel-alpha");
+    discord.missingChannels = ["channel-alpha"];
+  });
+  const revoked = await guestAccess(deletedOwn, "revoke", "alpha", GUEST_ID);
+  assert.equal(revoked.exitCode, 0, revoked.stderr || revoked.stdout);
+  assert.deepEqual(readRegistry(deletedOwn).projects.alpha.guest_user_ids, []);
+  assert.equal(readRegistry(deletedOwn).projects.alpha.guest_invites, undefined);
 });

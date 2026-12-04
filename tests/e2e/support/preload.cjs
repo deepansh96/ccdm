@@ -770,11 +770,23 @@ function routeDiscordApi(url, init = {}) {
   if (url.hostname === "discord.com" && channelPermissionMatch && method === "PUT") {
     const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
     const state = readState();
+    if ((state.fixtures?.discord?.missingChannels || []).includes(channelPermissionMatch[1])) {
+      return response(JSON.stringify({ code: 10003, message: "Unknown Channel" }), {
+        headers: { "content-type": "application/json" },
+        status: 404,
+      });
+    }
+    if ((state.fixtures?.discord?.permissionPut403ChannelIds || []).includes(channelPermissionMatch[1])) {
+      return response(JSON.stringify({ code: 50013, message: "Missing Permissions" }), {
+        headers: { "content-type": "application/json" },
+        status: 403,
+      });
+    }
     if (
       parsedBody.type === 1 &&
       (state.fixtures?.discord?.memberRolePut404UserIds || []).includes(channelPermissionMatch[2])
     ) {
-      return response(JSON.stringify({ message: "Unknown Member" }), {
+      return response(JSON.stringify({ code: 10007, message: "Unknown Member" }), {
         headers: { "content-type": "application/json" },
         status: 404,
       });
@@ -799,7 +811,14 @@ function routeDiscordApi(url, init = {}) {
   // when the channel has no such overwrite.
   if (url.hostname === "discord.com" && channelPermissionMatch && method === "DELETE") {
     const [, channelId, overwriteId] = channelPermissionMatch;
-    const known = channelOverwrites(readState().fixtures?.discord ?? {}, channelId).has(overwriteId);
+    const state = readState();
+    if ((state.fixtures?.discord?.missingChannels || []).includes(channelId)) {
+      return response(JSON.stringify({ code: 10003, message: "Unknown Channel" }), {
+        headers: { "content-type": "application/json" },
+        status: 404,
+      });
+    }
+    const known = channelOverwrites(state.fixtures?.discord ?? {}, channelId).has(overwriteId);
     updateState((state) => {
       state.fixtures.discord.permissionOverwriteDeletes ||= [];
       state.fixtures.discord.permissionOverwriteDeletes.push({
@@ -820,7 +839,7 @@ function routeDiscordApi(url, init = {}) {
   if (url.hostname === "discord.com" && memberRoleMatch && method === "PUT") {
     const state = readState();
     if ((state.fixtures?.discord?.memberRolePut404UserIds || []).includes(memberRoleMatch[2])) {
-      return response(JSON.stringify({ message: "Unknown Member" }), {
+      return response(JSON.stringify({ code: 10007, message: "Unknown Member" }), {
         headers: { "content-type": "application/json" },
         status: 404,
       });
@@ -1492,7 +1511,8 @@ function routeDiscordApi(url, init = {}) {
   const threadMatch = /^\/api\/v10\/channels\/([^/]+)$/.exec(url.pathname);
   if (url.hostname === "discord.com" && threadMatch && method === "GET") {
     const discord = readState().fixtures?.discord ?? {};
-    const channel = (Array.isArray(discord.channels) ? discord.channels : []).find(entry => entry.id === threadMatch[1]);
+    const missing = (discord.missingChannels || []).includes(threadMatch[1]);
+    const channel = missing ? null : (Array.isArray(discord.channels) ? discord.channels : []).find(entry => entry.id === threadMatch[1]);
     return response(JSON.stringify(channel
       ? { ...channel, permission_overwrites: [...channelOverwrites(discord, channel.id).values()] }
       : { code: 10003, message: "Unknown Channel" }), {
