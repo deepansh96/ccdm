@@ -588,8 +588,9 @@ class _ThreadLaunch:
             env["GEMINI_TEXT_REPLY_FALLBACK"] = "0"
         if self.resume:
             env["GEMINI_RESUME_SESSION_ID"] = self.resume
-        if self.env.get("CCDM_AGY_BIN"):
-            env["CCDM_AGY_BIN"] = self.env["CCDM_AGY_BIN"]
+        for variable in ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS", "GEMINI_STEER", "GEMINI_STEER_CONFIRM_TIMEOUT_MS"):
+            if self.env.get(variable):
+                env[variable] = self.env[variable]
         if self.auto_compact_pct is not None:
             env["GEMINI_AUTO_COMPACT_PCT"] = str(self.auto_compact_pct)
         if self.auto_compact_tokens is not None:

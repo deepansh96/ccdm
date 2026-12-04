@@ -67,7 +67,7 @@ _FAILED_LAUNCH_GRACE_MS = 3000
 _MODEL = re.compile(r"[A-Za-z0-9._:-]+")
 _EFFORTS = ("low", "medium", "high", "xhigh")
 # What the bridge needs from the caller's environment on top of the forwarded names.
-_PASSED_THROUGH = ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS")
+_PASSED_THROUGH = ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS", "GEMINI_STEER", "GEMINI_STEER_CONFIRM_TIMEOUT_MS")
 
 
 def _say(message: str = "") -> None:
