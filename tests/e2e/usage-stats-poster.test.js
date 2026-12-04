@@ -3673,6 +3673,20 @@ test("scheduled poster posts a referenced DeepSeek block with the inline used-ba
   assert.doesNotMatch(result.stdout + result.stderr, /sk-fixture-deepseek-key/);
 });
 
+function seedOpenrouterHome(workspace, alias, options = {}) {
+  const home = path.join(workspace.homeDir, alias);
+  fs.mkdirSync(home, { recursive: true });
+  protectDir(home);
+  if (options.marker !== undefined) {
+    fs.writeFileSync(path.join(home, "ccdm-openrouter.json"), `${JSON.stringify(options.marker)}\n`);
+  }
+  if (options.key !== undefined) {
+    fs.writeFileSync(path.join(home, "api-key"), `${options.key}\n`);
+    if (!WIN) fs.chmodSync(path.join(home, "api-key"), options.keyMode ?? 0o600);
+  }
+  return home;
+}
+
 test("poster places DeepSeek and OpenRouter in a separate Others section after Antigravity while keeping pure Codex in Codex", async () => {
   const workspace = createWorkspace();
   const api = await startPosterApi();
@@ -3704,15 +3718,10 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
       key: "sk-fixture-deepseek-key",
       session: true,
     });
-    const openrouterHome = path.join(workspace.homeDir, ".codex-openrouter");
-    fs.mkdirSync(openrouterHome, { recursive: true });
-    fs.chmodSync(openrouterHome, 0o700);
-    fs.writeFileSync(
-      path.join(openrouterHome, "ccdm-openrouter.json"),
-      `${JSON.stringify({ version: 1, provider: "openrouter", model: "~openai/gpt-luna-latest" })}\n`,
-    );
-    fs.writeFileSync(path.join(openrouterHome, "api-key"), "sk-or-v1-fixture-openrouter-key\n", { mode: 0o600 });
-    fs.chmodSync(path.join(openrouterHome, "api-key"), 0o600);
+    const openrouterHome = seedOpenrouterHome(workspace, ".codex-openrouter", {
+      marker: { version: 1, provider: "openrouter", model: "~openai/gpt-luna-latest" },
+      key: "sk-or-v1-fixture-openrouter-key",
+    });
 
     seedPosterWorkspace(workspace, api.baseUrl, {
       deepseek_base_url: deepseekApi.baseUrl,
@@ -3730,13 +3739,16 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
         },
       }, null, 2)}\n`,
     );
+    const responsesPath = path.join(workspace.tmpDir, "codex-stdio-responses.json");
+    fs.writeFileSync(responsesPath, `${JSON.stringify({
+      [codexHomeKey(codexHome)]: {
+        rateLimits: { planType: "chatgpt", primary: { usedPercent: 18, windowDurationMins: 10080 } },
+      },
+    }, null, 2)}\n`);
 
     const result = await runPoster(workspace, {
       env: {
-        CCDM_FIXTURE_CODEX_RATE_LIMITS: JSON.stringify({
-          planType: "chatgpt",
-          primary: { usedPercent: 18, windowDurationMins: 10080 },
-        }),
+        CCDM_TEST_CODEX_STDIO_RESPONSES: responsesPath,
       },
     });
     assert.equal(result.exitCode, 0, result.stderr || result.stdout);
@@ -3748,6 +3760,7 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
     const codexField = payload.embeds[0].fields.find(({ name }) => name === "Codex");
     const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
     assert.match(codexField.value, /\*\*codex-main\*\*/);
+    assert.match(codexField.value, /Weekly:.*18%/);
     assert.doesNotMatch(codexField.value, /deepseek|openrouter/i);
     assert.match(othersField.value, /\*\*deepseek\*\* \(API\)/);
     assert.match(
@@ -3763,6 +3776,17 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
       ],
     );
     assert.doesNotMatch(result.stdout + result.stderr + othersField.value, /sk-or-v1-fixture-openrouter-key/);
+
+    const dryRun = await runScript(workspace, POSTER, {
+      args: ["--dry-run"],
+      env: {
+        CCDM_TEST_CODEX_STDIO_RESPONSES: responsesPath,
+      },
+    });
+    assert.equal(dryRun.exitCode, 0, dryRun.stderr || dryRun.stdout);
+    assert.match(dryRun.stdout, /## Others\n\*\*deepseek\*\* \(API\)/);
+    assert.match(dryRun.stdout, /\*\*openrouter\*\* \(API\)/);
+    assert.doesNotMatch(dryRun.stdout + dryRun.stderr, /sk-or-v1-fixture-openrouter-key/);
   } finally {
     await new Promise((resolve) => openrouterServer.close(resolve));
   }
@@ -3771,40 +3795,185 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
 test("OpenRouter balance responses refuse redirects, malformed payloads, and non-loopback overrides without leaking keys", async () => {
   const workspace = createWorkspace();
   const api = await startPosterApi();
+  let mode = "redirect";
   const openrouterRequests = [];
   const openrouterServer = http.createServer((req, res) => {
     openrouterRequests.push(req.url);
-    res.writeHead(302, { Location: "/leaked-openrouter-redirect" });
-    res.end("sk-or-v1-leaked-body");
+    if (mode === "redirect") {
+      res.writeHead(302, { Location: "/leaked-openrouter-redirect" });
+      res.end("sk-or-v1-leaked-body");
+      return;
+    }
+    if (mode === "malformed") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: { total_credits: true, total_usage: "bad" } }));
+      return;
+    }
+    if (mode === "oversized") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(`{"data":{"total_credits":10,"total_usage":1,"pad":"${"x".repeat(70000)}"}}`);
+      return;
+    }
+    res.writeHead(500);
+    res.end("sk-or-v1-leaked-error");
   });
   await new Promise((resolve) => openrouterServer.listen(0, "127.0.0.1", resolve));
   const openrouterBaseUrl = `http://127.0.0.1:${openrouterServer.address().port}`;
   try {
-    const openrouterHome = path.join(workspace.homeDir, ".codex-openrouter");
-    fs.mkdirSync(openrouterHome, { recursive: true });
-    fs.chmodSync(openrouterHome, 0o700);
-    fs.writeFileSync(
-      path.join(openrouterHome, "ccdm-openrouter.json"),
-      `${JSON.stringify({ version: 1, provider: "openrouter" })}\n`,
-    );
-    fs.writeFileSync(path.join(openrouterHome, "api-key"), "sk-or-v1-secret-test-key\n", { mode: 0o600 });
-    fs.chmodSync(path.join(openrouterHome, "api-key"), 0o600);
+    const openrouterHome = seedOpenrouterHome(workspace, ".codex-openrouter", {
+      marker: { version: 1, provider: "openrouter" },
+      key: "sk-or-v1-secret-test-key",
+    });
     seedPosterWorkspace(workspace, api.baseUrl, { openrouter_base_url: openrouterBaseUrl });
     fs.writeFileSync(
       path.join(workspace.repoDir, "registry.json"),
       `${JSON.stringify({ projects: {}, codex_accounts: { openrouter: openrouterHome } }, null, 2)}\n`,
     );
 
-    const result = await runPoster(workspace);
-    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-    const payload = JSON.parse(api.requests.find((request) => request.method === "POST").body);
-    const othersField = payload.embeds[0].fields.find(({ name }) => name === "Others");
-    assert.ok(othersField);
-    assert.match(othersField.value, /Balance: \*unavailable/);
-    assert.doesNotMatch(othersField.value + result.stdout + result.stderr, /sk-or-v1-secret-test-key|leaked-body/);
+    // 1. Redirect is refused without following Location or leaking the response body/key.
+    const redirectResult = await runPoster(workspace);
+    assert.equal(redirectResult.exitCode, 0, redirectResult.stderr || redirectResult.stdout);
+    const redirectPayload = JSON.parse(api.requests.filter((r) => r.method === "POST").at(-1).body);
+    const redirectOthers = redirectPayload.embeds[0].fields.find(({ name }) => name === "Others");
+    assert.ok(redirectOthers);
+    assert.match(redirectOthers.value, /Balance: \*unavailable \(OpenRouter balance unavailable \(HTTP 302\)\)\*/);
+    assert.doesNotMatch(redirectOthers.value + redirectResult.stdout + redirectResult.stderr, /sk-or-v1-secret-test-key|leaked-body/);
+    assert.ok(openrouterRequests.includes("/api/v1/credits"), "expected OpenRouter credits request to reach the test server");
     assert.equal(openrouterRequests.includes("/leaked-openrouter-redirect"), false);
+
+    // 2. Malformed payload and oversized payload degrade cleanly to unavailable.
+    for (const nextMode of ["malformed", "oversized"]) {
+      mode = nextMode;
+      const beforeCount = openrouterRequests.length;
+      const run = await runPoster(workspace);
+      assert.equal(run.exitCode, 0, run.stderr || run.stdout);
+      assert.ok(openrouterRequests.length > beforeCount, `expected request in ${nextMode} mode`);
+      const payload = JSON.parse(api.requests.filter((r) => r.method === "POST").at(-1).body);
+      const others = payload.embeds[0].fields.find(({ name }) => name === "Others");
+      assert.match(others.value, /Balance: \*unavailable \(OpenRouter balance unavailable\)\*/);
+      assert.doesNotMatch(others.value + run.stdout + run.stderr, /sk-or-v1-secret-test-key/);
+    }
+
+    // 3. Non-loopback openrouter_base_url override is refused by --validate-config.
+    seedPosterWorkspace(workspace, api.baseUrl, { openrouter_base_url: "https://evil.example" });
+    const badConfig = await runScript(workspace, POSTER, { args: ["--validate-config"] });
+    assert.notEqual(badConfig.exitCode, 0);
+    assert.match(badConfig.stderr + badConfig.stdout, /openrouter_base_url|loopback/i);
   } finally {
     await new Promise((resolve) => openrouterServer.close(resolve));
+  }
+});
+
+test("OpenRouter handles credits-403 key-spend fallback, shared keys, edge numbers, dual markers, 4-section embed ordering, and Windows collect-only history cards", async () => {
+  const workspace = createWorkspace();
+  const homeA = seedOpenrouterHome(workspace, "or-a", {
+    marker: { version: 1, provider: "openrouter" },
+    key: "sk-or-v1-shared-key",
+  });
+  const homeB = seedOpenrouterHome(workspace, "or-b", {
+    marker: { version: 1, provider: "openrouter" },
+    key: "sk-or-v1-shared-key",
+  });
+  const dualHome = seedDeepseekHome(workspace, "dual", {
+    marker: { version: 1, provider: "deepseek" },
+    key: "sk-deepseek-dual-key",
+  });
+  fs.writeFileSync(
+    path.join(dualHome, "ccdm-openrouter.json"),
+    `${JSON.stringify({ version: 1, provider: "openrouter" })}\n`,
+  );
+  const boolVersionHome = seedOpenrouterHome(workspace, "bool-ver", {
+    marker: { version: true, provider: "openrouter" },
+    key: "sk-or-v1-bool-key",
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/v1/credits") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "management key required" }));
+      return;
+    }
+    if (req.url === "/api/v1/key") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: { usage: 1.25, usage_daily: 0.12, usage_weekly: 0.55, usage_monthly: 1.25 } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const probe = await new Promise((resolve, reject) => {
+      const child = spawn(PYTHON, ["-c", [
+        "import importlib.util, json, pathlib, sys",
+        "spec = importlib.util.spec_from_file_location('poster', sys.argv[1])",
+        "poster = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(poster)",
+        "home_a, home_b, dual_home, bool_home, base_url = map(str, sys.argv[2:7])",
+        "# Marker bool rejection and dual-marker dedupe",
+        "assert poster.is_openrouter_home(pathlib.Path(bool_home)) is False",
+        "groups = poster._openrouter_account_groups([",
+        "  {'label': 'or-b', 'home': pathlib.Path(home_b)},",
+        "  {'label': 'or-a', 'home': pathlib.Path(home_a)},",
+        "  {'label': 'dual', 'home': pathlib.Path(dual_home)},",
+        "])",
+        "assert len(groups) == 1 and groups[0]['label'] == 'or-a + or-b (shared key)', groups",
+        "# Credits 403 preserves /api/v1/key spend",
+        "bal = poster._openrouter_balance_state('sk-or-v1-shared-key', base_url, poster.fetch_openrouter_balance)",
+        "assert bal['status'] == 'unavailable' and 'HTTP 403' in bal['reason'], bal",
+        "_, lines = poster._openrouter_display(bal)",
+        "assert any('HTTP 403' in l for l in lines) and any('Key spend: $0.12 today · $0.55 7d · $1.25 month' in l for l in lines), lines",
+        "assert lines[-1] == poster.OPENROUTER_FOOTER, lines",
+        "# Rounding sums to 100%, -0.0 normalized, overdrawn shown, overflow rejected",
+        "assert poster._openrouter_non_negative_number(10**400) is None",
+        "assert poster._openrouter_non_negative_number(1e15) is None",
+        "assert str(poster._openrouter_non_negative_number(-0.0)) == '0.0'",
+        "parsed_round = poster.parse_openrouter_credits({'data': {'total_credits': 200, 'total_usage': 115}})",
+        "_, rlines = poster._openrouter_display({'status': 'available', **parsed_round, 'key_info': None})",
+        "assert '**57% used · 43% left**' in rlines[0] and rlines[-1] == poster.OPENROUTER_BALANCE_ONLY_FOOTER, rlines",
+        "parsed_over = poster.parse_openrouter_credits({'data': {'total_credits': 10, 'total_usage': 12.5}})",
+        "_, olines = poster._openrouter_display({'status': 'available', **parsed_over, 'key_info': {'usage': 3.5}})",
+        "assert '(overdrawn $2.50)' in olines[0] and 'Key spend: $3.50 total' in olines[1], olines",
+        "parsed_zero = poster.parse_openrouter_credits({'data': {'total_credits': 0, 'total_usage': 0}})",
+        "_, zlines = poster._openrouter_display({'status': 'available', **parsed_zero, 'key_info': None})",
+        "assert zlines[0] == 'Balance: **$0.00**', zlines",
+        "# Non-loopback origin refused directly",
+        "try:",
+        "  poster.fetch_openrouter_balance('sk-or-v1-shared-key', 'https://evil.example')",
+        "  raise AssertionError('expected PosterError')",
+        "except poster.PosterError:",
+        "  pass",
+        "# 4-section ordering and Others (cont.) packing",
+        "others_vals = poster._pack_field_values([f'**or-{i}** (API)\\n' + ('x' * 600) for i in range(3)])",
+        "assert len(others_vals) == 3",
+        "embed = poster._usage_report_embed(['c'], ['x'], ['a'], others_vals)",
+        "assert [f['name'] for f in embed['fields']] == ['Claude Code', 'Codex', 'Antigravity', 'Others', 'Others (cont.)', 'Others (cont.)']",
+        "# History cards: recorded on Windows collect-only, omitted on macOS",
+        "metrics = poster.collect_openrouter_metrics({}, {'codex_accounts': {'or-a': home_a}}, balance_fetcher=lambda _k, _u: {'total_credits': 20, 'total_usage': 2, 'remaining': 18, 'overdrawn': 0.0, 'key_info': None})",
+        "assert len(metrics) == 1",
+        "poster.COLLECT_ONLY_PLATFORM = False",
+        "assert poster._safe_history_cards(metrics) == []",
+        "poster.COLLECT_ONLY_PLATFORM = True",
+        "cards = poster._safe_history_cards(metrics)",
+        "assert len(cards) == 1 and cards[0]['provider'] == 'openrouter' and cards[0]['remaining'] == 18.0, cards",
+        "print('ALL_OK')",
+      ].join("\n"), path.join(workspace.repoDir, POSTER), homeA, homeB, dualHome, boolVersionHome, baseUrl], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+    assert.match(probe.stdout, /^ALL_OK$/m);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

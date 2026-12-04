@@ -88,6 +88,7 @@ OPENROUTER_KEY_ENDPOINT = "/api/v1/key"
 OPENROUTER_MARKER_MAX_BYTES = 4 * 1024
 OPENROUTER_KEY_MAX_BYTES = 4 * 1024
 OPENROUTER_RESPONSE_MAX_BYTES = 64 * 1024
+OPENROUTER_MAX_USD = 1e12
 OPENROUTER_KEY_PATTERN = re.compile(r"^sk-or-v1-[A-Za-z0-9_-]+$")
 OPENROUTER_FOOTER = "*Balance: whole account · Key spend: this API key*"
 OPENROUTER_BALANCE_ONLY_FOOTER = "*Balance: whole account*"
@@ -2220,13 +2221,13 @@ def fetch_deepseek_balance(key, base_url, opener=None, timeout=10):
     except HTTPError as error:
         # The response body may echo credentials; only the status is surfaced.
         raise PosterHTTPError("DeepSeek balance", error.code) from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError, http.client.HTTPException):
         raise PosterError("DeepSeek balance request failed; check the endpoint and try again") from None
     if len(raw) > DEEPSEEK_RESPONSE_MAX_BYTES:
         raise PosterError("DeepSeek balance response was too large")
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError, RecursionError):
         raise PosterError("DeepSeek balance response was malformed") from None
     return parse_deepseek_balance(payload)
 
@@ -2495,7 +2496,12 @@ def is_openrouter_home(home):
         marker = json.loads(text)
     except (TypeError, ValueError, json.JSONDecodeError):
         return False
-    return isinstance(marker, dict) and marker.get("version") == 1 and marker.get("provider") == "openrouter"
+    return (
+        isinstance(marker, dict)
+        and type(marker.get("version")) is int
+        and marker.get("version") == 1
+        and marker.get("provider") == "openrouter"
+    )
 
 
 def read_openrouter_key(home):
@@ -2518,7 +2524,7 @@ def _openrouter_account_groups(accounts):
     for account in accounts:
         home = account.get("home")
         label = _safe_label(account.get("label"), "OpenRouter")
-        if not is_openrouter_home(home):
+        if is_deepseek_home(home) or not is_openrouter_home(home):
             continue
         key = read_openrouter_key(home)
         if key is None:
@@ -2570,10 +2576,13 @@ def _openrouter_request_origin(base_url):
 def _openrouter_non_negative_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
-    if not math.isfinite(number) or number < 0:
+    try:
+        number = float(value)
+    except OverflowError:
         return None
-    return number
+    if not math.isfinite(number) or number < 0 or number > OPENROUTER_MAX_USD:
+        return None
+    return 0.0 if number == 0 else number
 
 
 def parse_openrouter_credits(payload):
@@ -2586,10 +2595,12 @@ def parse_openrouter_credits(payload):
     if total_credits is None or total_usage is None:
         raise PosterError("OpenRouter credits response was malformed")
     remaining = max(0.0, total_credits - total_usage)
+    overdrawn = max(0.0, total_usage - total_credits)
     return {
         "total_credits": total_credits,
         "total_usage": total_usage,
-        "remaining": remaining,
+        "remaining": 0.0 if remaining == 0 else remaining,
+        "overdrawn": 0.0 if overdrawn == 0 else overdrawn,
     }
 
 
@@ -2599,7 +2610,7 @@ def parse_openrouter_key_info(payload):
     if not isinstance(data, dict):
         return None
     spend = {}
-    for field in ("usage", "usage_daily", "usage_weekly", "usage_monthly", "limit", "limit_remaining"):
+    for field in ("usage", "usage_daily", "usage_weekly", "usage_monthly"):
         value = _openrouter_non_negative_number(data.get(field))
         if value is not None:
             spend[field] = value
@@ -2625,22 +2636,33 @@ def _openrouter_get_json(origin, endpoint, key, label, opener=None, timeout=10):
             raw = response.read(OPENROUTER_RESPONSE_MAX_BYTES + 1)
     except HTTPError as error:
         raise PosterHTTPError(label, error.code) from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError, http.client.HTTPException):
         raise PosterError(f"{label} request failed; check the endpoint and try again") from None
     if len(raw) > OPENROUTER_RESPONSE_MAX_BYTES:
         raise PosterError(f"{label} response was too large")
     try:
         return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError, RecursionError):
         raise PosterError(f"{label} response was malformed") from None
+
+
+def _openrouter_credits_error_reason(error):
+    if isinstance(error, PosterHTTPError):
+        return f"OpenRouter balance unavailable (HTTP {error.status})"
+    return "OpenRouter balance unavailable"
 
 
 def fetch_openrouter_balance(key, base_url, opener=None, timeout=10):
     """Fetch OpenRouter account credits and best-effort key spend."""
     origin = _openrouter_request_origin(base_url)
-    credits_data = parse_openrouter_credits(
-        _openrouter_get_json(origin, OPENROUTER_CREDITS_ENDPOINT, key, "OpenRouter credits", opener=opener, timeout=timeout)
-    )
+    credits_data = None
+    credits_error = None
+    try:
+        credits_data = parse_openrouter_credits(
+            _openrouter_get_json(origin, OPENROUTER_CREDITS_ENDPOINT, key, "OpenRouter credits", opener=opener, timeout=timeout)
+        )
+    except PosterError as error:
+        credits_error = error
     key_info = None
     try:
         key_info = parse_openrouter_key_info(
@@ -2648,18 +2670,29 @@ def fetch_openrouter_balance(key, base_url, opener=None, timeout=10):
         )
     except PosterError:
         key_info = None
-    return {**credits_data, "key_info": key_info}
+    if credits_data is not None:
+        return {**credits_data, "key_info": key_info}
+    if key_info is not None:
+        return {
+            "status": "unavailable",
+            "reason": _openrouter_credits_error_reason(credits_error),
+            "key_info": key_info,
+        }
+    raise credits_error
 
 
 def _openrouter_balance_state(key, base_url, fetcher):
     if key is None:
         return {"status": "unavailable", "reason": "OpenRouter API key unavailable"}
     try:
-        return {"status": "available", **fetcher(key, base_url)}
+        fetched = fetcher(key, base_url)
     except PosterHTTPError as error:
         return {"status": "unavailable", "reason": f"OpenRouter balance unavailable (HTTP {error.status})"}
     except PosterError:
         return {"status": "unavailable", "reason": "OpenRouter balance unavailable"}
+    if isinstance(fetched, dict) and fetched.get("status") == "unavailable":
+        return fetched
+    return {"status": "available", **fetched}
 
 
 def _fmt_usd(amount):
@@ -2673,33 +2706,36 @@ def _openrouter_display(balance):
     if isinstance(balance, dict) and balance.get("status") == "available":
         total = balance["total_credits"]
         remaining = balance["remaining"]
+        overdrawn = balance.get("overdrawn", 0.0)
+        overdrawn_suffix = f" (overdrawn {_fmt_usd(overdrawn)})" if overdrawn > 0 else ""
         if total > 0:
             used_pct = max(0.0, min(100.0, (1.0 - remaining / total) * 100.0))
-            left_pct = max(0.0, min(100.0, (remaining / total) * 100.0))
+            used_int = int(round(used_pct))
+            left_int = 100 - used_int
             filled = int(round(used_pct / 100.0 * 15))
             bar = f"`[{'#' * filled}{'.' * (15 - filled)}]`"
             text_lines.append(
-                f"Balance: {bar} **{used_pct:.0f}% used · {left_pct:.0f}% left**"
-                f" · {_fmt_usd(remaining)} of {_fmt_usd(total)}"
+                f"Balance: {bar} **{used_int}% used · {left_int}% left**"
+                f" · {_fmt_usd(remaining)} of {_fmt_usd(total)}{overdrawn_suffix}"
             )
         else:
-            text_lines.append(f"Balance: **{_fmt_usd(remaining)}**")
-        key_info = balance.get("key_info") if isinstance(balance.get("key_info"), dict) else {}
-        spend_parts = []
-        if "usage_daily" in key_info:
-            spend_parts.append(f"{_fmt_usd(key_info['usage_daily'])} today")
-        if "usage_weekly" in key_info:
-            spend_parts.append(f"{_fmt_usd(key_info['usage_weekly'])} 7d")
-        if "usage_monthly" in key_info:
-            spend_parts.append(f"{_fmt_usd(key_info['usage_monthly'])} month")
-        if not spend_parts and "usage" in key_info:
-            spend_parts.append(f"{_fmt_usd(key_info['usage'])} total")
-        if spend_parts:
-            has_key_spend = True
-            text_lines.append("Key spend: " + " · ".join(spend_parts))
+            text_lines.append(f"Balance: **{_fmt_usd(remaining)}**{overdrawn_suffix}")
     else:
         reason = _safe_label(balance.get("reason") if isinstance(balance, dict) else None, "not reported")
         text_lines.append(f"Balance: *unavailable ({reason})*")
+    key_info = balance.get("key_info") if isinstance(balance, dict) and isinstance(balance.get("key_info"), dict) else {}
+    spend_parts = []
+    if "usage_daily" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_daily'])} today")
+    if "usage_weekly" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_weekly'])} 7d")
+    if "usage_monthly" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_monthly'])} month")
+    if not spend_parts and "usage" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage'])} total")
+    if spend_parts:
+        has_key_spend = True
+        text_lines.append("Key spend: " + " · ".join(spend_parts))
     text_lines.append(OPENROUTER_FOOTER if has_key_spend else OPENROUTER_BALANCE_ONLY_FOOTER)
     return list(text_lines), list(text_lines)
 
@@ -2728,11 +2764,12 @@ def collect_openrouter_metrics(config, registry, balance_fetcher=None):
     return metrics
 
 
-def _openrouter_home_report(home, label, balance_fetcher=None):
+def _openrouter_home_report(home, label, balance_fetcher=None, base_url=None):
     fetcher = balance_fetcher or fetch_openrouter_balance
-    balance = _openrouter_balance_state(read_openrouter_key(home), OPENROUTER_DEFAULT_BASE_URL, fetcher)
+    safe_label = _safe_label(label, "OpenRouter")
+    balance = _openrouter_balance_state(read_openrouter_key(home), base_url or OPENROUTER_DEFAULT_BASE_URL, fetcher)
     _, text_lines = _openrouter_display(balance)
-    return "\n".join([f"**{label}** (API)"] + text_lines)
+    return "\n".join([f"**{safe_label}** (API)"] + text_lines)
 
 
 def collect_codex_metrics(
