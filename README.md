@@ -306,10 +306,10 @@ scripts/ccdm start-gemini-session my-project
 `scripts/gemini-bridge.js` runs `agy acp`, agy's Agent Client Protocol server, in the project directory and talks to it over stdio. Like Codex, the bridge is a Router client with a launch key and no Discord token. The scoped Discord tools reach Gemini as an MCP server attached to that one agy session, so no agy config file is written.
 
 - **Model and thinking level:** `gemini_model` (or `model`) and `gemini_effort` (`low`, `medium`, `high`, `xhigh`) in the project entry. Unset, the bridge uses `gemini-4-neon` at `high`. Any model `agy models` lists works, including a level suffix such as `gemini-4-neon-xhigh`. An unknown model fails the launch with the list agy offers.
-- **Messages during a turn:** ACP cannot steer a running turn. A message sent while Gemini works gets ⏳, and every waiting message goes into the next turn together.
+- **Messages during a turn:** A message sent while Gemini works steers the running turn over `agy acp` (the agent reads it after the current model or tool step finishes, without aborting the step). Messages fall back to queueing with ⏳ — and run together in the next turn — when the session is `/pause`d, during `/compact` or auto-compaction, if `agy` rejects steering (for example while waiting on a permission or question), or if a user message is already queued ahead of them. Set `GEMINI_STEER=0` to disable steering and queue all mid-turn messages instead.
 - **Tools:** agy's tool permission requests are approved automatically (`agy acp --dangerously-skip-permissions`), the way Codex sessions run with approvals off.
 - **Text replies:** a turn that ends with text but no successful `reply` call posts that text, so an answer is never lost. Set `"text_reply_fallback": false` in the project entry to turn this off, for the project and its Gemini threads.
-- **Auto-compaction:** after a completed turn whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (queueing any incoming messages with ⏳; held while `/pause`d). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable). You can also set an explicit token cap (`gemini_auto_compact_tokens`); when both apply, the stricter limit triggers first — because **50% is on by default**, setting only `gemini_auto_compact_tokens` to a value higher than 50% of the model's window still triggers at 50% unless `"gemini_auto_compact_pct": 0` is also set. Both settings are configured in `registry.json` (top-level or per project, with project overriding top-level; the launchers pass them to the bridge as `GEMINI_AUTO_COMPACT_PCT` / `GEMINI_AUTO_COMPACT_TOKENS`).
+- **Auto-compaction:** after a completed turn (including a steered turn) whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (incoming messages during compaction queue with ⏳ and never steer; compaction is held while `/pause`d). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable). You can also set an explicit token cap (`gemini_auto_compact_tokens`); when both apply, the stricter limit triggers first — because **50% is on by default**, setting only `gemini_auto_compact_tokens` to a value higher than 50% of the model's window still triggers at 50% unless `"gemini_auto_compact_pct": 0` is also set. Both settings are configured in `registry.json` (top-level or per project, with project overriding top-level; the launchers pass them to the bridge as `GEMINI_AUTO_COMPACT_PCT` / `GEMINI_AUTO_COMPACT_TOKENS`).
 - **`/clear` and `/restart`:** `/clear` cancels any turn and opens a fresh agy session. A turn that ignores the cancel for 15 s stops the session (restart it) rather than leaving it stuck. `/restart` waits for agy itself to exit before relaunching.
 - **Other binary:** `CCDM_AGY_BIN` names another agy binary. Under an account home it must be agy itself, not a bash or zsh wrapper script; the launch refuses one.
 
@@ -430,7 +430,7 @@ Every Claude, Codex and Gemini project or thread session exposes three tools (ab
 
 Delivery is asynchronous and never steers an active turn:
 
-- **Own turn:** Claude holds Agent Messages until the running turn ends (delivering one per turn end, oldest first); Codex queues them as their own turn without `turn/steer`; Gemini runs each as its own prompt without batching. `/pause` and thread bootstrap hold them in all three providers; a held request whose `expires_at` passes while waiting is dropped.
+- **Own turn:** Claude holds Agent Messages until the running turn ends (delivering one per turn end, oldest first); Codex queues them as their own turn without `turn/steer`; Gemini queues each as its own prompt without steering or batching. `/pause` and thread bootstrap hold them in all three providers; a held request whose `expires_at` passes while waiting is dropped.
 - **Marked and untrusted:** every delivered Agent Message names the sender (`sender="agent"` in Claude; a `[Agent Request …]` / `[Agent Reply …]` header in Codex and Gemini). Every session's instructions remind the agent that an Agent Request is from another agent, not from you, never authorizes destructive, irreversible or outward-facing work, and that `reply` still posts only in its own conversation.
 - **Delivery across reconnects and Router restarts:** each delivery is acknowledged once held and deduplicated by `delivery_id`; an unacknowledged delivery is re-sent if the same launch reconnects (including after a Router restart), while a new launch receives nothing from before it started.
 
@@ -1236,6 +1236,8 @@ Leftover Bot Pool fields (`pool`, `max_pool_size`, `project_bot_role_id`, `bot_i
 | `CCDM_GEMINI_LAUNCH_TIMEOUT_S` | `120` | Gemini launch timeout |
 | `GEMINI_AUTO_COMPACT_PCT` | `50` | Gemini auto-compaction percentage threshold (`1`–`99`, or `0` to disable); set by the Gemini launchers from `gemini_auto_compact_pct` in `registry.json` |
 | `GEMINI_AUTO_COMPACT_TOKENS` | — | Optional Gemini auto-compaction token cap (`0` disables); set by the Gemini launchers from `gemini_auto_compact_tokens` in `registry.json` |
+| `GEMINI_STEER` | on | `0` (or `false`/`no`/`off`) disables Gemini mid-turn steering and restores pure queueing with ⏳ |
+| `GEMINI_STEER_CONFIRM_TIMEOUT_MS` | `5000` | Longest wait for `agy` to confirm a Gemini mid-turn steer handoff before releasing message ingress (so `/clear` and `/restart` never block) |
 | `CODEX_BRIDGE_TRANSCRIBE_AUDIO` | on | `0` turns off voice transcription in the Codex and Gemini bridges |
 | `CCDM_AGY_BIN` | `agy` on `PATH` | The agy binary |
 | `CCDM_AGY_TIMEOUT_SECONDS` | `30` | The usage poster's limit on `agy /usage` |
@@ -1323,7 +1325,6 @@ Discord access is contained by the Router. The root bot token lives only in root
 - Claude OAuth tokens can expire after an account is idle; they refresh on the next login or session.
 - Live usage API data needs the macOS Keychain (local stats work everywhere). The service installers are macOS LaunchAgents.
 - Voice message transcription needs `whisper` (optional).
-- Gemini cannot steer a running turn; mid-turn messages wait for the next turn.
 - **Remote VM sessions** are not supported with the Router yet: a remote session would need its own connection to the local Router (tracked as issue #125). Deregister unused VM projects rather than giving a VM a Discord token. Projects whose `path` starts with `remote:` get no Thread Conversations.
 
 ## File Structure
