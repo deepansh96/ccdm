@@ -1410,8 +1410,6 @@ test("same-chunk handoff update (flushWithUpdate), image attachment steer, and �
   );
   const ownMessage = webhookMessages(afterFlush)[0];
   assert.ok(ownMessage);
-  // Allow Turn 1's finalizeTurn() to finish clearing activeTurn after posting the fallback reply.
-  await new Promise((resolve) => setTimeout(resolve, 150));
 
   // 2. Image attachment steer + 👍 reaction steer into Turn 2.
   const shotUrl = "https://cdn.discordapp.com/attachments/demo/img-steer/shot.png";
@@ -1462,5 +1460,16 @@ test("same-chunk handoff update (flushWithUpdate), image attachment steer, and �
   );
   assert.match(steers(workspace)[2].text, /User Owner reacted 👍 to your message/);
   assert.deepEqual(overlaps(workspace), []);
-  assert.deepEqual(botReactions(done).filter(([, emoji]) => emoji === "⏳"), []);
+  // None of the steered inputs (owner-2, owner-img-steer, reaction) may ever receive ⏳.
+  assert.deepEqual(botReactions(done).filter(([id, emoji]) => id !== "owner-3" && emoji === "⏳"), []);
+  // If owner-3 arrived during Turn 1's finalizeTurn() teardown under parallel load, its ⏳ must be cleared.
+  if (botReactions(done).some(([id, emoji]) => id === "owner-3" && emoji === "⏳")) {
+    await waitForState(
+      workspace,
+      (next) => (next.fixtures.discord.reactionDeletes ?? []).some(
+        ({ messageId, emoji }) => messageId === "owner-3" && decodeURIComponent(emoji) === "⏳",
+      ),
+      15000,
+    );
+  }
 });
