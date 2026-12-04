@@ -14,21 +14,27 @@
 // instruction is appended to the session's system prompt (agy's
 // `_meta.antigravity.systemPrompt.append`), so no bootstrap turn is needed.
 //
-// ACP runs one prompt at a time and cannot steer a running one, so a message
-// that arrives mid-turn is queued (⏳) and every queued message goes into the
-// next turn together. Tool permission requests are approved, as Codex
-// sessions run with approvals off. A turn that ends without a `reply` call
-// but with text posts that text (GEMINI_TEXT_REPLY_FALLBACK=0 turns this
-// off). The context percentage comes from ACP `usage_update`.
+// Mid-turn owner/guest messages steer the running turn by sending another
+// `session/prompt` (agy hands the running turn's baton to the new prompt and
+// reads it after the current model/tool step; GEMINI_STEER=0 restores
+// queueing). Messages that arrive while paused, compacting, when a steer is
+// rejected, or behind queued user messages are queued (⏳) and go into the
+// next turn together; Agent Messages never steer and always run in a prompt of
+// their own. Tool permission requests are approved, as Codex sessions run with
+// approvals off. A turn that ends without a `reply` call but with text posts
+// that text (GEMINI_TEXT_REPLY_FALLBACK=0 turns this off). The context
+// percentage comes from ACP `usage_update`.
 //
 // Environment: CCDM_ROUTER_KEY_FILE, CCDM_GEMINI_PROJECT, CHANNEL_ID (the
 // thread id in thread mode), PROJECT_DIR; optional GEMINI_MODEL and
 // GEMINI_EFFORT (agy's model and thinking level; a model id with a level
-// suffix such as gemini-4-neon-high also works), GEMINI_AUTO_COMPACT_PCT
-// (1-99% of reported context window, default 50; 0 disables) and
-// GEMINI_AUTO_COMPACT_TOKENS (positive integer token count; 0 disables; when a
-// completed turn reaches either threshold, the bridge runs `/compact` before
-// the next turn), GEMINI_RESUME_SESSION_ID,
+// suffix such as gemini-4-neon-high also works), GEMINI_STEER (default 1;
+// 0/false/no/off disables mid-turn steering and restores queueing),
+// GEMINI_STEER_CONFIRM_TIMEOUT_MS (handoff wait bound in ms, default 5000),
+// GEMINI_AUTO_COMPACT_PCT (1-99% of reported context window, default 50; 0
+// disables) and GEMINI_AUTO_COMPACT_TOKENS (positive integer token count; 0
+// disables; when a completed turn reaches either threshold, the bridge runs
+// `/compact` before the next turn), GEMINI_RESUME_SESSION_ID,
 // CCDM_AGY_HOME, CCDM_AGY_BIN, CCDM_CHANNEL_READY_FILE, and the thread variables
 // CCDM_THREAD_ID, CCDM_THREAD_BOOTSTRAP_FILE, CCDM_THREAD_ACTIVITY_FILE and
 // CCDM_THREAD_BOOT_TIMEOUT_S, which work as in the Codex bridge.
@@ -106,6 +112,9 @@ const AGY_HOME = process.env.CCDM_AGY_HOME && path.resolve(process.env.CCDM_AGY_
   ? path.resolve(process.env.CCDM_AGY_HOME) : "";
 const AGY_SHELL_DIR = path.join(__dirname, "agy-shell");
 const TEXT_REPLY_FALLBACK = process.env.GEMINI_TEXT_REPLY_FALLBACK !== "0";
+const STEER_ENABLED = !["0", "false", "no", "off"].includes(
+  String(process.env.GEMINI_STEER ?? "1").toLowerCase());
+const STEER_CONFIRM_TIMEOUT_MS = Number(process.env.GEMINI_STEER_CONFIRM_TIMEOUT_MS) || 5000;
 const AUDIO_TRANSCRIPTION_ENABLED = !["0", "false", "no", "off"].includes(
   String(process.env.CODEX_BRIDGE_TRANSCRIBE_AUDIO || "").toLowerCase());
 const AUDIO_TRANSCRIPTION_COMMAND = process.env.CODEX_BRIDGE_AUDIO_TRANSCRIPTION_COMMAND || "whisper";
@@ -158,15 +167,12 @@ const SYSTEM_INSTRUCTION = [
 
 let agyProcess = null;
 let acp = null;
+let acpClosed = false;
 let sessionId = null;
 let configOptions = [];
-let turnActive = false;
-let turnIsCompaction = false;
-let turnUsedTokens = 0;
-let turnContextSize = 0;
-let turnReplied = false;
-let turnReplyCalls = new Map();
-let turnText = "";
+let activeTurn = null;
+let lastResumedInputReceiptId = null;
+let nextInputSeq = 0;
 let pendingThreadPreamble = "";
 let pendingCompactionChannelId = null;
 let pendingCompactionAuto = null;
@@ -178,12 +184,10 @@ let bridgeStopping = false;
 let messageQueue = [];
 let typingInterval = null;
 let projectChannelId = CHANNEL_ID;
-let activeOutputChannelId = null;
 let activeReminderContext = null;
 let lastOwnerInteraction = null;
 let pendingInputNeededResumeTurnId = null;
 let sessionTerminationPromise = null;
-let activeTurnPromise = null;
 
 function setBridgePaused(paused) {
   bridgePaused = paused;
@@ -348,6 +352,7 @@ function startAgy() {
   if (AGY_HOME) refuseShellWrapper(bin);
   console.log(`Starting ${bin} acp in ${PROJECT_DIR}${AGY_HOME ? ` with home ${AGY_HOME}` : ""}`);
   const [command, args] = agyCommand(bin, ["acp", "--dangerously-skip-permissions"]);
+  acpClosed = false;
   agyProcess = rememberSpawn(spawn(command, args, {
     cwd: PROJECT_DIR,
     stdio: ["pipe", "pipe", "pipe"],
@@ -356,8 +361,13 @@ function startAgy() {
   }));
   agyProcess.stderr.setEncoding("utf8");
   agyProcess.stderr.on("data", (data) => console.log(`[agy stderr] ${data.trim()}`));
-  agyProcess.on("error", (error) => void exitAfterRuntimeLoss(`agy could not start: ${error.message}`));
+  agyProcess.on("error", (error) => {
+    acpClosed = true;
+    acp?.failAll(error);
+    void exitAfterRuntimeLoss(`agy could not start: ${error.message}`);
+  });
   agyProcess.on("exit", (code, signal) => {
+    acpClosed = true;
     acp?.failAll(new Error("agy exited"));
     void exitAfterRuntimeLoss(`agy acp exited with ${signal || `code ${code}`}`);
   });
@@ -394,38 +404,40 @@ function isReplyTool(name) {
 // A `reply` call that has not failed counts as answered: one still running
 // (or one agy never reported finished) may have posted already, and a
 // duplicate is worse than relying on it.
-const turnReplyAttempted = () => turnReplied || [...turnReplyCalls.values()].some((status) => status !== "failed");
+const turnReplyAttempted = (turn) => Boolean(turn)
+  && (turn.replied || [...turn.replyCalls.values()].some((status) => status !== "failed"));
 
 function handleNotification(message) {
   if (message.method !== "session/update") return;
   const params = message.params || {};
   if (sessionId && params.sessionId && params.sessionId !== sessionId) return;
   const update = params.update || {};
+  const turn = activeTurn && !activeTurn.finalizing ? activeTurn : null;
   switch (update.sessionUpdate) {
     case "agent_message_chunk":
-      if (turnActive && update.content?.type === "text") turnText += update.content.text || "";
+      if (turn && update.content?.type === "text") turn.text += update.content.text || "";
       break;
     case "tool_call":
     case "tool_call_update": {
-      if (!turnActive) break;
+      if (!turn) break;
       const id = update.toolCallId || "";
-      if (isReplyTool(update.name || update.title) && !turnReplyCalls.has(id)) turnReplyCalls.set(id, "pending");
-      if (!turnReplyCalls.has(id)) break;
+      if (isReplyTool(update.name || update.title) && !turn.replyCalls.has(id)) turn.replyCalls.set(id, "pending");
+      if (!turn.replyCalls.has(id)) break;
       if (update.status === "completed") {
-        turnReplyCalls.set(id, "completed");
-        if (!turnReplied) markReplied(THREAD_ACTIVITY_FILE);
-        turnReplied = true;
+        turn.replyCalls.set(id, "completed");
+        if (!turn.replied) markReplied(THREAD_ACTIVITY_FILE);
+        turn.replied = true;
       } else if (update.status === "failed") {
-        turnReplyCalls.set(id, "failed");
+        turn.replyCalls.set(id, "failed");
       }
       break;
     }
     case "usage_update":
       if (Number.isFinite(update.size) && update.size > 0 && Number.isFinite(update.used) && update.used >= 0) {
-        if (!turnIsCompaction) {
-          if (turnActive) {
-            turnUsedTokens = update.used;
-            turnContextSize = update.size;
+        if (!activeTurn?.isCompaction) {
+          if (turn) {
+            turn.usedTokens = update.used;
+            turn.contextSize = update.size;
           }
           discordTransport.setContextPct(Math.round((update.used / update.size) * 100));
         }
@@ -575,13 +587,13 @@ function splitMessage(text, limit = 2000) {
   return chunks;
 }
 
-async function sendToDiscord(text, channelId = activeOutputChannelId || projectChannelId) {
+// Where the running turn's output goes, following a Router channel move.
+const outputChannelId = () => activeTurn?.channelId || projectChannelId;
+
+async function sendToDiscord(text, channelId = outputChannelId()) {
   if (!text.trim()) return [];
   return await discordTransport.send(channelId, splitMessage(text));
 }
-
-// Where the running turn's output goes, following a Router channel move.
-const outputChannelId = () => activeOutputChannelId || projectChannelId;
 
 async function startTyping(channelId) {
   stopTyping();
@@ -654,152 +666,402 @@ function effectiveAutoCompactThreshold(contextSize) {
   return AUTO_COMPACT_TOKENS || pctLimit;
 }
 
-// One ACP prompt. `source` is the owner message it answers, for Conversation
-// Reminders; `suppress` hides its text (a /compact). The caller has checked
-// that no other prompt runs: ACP takes one at a time per session.
-async function runTurn(blocks, channelId, source = null, { suppress = false, agentStarted = false, isCompaction = false } = {}) {
-  turnActive = true;
-  turnIsCompaction = Boolean(isCompaction);
-  turnUsedTokens = 0;
-  turnContextSize = 0;
-  turnReplied = false;
-  turnReplyCalls = new Map();
-  turnText = "";
-  activeOutputChannelId = channelId;
-  const turnId = randomUUID();
-  // A thread restarted without new messages tells the agent where it is in
-  // its next turn, instead of a turn of its own the agent would answer.
-  const prompt = !suppress && pendingThreadPreamble
-    ? [{ type: "text", text: pendingThreadPreamble }, ...blocks]
-    : blocks;
-  if (!suppress) pendingThreadPreamble = "";
-  markTurn(THREAD_ACTIVITY_FILE, true, "completed", { agentStarted: Boolean(agentStarted) });
-  if (source?.reminderAssignment) {
-    activeReminderContext = {
-      ...reminderEventContext(source.reminderAssignment, turnId),
-      interaction_id: source.id,
-      source_message_id: source.id,
-      initiator_id: source.author.id,
-    };
-    await reminderAdapter.writeActiveContext(activeReminderContext).catch(() => {});
-    if (pendingInputNeededResumeTurnId) {
-      await reminderAdapter.emitEvent("work_resumed", activeReminderContext, {
-        source_message_id: source.id, resumed_from_turn_id: pendingInputNeededResumeTurnId,
-      }).catch(() => {});
-      pendingInputNeededResumeTurnId = null;
-    }
-  } else {
-    activeReminderContext = null;
-    await reminderAdapter.clearActiveContext().catch(() => {});
-  }
-  if (!suppress) await startTyping(channelId).catch(() => {});
-
-  let outcome = "completed";
-  let errorText = null;
-  try {
-    // A /clear or stop that began while this turn was setting up has
-    // already sent its cancel, so the prompt never starts.
-    const result = sessionResetting || bridgeStopping
-      ? { stopReason: "cancelled" }
-      : await acp.request("session/prompt", { sessionId, prompt });
-    const stopReason = result?.stopReason;
-    if (stopReason === "cancelled") outcome = "interrupted";
-    else if (stopReason === "refusal") {
-      outcome = "failed";
-      errorText = "The model refused to continue this request.";
-    }
-    console.log(`[turn] Finished (${stopReason || "no stop reason"})`);
-  } catch (error) {
-    outcome = "failed";
-    errorText = error.message || String(error);
-    console.error(`[turn] session/prompt failed: ${errorText}`);
-  }
-  stopTyping();
-
-  const context = activeReminderContext;
-  const quiet = bridgeStopping || sessionResetting;
-  if (!suppress && !quiet && outcome === "completed" && !turnReplyAttempted() && TEXT_REPLY_FALLBACK && turnText.trim()) {
-    try {
-      const sent = await sendToDiscord(turnText.trim(), outputChannelId());
-      if (sent.length) markReplied(THREAD_ACTIVITY_FILE);
-      if (context) {
-        for (const message of sent) await reminderAdapter.recordDeliveredReply(context, message.id).catch(() => {});
-      }
-    } catch (error) {
-      console.error(`Text reply fallback failed: ${error.code || error.message}`);
-    }
-  }
-  if (errorText && !quiet && !suppress) {
-    await sendToDiscord(`**Error:** ${errorText}`, outputChannelId()).catch(() => {});
-  }
-  if (context) {
-    const receipts = await reminderAdapter.receiptsForTurn(context.provider_session_id, context.provider_turn_id);
-    if (receipts.some((receipt) => receipt.disposition === "input-needed")) {
-      pendingInputNeededResumeTurnId = context.provider_turn_id;
-    }
-    const answered = receipts.filter((receipt) => receipt.interaction_id === context.interaction_id);
-    if (outcome === "completed" && answered.length > 0) {
-      await reminderAdapter.emitEvent("turn_completed", context, {
-        delivered_message_ids: answered.map((receipt) => receipt.message_id),
-        source_message_id: context.source_message_id,
-      }).catch(() => {});
-    }
-    await reminderAdapter.removeTurnReceipts(context.provider_session_id, context.provider_turn_id).catch(() => {});
-  }
-  activeReminderContext = null;
-  await reminderAdapter.clearActiveContext().catch(() => {});
-  const liveQuiet = bridgeStopping || sessionResetting;
-  const autoThreshold = effectiveAutoCompactThreshold(turnContextSize);
-  if (autoThreshold > 0 && !turnIsCompaction && !suppress && !liveQuiet && outcome === "completed" && turnUsedTokens > 0) {
-    if (turnUsedTokens < autoThreshold) {
-      autoCompactCooldownTurns = 0;
-      autoCompactJustSucceeded = false;
-    } else if (autoCompactJustSucceeded) {
-      // Compaction just succeeded on the prior turn yet usage stayed >= threshold; cool down before retrying.
-      autoCompactJustSucceeded = false;
-      autoCompactCooldownTurns = 2;
-    } else if (autoCompactCooldownTurns > 0) {
-      autoCompactCooldownTurns -= 1;
-    } else if (!pendingCompactionChannelId) {
-      const pctLimit = AUTO_COMPACT_PCT > 0 && turnContextSize > 0
-        ? Math.floor((turnContextSize * AUTO_COMPACT_PCT) / 100)
-        : 0;
-      pendingCompactionChannelId = outputChannelId();
-      pendingCompactionAuto = {
-        used: turnUsedTokens,
-        pct: turnContextSize > 0 ? Math.round((turnUsedTokens / turnContextSize) * 100) : null,
-        threshold: autoThreshold,
-        thresholdPct: pctLimit > 0 && autoThreshold === pctLimit ? AUTO_COMPACT_PCT : null,
-      };
-    }
-  }
-  turnActive = false;
-  turnIsCompaction = false;
-  turnUsedTokens = 0;
-  turnContextSize = 0;
-  activeOutputChannelId = null;
-  markTurn(THREAD_ACTIVITY_FILE, false, outcome, { agentStarted: Boolean(agentStarted) });
-  return outcome;
+function createTurn({ channelId, suppress = false, isCompaction = false, agentStarted = false, runAfterTurn = true }) {
+  let doneResolve;
+  const donePromise = new Promise((resolve) => { doneResolve = resolve; });
+  return {
+    id: randomUUID(),
+    channelId,
+    suppress: Boolean(suppress),
+    isCompaction: Boolean(isCompaction),
+    agentStarted: Boolean(agentStarted),
+    runAfterTurn: Boolean(runAfterTurn),
+    promptSent: false,
+    finalizing: false,
+    currentPrompt: null,
+    candidateSteer: null,
+    replied: false,
+    replyCalls: new Map(),
+    text: "",
+    usedTokens: 0,
+    contextSize: 0,
+    contextChain: Promise.resolve(),
+    doneResolve,
+    donePromise,
+  };
 }
 
-// Whether a new prompt may start now.
-const canPrompt = () => !bridgePaused && !sessionResetting && !bridgeStopping && !turnActive && !pendingCompactionChannelId && Boolean(sessionId);
+const hasQueuedUserInput = () => messageQueue.some((item) => !item.agentMessage);
+// Whether a new logical turn may start now.
+const canPrompt = () => !bridgePaused && !sessionResetting && !bridgeStopping
+  && !activeTurn && !pendingCompactionChannelId && Boolean(sessionId);
+// Whether mid-turn owner/guest input may steer the running turn via baton handoff.
+const canSteer = () => STEER_ENABLED && !bridgePaused && !sessionResetting && !bridgeStopping
+  && Boolean(sessionId) && Boolean(activeTurn) && !activeTurn.suppress && !activeTurn.finalizing
+  && activeTurn.promptSent && Boolean(activeTurn.currentPrompt) && !activeTurn.candidateSteer
+  && !hasQueuedUserInput();
 
-function startTurn(blocks, channelId, source, options) {
-  const turnPromise = runTurn(blocks, channelId, source, options)
-    .catch((error) => console.error("Turn failed:", error))
-    .finally(() => {
-      if (activeTurnPromise === turnPromise) activeTurnPromise = null;
-      void afterTurn();
-    });
-  activeTurnPromise = turnPromise;
-  return turnPromise;
+function insertMessageBySeq(item) {
+  const index = messageQueue.findIndex((queued) => queued.seq > item.seq);
+  if (index === -1) messageQueue.push(item);
+  else messageQueue.splice(index, 0, item);
+}
+
+async function enqueueFallback(handle) {
+  if (sessionResetting || bridgeStopping) return;
+  const item = { blocks: handle.blocks, msg: handle.msg, channelId: handle.channelId, seq: handle.seq, dequeued: false };
+  insertMessageBySeq(item);
+  if (handle.msg && !handle.msg.synthetic) {
+    await discordTransport.react(handle.msg, "⏳").catch(() => {});
+    if (item.dequeued) discordTransport.removeOwnReaction(handle.msg, "⏳").catch(() => {});
+  }
+  if (canPrompt()) void afterTurn();
+}
+
+async function applySteerContext(turn, msg) {
+  if (bridgeStopping || sessionResetting || activeTurn !== turn) return;
+  if (!msg) return;
+  if (
+    activeReminderContext &&
+    msg.author?.id === activeReminderContext.owner_id &&
+    (!msg.reminderAssignment || msg.reminderAssignment.assignment_generation === activeReminderContext.assignment_generation)
+  ) {
+    const prevContext = activeReminderContext;
+    const updated = {
+      ...prevContext,
+      interaction_id: msg.id,
+      source_message_id: msg.id,
+      initiator_id: msg.author.id,
+    };
+    // Write active-gemini-<pid>.json before emitting work_resumed so concurrent
+    // MCP replies see the steered interaction as quickly as possible.
+    activeReminderContext = updated;
+    await reminderAdapter.writeActiveContext(updated).catch(() => {});
+    if (bridgeStopping || sessionResetting || activeTurn !== turn) return;
+    const receipts = await reminderAdapter.receiptsForTurn(prevContext.provider_session_id, prevContext.provider_turn_id);
+    if (bridgeStopping || sessionResetting || activeTurn !== turn) return;
+    const latestQuestion = receipts.filter((receipt) => receipt.disposition === "input-needed").at(-1);
+    if (latestQuestion && latestQuestion.event_id !== lastResumedInputReceiptId) {
+      await reminderAdapter.emitEvent("work_resumed", prevContext, {
+        source_message_id: msg.id,
+        resumed_from_turn_id: prevContext.provider_turn_id,
+      }).catch(() => {});
+      lastResumedInputReceiptId = latestQuestion.event_id;
+    }
+  } else if (!activeReminderContext && msg.reminderAssignment && msg.author?.id === msg.reminderAssignment.owner_id) {
+    // Owner input joining an agent-started or guest-started turn claims reminder context.
+    activeReminderContext = {
+      ...reminderEventContext(msg.reminderAssignment, turn.id),
+      interaction_id: msg.id,
+      source_message_id: msg.id,
+      initiator_id: msg.author.id,
+    };
+    await reminderAdapter.writeActiveContext(activeReminderContext).catch(() => {});
+    if (bridgeStopping || sessionResetting || activeTurn !== turn) return;
+    if (pendingInputNeededResumeTurnId) {
+      const resumedFrom = pendingInputNeededResumeTurnId;
+      pendingInputNeededResumeTurnId = null;
+      await reminderAdapter.emitEvent("work_resumed", activeReminderContext, {
+        source_message_id: msg.id,
+        resumed_from_turn_id: resumedFrom,
+      }).catch(() => {});
+    }
+  }
+}
+
+function sendPromptRequest(turn, handle, prompt) {
+  acp.request("session/prompt", { sessionId, prompt }).then(
+    (result) => onPromptSettled(turn, handle, null, result),
+    (error) => onPromptSettled(turn, handle, error, null),
+  );
+}
+
+function onPromptSettled(turn, handle, error, result) {
+  // 1. Terminal agy exit: settle once across both slots.
+  if (acpClosed) {
+    turn.currentPrompt = null;
+    const cand = turn.candidateSteer;
+    turn.candidateSteer = null;
+    cand?.confirmResolve?.();
+    void finalizeTurn(turn, "failed", error?.message || "agy exited");
+    return;
+  }
+  if (turn.finalizing) {
+    if (handle === turn.candidateSteer) {
+      turn.candidateSteer = null;
+      handle.confirmResolve?.();
+    } else if (handle === turn.currentPrompt) {
+      turn.currentPrompt = null;
+    }
+    return;
+  }
+  // 2. Candidate steer rejected while currentPrompt stays active (e.g. permission/question wait).
+  if (handle === turn.candidateSteer && error && turn.currentPrompt) {
+    turn.candidateSteer = null;
+    handle.confirmReject?.(error);
+    return;
+  }
+  // 3. Baton handoff: currentPrompt settled while candidateSteer is in flight.
+  if (handle === turn.currentPrompt && turn.candidateSteer) {
+    const next = turn.candidateSteer;
+    turn.currentPrompt = next;
+    turn.candidateSteer = null;
+    let p1Error = null;
+    if (error) {
+      p1Error = error.message || String(error);
+      console.error(`[turn] Prior prompt failed during steer handoff: ${p1Error}`);
+    } else if (result?.stopReason === "refusal") {
+      p1Error = "The model refused to continue this request.";
+      console.log("[turn] Prior prompt refused during steer handoff");
+    }
+    if (p1Error) {
+      // Drop pre-error partial text so it does not leak onto the steered prompt's fallback.
+      turn.text = "";
+      if (!bridgeStopping && !sessionResetting && !turn.suppress) {
+        void sendToDiscord(`**Error:** ${p1Error}`, turn.channelId || projectChannelId).catch(() => {});
+      }
+    }
+    if (!sessionResetting && !bridgeStopping) {
+      if (next.msg) {
+        const isOwner = Boolean(next.msg.reminderAssignment && next.msg.author?.id === next.msg.reminderAssignment.owner_id);
+        const isThreadDriver = THREAD_MODE && !next.msg.synthetic;
+        if (turn.agentStarted && (isOwner || isThreadDriver)) {
+          turn.agentStarted = false;
+          clearAgentStarted(THREAD_ACTIVITY_FILE);
+        }
+      }
+      turn.contextChain = turn.contextChain
+        .then(() => applySteerContext(turn, next.msg))
+        .catch((err) => console.error(`[steer] Reminder context update failed: ${err?.message || err}`));
+    }
+    next.confirmResolve?.();
+    return;
+  }
+  // 4. Final prompt of the logical turn settled.
+  if (handle === turn.currentPrompt && !turn.candidateSteer) {
+    turn.currentPrompt = null;
+    let outcome = "completed";
+    let errorText = null;
+    if (error) {
+      outcome = "failed";
+      errorText = error.message || String(error);
+      console.error(`[turn] session/prompt failed: ${errorText}`);
+    } else {
+      const stopReason = result?.stopReason;
+      if (stopReason === "cancelled") {
+        outcome = "interrupted";
+      } else if (stopReason === "refusal") {
+        outcome = "failed";
+        errorText = "The model refused to continue this request.";
+      }
+      console.log(`[turn] Finished (${stopReason || "no stop reason"})`);
+    }
+    void finalizeTurn(turn, outcome, errorText);
+    return;
+  }
+  // 5. Defensive: candidate resolved without error while currentPrompt still pending.
+  if (handle === turn.candidateSteer && !error && turn.currentPrompt) {
+    turn.candidateSteer = null;
+    handle.confirmResolve?.();
+  }
+}
+
+async function finalizeTurn(turn, outcome, errorText) {
+  if (turn.finalizing) return;
+  turn.finalizing = true;
+  stopTyping();
+  try {
+    await turn.contextChain;
+    const context = activeReminderContext;
+    const quiet = bridgeStopping || sessionResetting;
+    if (!turn.suppress && !quiet && outcome === "completed" && !turnReplyAttempted(turn) && TEXT_REPLY_FALLBACK && turn.text.trim()) {
+      try {
+        const sent = await sendToDiscord(turn.text.trim(), turn.channelId || projectChannelId);
+        if (sent.length) markReplied(THREAD_ACTIVITY_FILE);
+        if (context) {
+          for (const message of sent) await reminderAdapter.recordDeliveredReply(context, message.id).catch(() => {});
+        }
+      } catch (error) {
+        console.error(`Text reply fallback failed: ${error.code || error.message}`);
+      }
+    }
+    if (errorText && !quiet && !turn.suppress) {
+      await sendToDiscord(`**Error:** ${errorText}`, turn.channelId || projectChannelId).catch(() => {});
+    }
+    if (context) {
+      const receipts = await reminderAdapter.receiptsForTurn(context.provider_session_id, context.provider_turn_id);
+      const latestQuestion = receipts.filter((receipt) => receipt.disposition === "input-needed").at(-1);
+      if (latestQuestion && latestQuestion.event_id !== lastResumedInputReceiptId) {
+        pendingInputNeededResumeTurnId = context.provider_turn_id;
+      }
+      const answered = receipts.filter((receipt) => receipt.interaction_id === context.interaction_id);
+      if (outcome === "completed" && answered.length > 0) {
+        await reminderAdapter.emitEvent("turn_completed", context, {
+          delivered_message_ids: answered.map((receipt) => receipt.message_id),
+          source_message_id: context.source_message_id,
+        }).catch(() => {});
+      }
+      await reminderAdapter.removeTurnReceipts(context.provider_session_id, context.provider_turn_id).catch(() => {});
+    }
+    activeReminderContext = null;
+    await reminderAdapter.clearActiveContext().catch(() => {});
+    const liveQuiet = bridgeStopping || sessionResetting;
+    const autoThreshold = effectiveAutoCompactThreshold(turn.contextSize);
+    if (autoThreshold > 0 && !turn.isCompaction && !turn.suppress && !liveQuiet && outcome === "completed" && turn.usedTokens > 0) {
+      if (turn.usedTokens < autoThreshold) {
+        autoCompactCooldownTurns = 0;
+        autoCompactJustSucceeded = false;
+      } else if (autoCompactJustSucceeded) {
+        // Compaction just succeeded on the prior turn yet usage stayed >= threshold; cool down before retrying.
+        autoCompactJustSucceeded = false;
+        autoCompactCooldownTurns = 2;
+      } else if (autoCompactCooldownTurns > 0) {
+        autoCompactCooldownTurns -= 1;
+      } else if (!pendingCompactionChannelId) {
+        const pctLimit = AUTO_COMPACT_PCT > 0 && turn.contextSize > 0
+          ? Math.floor((turn.contextSize * AUTO_COMPACT_PCT) / 100)
+          : 0;
+        pendingCompactionChannelId = turn.channelId || projectChannelId;
+        pendingCompactionAuto = {
+          used: turn.usedTokens,
+          pct: turn.contextSize > 0 ? Math.round((turn.usedTokens / turn.contextSize) * 100) : null,
+          threshold: autoThreshold,
+          thresholdPct: pctLimit > 0 && autoThreshold === pctLimit ? AUTO_COMPACT_PCT : null,
+        };
+      }
+    }
+  } finally {
+    if (activeTurn === turn) activeTurn = null;
+    markTurn(THREAD_ACTIVITY_FILE, false, outcome, { agentStarted: turn.agentStarted });
+    turn.doneResolve(outcome);
+    if (turn.runAfterTurn) void afterTurn();
+  }
+}
+
+// Starts one logical turn and dispatches its first ACP `session/prompt`.
+// `source` is the owner message it answers, for Conversation Reminders;
+// `suppress` hides its text (a /compact). Returns once the prompt is written;
+// mid-turn owner/guest messages may hand off the baton via steerActiveTurn()
+// until finalizeTurn() settles the logical turn.
+async function startTurn(
+  blocks,
+  channelId,
+  source = null,
+  { suppress = false, agentStarted = false, isCompaction = false, runAfterTurn = true, existingTurn = null } = {},
+) {
+  const turn = existingTurn || createTurn({
+    channelId,
+    suppress,
+    isCompaction,
+    agentStarted,
+    runAfterTurn,
+  });
+  activeTurn = turn;
+  lastResumedInputReceiptId = null;
+  try {
+    // A thread restarted without new messages tells the agent where it is in
+    // its next turn, instead of a turn of its own the agent would answer.
+    const prompt = !turn.suppress && pendingThreadPreamble
+      ? [{ type: "text", text: pendingThreadPreamble }, ...blocks]
+      : blocks;
+    if (!turn.suppress) pendingThreadPreamble = "";
+    markTurn(THREAD_ACTIVITY_FILE, true, "completed", { agentStarted: turn.agentStarted });
+    if (source?.reminderAssignment) {
+      activeReminderContext = {
+        ...reminderEventContext(source.reminderAssignment, turn.id),
+        interaction_id: source.id,
+        source_message_id: source.id,
+        initiator_id: source.author.id,
+      };
+      await reminderAdapter.writeActiveContext(activeReminderContext).catch(() => {});
+      if (pendingInputNeededResumeTurnId) {
+        const resumedFrom = pendingInputNeededResumeTurnId;
+        pendingInputNeededResumeTurnId = null;
+        await reminderAdapter.emitEvent("work_resumed", activeReminderContext, {
+          source_message_id: source.id,
+          resumed_from_turn_id: resumedFrom,
+        }).catch(() => {});
+      }
+    } else {
+      activeReminderContext = null;
+      await reminderAdapter.clearActiveContext().catch(() => {});
+    }
+    if (!turn.suppress) void startTyping(turn.channelId).catch(() => {});
+    // A /clear or stop that began while this turn was setting up has
+    // already sent its cancel, so the prompt never starts.
+    if (bridgeStopping || sessionResetting || !sessionId) {
+      await finalizeTurn(turn, "interrupted", null);
+      return;
+    }
+    const handle = { seq: 0, msg: source, blocks: prompt, channelId: turn.channelId };
+    turn.currentPrompt = handle;
+    turn.promptSent = true;
+    sendPromptRequest(turn, handle, prompt);
+  } catch (error) {
+    await finalizeTurn(turn, "failed", error.message || String(error));
+  }
+}
+
+async function enqueueUserMessage(blocks, msg, channelId, seq) {
+  const item = { blocks, msg, channelId, seq, dequeued: false };
+  insertMessageBySeq(item);
+  if (msg && !msg.synthetic) {
+    await discordTransport.react(msg, "⏳").catch(() => {});
+    if (item.dequeued) discordTransport.removeOwnReaction(msg, "⏳").catch(() => {});
+  }
+  if (canPrompt()) await processQueue();
+}
+
+async function steerActiveTurn(turn, blocks, msg, channelId, seq) {
+  if (!canSteer() || activeTurn !== turn) {
+    await enqueueUserMessage(blocks, msg, channelId, seq);
+    return;
+  }
+  let confirmResolve;
+  let confirmReject;
+  const confirmed = new Promise((resolve, reject) => {
+    confirmResolve = resolve;
+    confirmReject = reject;
+  });
+  const candidate = { seq, msg, blocks, channelId, confirmResolve, confirmReject };
+  turn.candidateSteer = candidate;
+  sendPromptRequest(turn, candidate, blocks);
+
+  let fallbackPromise = null;
+  const settled = confirmed.then(
+    () => ({ ok: true }),
+    (error) => {
+      if (!fallbackPromise) {
+        console.log(`[steer] Failed (${error.message || error}), queuing instead`);
+        fallbackPromise = enqueueFallback(candidate);
+      }
+      return fallbackPromise.then(() => ({ ok: false, error }));
+    },
+  );
+
+  let timer;
+  const outcome = await Promise.race([
+    settled,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), STEER_CONFIRM_TIMEOUT_MS);
+      timer?.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+
+  if (outcome.timedOut) {
+    console.log(`[steer] Handoff confirmation timed out after ${STEER_CONFIRM_TIMEOUT_MS} ms; continuing without blocking ingress`);
+    return;
+  }
+  if (!outcome.ok) return;
+  await turn.contextChain;
+  console.log(`[steer] Injected into active turn ${turn.id}`);
 }
 
 async function afterTurn() {
   // A /clear or a stop takes over from here.
   if (bridgeStopping || sessionResetting || !sessionId) return;
-  if (pendingCompactionChannelId && !turnActive && !(pendingCompactionAuto && bridgePaused)) {
+  if (pendingCompactionChannelId && !activeTurn && !(pendingCompactionAuto && bridgePaused)) {
     const channelId = pendingCompactionChannelId;
     const autoInfo = pendingCompactionAuto;
     pendingCompactionChannelId = null;
@@ -807,13 +1069,14 @@ async function afterTurn() {
     await startCompaction(channelId, autoInfo);
     return;
   }
-  processQueue();
+  await processQueue();
 }
 
-// Every queued owner/guest message goes into one turn, in arrival order; it
-// answers the owner's latest queued message. An Agent Message is never batched
-// with other queued input and runs as a prompt of its own.
-function processQueue() {
+// Queued owner/guest messages (from /pause, compaction, or a rejected steer)
+// go into one turn, in arrival order; it answers the owner's latest queued
+// message. An Agent Message is never batched with other queued input and runs
+// as a prompt of its own.
+async function processQueue() {
   if (!canPrompt()) return;
   if (messageQueue.length > 0) {
     messageQueue = messageQueue.filter((item) => {
@@ -827,12 +1090,15 @@ function processQueue() {
   if (messageQueue.length === 0) return;
   if (messageQueue[0].agentMessage) {
     const item = messageQueue.shift();
-    startTurn(item.blocks, item.channelId, null, { agentStarted: true });
+    item.dequeued = true;
+    await startTurn(item.blocks, item.channelId, null, { agentStarted: true });
     return;
   }
   const queued = [];
   while (messageQueue.length > 0 && !messageQueue[0].agentMessage) {
-    queued.push(messageQueue.shift());
+    const item = messageQueue.shift();
+    item.dequeued = true;
+    queued.push(item);
   }
   for (const item of queued) {
     if (item.msg && !item.msg.synthetic) discordTransport.removeOwnReaction(item.msg, "⏳").catch(() => {});
@@ -844,25 +1110,34 @@ function processQueue() {
       ...item.blocks,
     ]);
   const source = queued.map((item) => item.msg).filter((msg) => msg?.reminderAssignment).at(-1) || null;
-  startTurn(blocks, queued.at(-1).channelId, source);
+  await startTurn(blocks, queued.at(-1).channelId, source);
 }
 
 async function routeInput(blocks, msg, channelId) {
   if (bridgeStopping) return;
-  if (!canPrompt() || messageQueue.length > 0) {
-    messageQueue.push({ blocks, msg, channelId });
-    if (msg && !msg.synthetic) await discordTransport.react(msg, "⏳").catch(() => {});
-    if (canPrompt()) processQueue();
+  const seq = ++nextInputSeq;
+  if (canSteer()) {
+    await steerActiveTurn(activeTurn, blocks, msg, channelId, seq);
     return;
   }
-  startTurn(blocks, channelId, msg);
+  if (!canPrompt() || messageQueue.length > 0) {
+    await enqueueUserMessage(blocks, msg, channelId, seq);
+    return;
+  }
+  await startTurn(blocks, channelId, msg);
 }
 
 async function startCompaction(channelId, autoInfo = null) {
   // The turn is claimed before the notice posts, so a message arriving
-  // meanwhile queues instead of starting a second prompt.
-  turnActive = true;
-  turnIsCompaction = true;
+  // meanwhile queues instead of starting a second prompt or steering.
+  const turn = createTurn({
+    channelId: projectChannelId,
+    suppress: true,
+    isCompaction: true,
+    agentStarted: Boolean(autoInfo),
+    runAfterTurn: false,
+  });
+  activeTurn = turn;
   const targetSessionId = sessionId;
   const startNotice = autoInfo
     ? (autoInfo.thresholdPct
@@ -871,23 +1146,13 @@ async function startCompaction(channelId, autoInfo = null) {
     : "Compaction started.";
   await sendToDiscord(startNotice, channelId).catch(() => {});
   if (bridgeStopping || sessionResetting || !sessionId || sessionId !== targetSessionId) {
-    turnActive = false;
-    turnIsCompaction = false;
-    if (!bridgeStopping && !sessionResetting && sessionId && sessionId !== targetSessionId) processQueue();
+    if (activeTurn === turn) activeTurn = null;
+    turn.doneResolve("interrupted");
+    if (!bridgeStopping && !sessionResetting && sessionId && sessionId !== targetSessionId) void afterTurn();
     return;
   }
-  const outcome = await new Promise((resolve) => {
-    const turnPromise = runTurn([{ type: "text", text: "/compact" }], projectChannelId, null, {
-      suppress: true,
-      agentStarted: Boolean(autoInfo),
-      isCompaction: true,
-    })
-      .then(resolve, () => resolve("failed"))
-      .finally(() => {
-        if (activeTurnPromise === turnPromise) activeTurnPromise = null;
-      });
-    activeTurnPromise = turnPromise;
-  });
+  await startTurn([{ type: "text", text: "/compact" }], projectChannelId, null, { existingTurn: turn });
+  const outcome = await turn.donePromise;
   if (bridgeStopping || sessionResetting || !sessionId || sessionId !== targetSessionId || outcome === "interrupted") return;
   if (outcome === "completed") {
     autoCompactCooldownTurns = 0;
@@ -907,13 +1172,12 @@ async function startCompaction(channelId, autoInfo = null) {
 // the cancel fails the caller: the session cannot take another prompt.
 const CANCEL_TIMEOUT_MS = Number(process.env.GEMINI_CANCEL_TIMEOUT_MS) || 15000;
 async function cancelActiveTurn() {
-  if (!turnActive || !sessionId) return;
-  acp.notify("session/cancel", { sessionId });
-  const pending = activeTurnPromise;
-  if (!pending) return;
+  const turn = activeTurn;
+  if (!turn || !sessionId) return;
+  if (turn.promptSent) acp.notify("session/cancel", { sessionId });
   let timer;
   const stopped = await Promise.race([
-    pending.then(() => true, () => true),
+    turn.donePromise.then(() => true, () => true),
     new Promise((resolve) => { timer = setTimeout(() => resolve(false), CANCEL_TIMEOUT_MS); }),
   ]);
   clearTimeout(timer);
@@ -1076,12 +1340,14 @@ async function clearSession(channelId) {
   }
   messageQueue = kept;
   for (const item of dropped) {
+    item.dequeued = true;
     if (item.msg && !item.msg.synthetic) discordTransport.removeOwnReaction(item.msg, "⏳").catch(() => {});
   }
   pendingCompactionChannelId = null;
   pendingCompactionAuto = null;
   autoCompactCooldownTurns = 0;
   autoCompactJustSucceeded = false;
+  lastResumedInputReceiptId = null;
   try {
     await cancelActiveTurn();
     await recordSessionTermination();
@@ -1101,7 +1367,7 @@ async function clearSession(channelId) {
   } finally {
     sessionResetting = false;
   }
-  processQueue();
+  void afterTurn();
 }
 
 async function handleCommand(msg, text, channelId) {
@@ -1122,9 +1388,9 @@ async function handleCommand(msg, text, channelId) {
       await discordTransport.react(msg, "🔄").catch(() => {});
       if (sessionResetting || !sessionId) {
         await sendToDiscord("Compaction skipped: the conversation is being cleared.", channelId);
-      } else if (turnActive && turnIsCompaction) {
+      } else if (activeTurn?.isCompaction) {
         await sendToDiscord("Compaction is already running.", channelId);
-      } else if (turnActive) {
+      } else if (activeTurn) {
         pendingCompactionChannelId = channelId;
         pendingCompactionAuto = null;
         await sendToDiscord("Compaction queued.", channelId);
@@ -1238,7 +1504,9 @@ function applyProjectScope(scope) {
   if (THREAD_MODE || !scope?.channel_id || scope.channel_id === projectChannelId) return;
   const previous = projectChannelId;
   projectChannelId = scope.channel_id;
-  if (activeOutputChannelId === previous) activeOutputChannelId = projectChannelId;
+  if (activeTurn?.channelId === previous) activeTurn.channelId = projectChannelId;
+  if (activeTurn?.currentPrompt?.channelId === previous) activeTurn.currentPrompt.channelId = projectChannelId;
+  if (activeTurn?.candidateSteer?.channelId === previous) activeTurn.candidateSteer.channelId = projectChannelId;
   if (pendingCompactionChannelId === previous) pendingCompactionChannelId = projectChannelId;
   for (const queued of messageQueue) if (queued.channelId === previous) queued.channelId = projectChannelId;
   console.log(`Router moved this session to channel ${projectChannelId}`);
@@ -1295,7 +1563,7 @@ async function startThreadConversation() {
     threadPreamble = String(bootstrap.preamble || "");
     const hasInput = Boolean(bootstrap.starter) || (Array.isArray(bootstrap.messages) && bootstrap.messages.length > 0);
     if (hasInput) {
-      startTurn([{ type: "text", text: threadBootstrapText(bootstrap) }], projectChannelId, source);
+      await startTurn([{ type: "text", text: threadBootstrapText(bootstrap) }], projectChannelId, source);
     } else {
       // A restart (/restart, /clear, /config) brings no message to answer:
       // the preamble rides along with the next one instead.
@@ -1336,6 +1604,7 @@ async function shutdown(code = 0) {
   bridgeStopping = true;
   console.log("Shutting down...");
   stopTyping();
+  await activeTurn?.contextChain.catch(() => {});
   await recordSessionTermination();
   await reminderAdapter.clearActiveContext().catch(() => {});
   discordTransport.destroy();
@@ -1382,12 +1651,12 @@ async function onAgentMessage(event) {
   }
   const blocks = [{ type: "text", text: formatAgentMessageTurn(event) }];
   if (!canPrompt() || messageQueue.length > 0) {
-    messageQueue.push({ blocks, msg: null, channelId: projectChannelId, agentMessage: event });
+    messageQueue.push({ blocks, msg: null, channelId: projectChannelId, agentMessage: event, seq: ++nextInputSeq, dequeued: false });
     console.log(`[agent-message] Queued ${event.kind} ${event.request_id}`);
-    if (canPrompt()) processQueue();
+    if (canPrompt()) await processQueue();
     return;
   }
-  startTurn(blocks, projectChannelId, null, { agentStarted: true });
+  await startTurn(blocks, projectChannelId, null, { agentStarted: true });
 }
 
 async function connectDiscord() {
