@@ -8,7 +8,7 @@ triggers:
 edges:
   - target: context/discord-security.md
     condition: always before changing guest permissions
-last_updated: 2026-11-10
+last_updated: 2026-12-04
 ---
 
 # Manage Guest Access
@@ -36,9 +36,11 @@ last_updated: 2026-11-10
 - Do not send a generic guild invite.
 - Guests receive text, history, attachments, reactions, and thread replies, not voice access.
 - Plan A access is restricted by the root `AGENTS.md` rules.
+- `grant` and `sync` add member-level view denies on every other managed channel and category, which hides channels a person could see through their own roles. When guests must keep that access, set the project's `guest_mode` to `registry-only` first; then `grant`/`revoke` touch only `guest_user_ids` (plus recorded invites and any leftover guest role, leaving member overwrites untouched), `sync` skips the project, and managed grants elsewhere allow that channel for its own guests instead of denying it.
 - Never give the Windows bot server-wide Manage Roles to make guests work: it could then hand out the Mac's guest roles.
 - In `"member-overwrites"` mode nothing outside the project channels, `category_ids`, `guest_deny_channel_ids` and their children is touched. Elsewhere in the server a guest sees whatever `@everyone` sees.
 - Revoke every guest before changing `guest_mode`. A mode does not clean up what another mode wrote: `"none"` leaves a member overwrite in place, and `"member-overwrites"` never removes a role.
+- Stale deleted channel or category IDs in `registry.json` (`category_ids`, `guest_deny_channel_ids`, or sibling project `channel_id`s) are skipped with a warning during `invite`, `grant`, and `sync`, and bare `sync` skips any project whose own channel no longer exists with a warning; targeted `invite`/`grant`/`sync <project>` still fails closed if the target project's own channel is missing, and `403` permission errors always fail closed. Clean up warned IDs from `registry.json` promptly (especially deleted categories whose former children are no longer covered by `category_ids`).
 
 ## Verify
 - [ ] Guest sees the target channel and no other managed project channel.

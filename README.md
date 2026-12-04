@@ -782,6 +782,19 @@ This creates a one-use invite that lasts 7 days, and a per-project guest role na
 
 A target is a project name, a channel ID, or a thread ID or link (which acts on the thread's parent project). The Router reloads guests from `registry.json`, so a guest reaches the project session on their next message, and a revoked one stops at once, with no restart. Guests can drive the project's channel and threads. They can never reach root.
 
+When people already see a project channel through their own Discord roles and must keep every other channel and thread they see, set `"guest_mode": "registry-only"` on that project in `registry.json`:
+
+- `grant` checks that the user is in the server (a read-only lookup), then adds them to `guest_user_ids`. It creates no guest role and changes no permission overwrite or member role.
+- `revoke` removes the user from `guest_user_ids`, deletes any invite recorded for them, leaves channel overwrites untouched, and takes any leftover managed guest role off them.
+- `invite` is refused, since an invite would have to grant channel access.
+- `sync`, including a bare `sync` over every project, skips the project.
+- `list` marks it `(registry-only)`, and `grant` and `list` warn when a guest role from managed mode is still set.
+- A managed `grant` or `sync` for another project still denies its guests every other managed channel, except that a guest who is also on a registry-only project's list gets a member allow on that project's channel, so they keep it.
+
+The per-project default, `"managed"`, uses the registry's top-level `guest_mode` (`roles` or `member-overwrites`; top-level `"none"` still refuses `invite`, `grant` and `sync` everywhere). Any other per-project value fails `invite`, `grant`, `revoke` and `sync` before anything is written, and `list` shows it as invalid. Every command takes a numeric Discord user ID (17-20 digits).
+
+To switch an existing managed project, set the mode, then `revoke` and `grant` each guest again: the revoke takes any old guest role off them. Member-level overwrites a managed grant wrote on other channels stay until you remove them in Discord.
+
 ## Project Conversation state
 
 The opt-in [Project Conversation state service](docs/conversation-reminders.md) sends **Conversation Reminders**. It records owner replies, `/close`, reopening and due times for registered channels and their threads. It watches every project channel as a read-only Router client and sends a `👀` as the root bot one hour after a conversation starts awaiting the owner. While reminders are ignored the gap grows to 2, 4, 6 … hours and settles at one a day.
@@ -805,7 +818,7 @@ scripts/conversation-reminder-service.py status   # per-channel readiness
 
 Ask root for it by messaging `usage`, `limits` or `how much usage left`.
 
-For a report covering Claude, Codex, DeepSeek and Antigravity, posted to a Discord channel on a schedule, see the [Scheduled Usage Stats Poster](#scheduled-usage-stats-poster).
+For a report covering Claude, Codex, Antigravity and third-party API accounts (DeepSeek, OpenRouter), posted to a Discord channel on a schedule, see the [Scheduled Usage Stats Poster](#scheduled-usage-stats-poster).
 
 ## Commands
 
@@ -966,7 +979,7 @@ python3 scripts/usage-stats-poster.py --dry-run      # preview: prints every emb
 | `discord_channel_id` | The channel the report posts to |
 | `history_db_path` | Where the history database lives (optional) |
 | `claude_api_accounts` | `[{path, label}]` Claude API-key config directories to estimate costs for |
-| `deepseek_balance_references` | Optional display budgets, see [DeepSeek in the report](#deepseek-in-the-report) |
+| `deepseek_balance_references` | Optional display budgets, see [Others (DeepSeek and OpenRouter) in the report](#others-deepseek-and-openrouter-in-the-report) |
 
 Install the schedule:
 
@@ -1007,7 +1020,7 @@ rm ~/Library/LaunchAgents/com.discord.usage-stats-poster.plist
 
 ### What the report shows
 
-Each post is one text embed, with no image. A provider section longer than one embed field (1024 characters) continues in fields named `Claude Code (cont.)`, `Codex (cont.)` or `Antigravity (cont.)`, split only between account or model-group blocks. Only a single block longer than a whole field is truncated. An embed over Discord's 25-field or 6000-character limit drops trailing continuation fields, marking the last one kept as truncated, while each provider keeps its first field.
+Each post is one text embed, with no image. A provider section longer than one embed field (1024 characters) continues in fields named `Claude Code (cont.)`, `Codex (cont.)`, `Antigravity (cont.)` or `Others (cont.)`, split only between account or model-group blocks. Only a single block longer than a whole field is truncated. An embed over Discord's 25-field or 6000-character limit drops trailing continuation fields, marking the last one kept as truncated, while each provider keeps its first field.
 
 **Claude Code (subscription accounts)**
 
@@ -1034,7 +1047,11 @@ Each post is one text embed, with no image. A provider section longer than one e
 - Each other home in `gemini_accounts` is asked too, with that home as `HOME`. With more than one account every block is headed `<alias> · <group>` (your own home is the alias naming `~`, else `agy`), and a missing home is one unavailable line.
 - A machine with no agy binary, no `~/.gemini/antigravity-cli` directory and no other account gets no Antigravity field. Otherwise a missing binary, an expired sign-in, a timeout or unreadable output is one short `*Usage unavailable: <reason>*` line, and the rest of the report is unchanged.
 
-### DeepSeek in the report
+### Others (DeepSeek and OpenRouter) in the report
+
+Configured third-party API Codex Homes appear in a separate **Others** section after **Antigravity** (omitted when neither DeepSeek nor OpenRouter is configured), keeping the **Codex** section strictly for OpenAI Codex accounts.
+
+**DeepSeek**
 
 A configured Codex Home that carries the `ccdm-deepseek.json` setup marker is reported from DeepSeek instead of the Codex rate-limit request. (A DeepSeek-backed session still runs through the Codex app-server; only this query is skipped.)
 
@@ -1057,7 +1074,15 @@ Without a reference the block shows the real amounts only, with no percentage or
 
 Each entry is a `{currency, amount}` pair: `currency` is `USD` or `CNY`, and `amount` a positive decimal string. Extra fields, floats, zero and negative values are rejected at validation. A reference is a display budget, not a provider quota, and is never inferred from the current balance. A balance above the reference prints its honest percentage while the bar clamps. When a shared-key group is covered by conflicting alias references, the meter is omitted with a status line, and the real balance and local usage are still shown.
 
-For local tests only, `deepseek_base_url` may point at a literal `http://127.0.0.1:<port>` (or `localhost`/`[::1]`) fake; any other origin is refused.
+**OpenRouter**
+
+A configured Codex Home that carries the `ccdm-openrouter.json` setup marker (`{"version": 1, "provider": "openrouter"}`) is reported under **Others** without spawning the Codex app-server.
+
+- The poster reads the home's private `api-key` (`0600` on POSIX, private DACL on Windows), groups homes sharing a key in memory by SHA-256 digest, and calls `https://openrouter.ai` once per distinct key per run, refusing redirects.
+- It fetches account-wide credits (`GET /api/v1/credits`) and best-effort per-key spend (`GET /api/v1/key`), rendering an inline used/remaining balance bar against `total_credits` plus daily/weekly/monthly key spend (or total spend when only `usage` is present) and a short `Balance: whole account · Key spend: this API key` footer (or `Balance: whole account` when key spend is unavailable). If `/api/v1/credits` is unavailable (for example, a non-management key returning HTTP 403), key spend is still shown alongside the unavailable balance line.
+- On Windows `--collect-only`, sanitized OpenRouter balance cards are recorded in the local history database; on macOS, OpenRouter stays display-only.
+
+For local tests only, `deepseek_base_url` / `CCDM_DEEPSEEK_BASE_URL` and `openrouter_base_url` / `CCDM_OPENROUTER_BASE_URL` may point at a literal `http://127.0.0.1:<port>` (or `localhost`/`[::1]`) fake; any other origin is refused.
 
 `scripts/usage-dashboard-renderer.py`, a trend-image renderer with an optional Pillow dependency, is kept for manual use. The posting workflow does not call it.
 
@@ -1200,6 +1225,7 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `channel_id` | The project's Discord channel. One channel per project, never a root channel |
 | `webhook_id` | Written by `ensure-webhook`; required to launch |
 | `guest_user_ids` | Users who may drive this project. `guest_role_id` and `guest_invites` are written beside it by `guest-access.js` |
+| `guest_mode` | Per-project guest mode: `"managed"` (default; uses the top-level `guest_mode`) or `"registry-only"` (keep guests in `guest_user_ids` without modifying Discord roles or overwrites) |
 | `agent_message_targets` | List of local project names or peer targets (`<label>:<project>`) this project's conversations may send [Agent Requests](#agent-messages) to (may include itself). Manage with `scripts/ccdm agent-messages allow\|revoke\|list`, never by hand |
 | `agent_message_accepts` | List of peer senders (`<label>:<project>`) permitted to send cross-machine [Agent Requests](#across-peer-machines) to this local project's conversations. Manage with `scripts/ccdm agent-messages accept\|revoke\|list`, never by hand |
 | `pid`, `session_id` | Runtime state written by the launchers and cleared by `stop-session.sh` |
