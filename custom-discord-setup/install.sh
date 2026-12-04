@@ -54,7 +54,18 @@ fi
 
 [ -d "$BD/plugins" ] && [ -d "$BD/themes" ] || { echo "BetterDiscord is not installed (no $BD). Install it from https://betterdiscord.app, open Discord once, then re-run." >&2; exit 1; }
 
-copy_if_changed() {
+# BetterDiscord watches themes/ and plugins/ with fs.watch; replacing an addon via temp-file + mv replaces its inode
+# (and briefly creates a temp file in the watched folder), which causes a running BetterDiscord to unload the addon
+# and flip its switch to false. Overwrite watched addons in place so hot-reload preserves enabled switches.
+copy_addon_if_changed() {
+  local src="$1" dst="$2"
+  [ -f "$dst" ] && cmp -s "$src" "$dst" && return 0
+  cp "$src" "$dst"
+}
+
+# Collector scripts live outside BetterDiscord's watched folders and are invoked on a schedule by launchd,
+# so replace them atomically via a sibling temp file.
+copy_atomic_if_changed() {
   local src="$1" dst="$2" tmp
   [ -f "$dst" ] && cmp -s "$src" "$dst" && return 0
   tmp="$(mktemp "$(dirname "$dst")/.$(basename "$dst").tmp.XXXXXX")"
@@ -66,19 +77,19 @@ copy_if_changed() {
 }
 
 mkdir -p "$BD/usage-panel" "$BD/agents-panel"
-copy_if_changed "$REPO/theme/FrostedGlass.theme.css" "$BD/themes/FrostedGlass.theme.css"
+copy_addon_if_changed "$REPO/theme/FrostedGlass.theme.css" "$BD/themes/FrostedGlass.theme.css"
 # ControlsPanel first: when it is already running it takes over UsagePanel 1.8's mute before UsagePanel 1.9 (no mute) reloads.
-copy_if_changed "$REPO/controls/ControlsPanel.plugin.js" "$BD/plugins/ControlsPanel.plugin.js"
-copy_if_changed "$REPO/UsagePanel.plugin.js" "$BD/plugins/UsagePanel.plugin.js"
-copy_if_changed "$REPO/health/HealthPanel.plugin.js" "$BD/plugins/HealthPanel.plugin.js"
-copy_if_changed "$REPO/panes/ChannelPanes.plugin.js" "$BD/plugins/ChannelPanes.plugin.js"
-copy_if_changed "$REPO/pins/PinnedChannels.plugin.js" "$BD/plugins/PinnedChannels.plugin.js"
-copy_if_changed "$REPO/pad/PromptPad.plugin.js" "$BD/plugins/PromptPad.plugin.js"
-copy_if_changed "$REPO/agents/AgentsPanel.plugin.js" "$BD/plugins/AgentsPanel.plugin.js"
-copy_if_changed "$REPO/reader/ReplyReader.plugin.js" "$BD/plugins/ReplyReader.plugin.js"
-copy_if_changed "$REPO/export.py" "$BD/usage-panel/export.py"
-copy_if_changed "$REPO/health/health-export.py" "$BD/usage-panel/health-export.py"
-copy_if_changed "$REPO/agents/ccdm_state.py" "$BD/agents-panel/ccdm_state.py"
+copy_addon_if_changed "$REPO/controls/ControlsPanel.plugin.js" "$BD/plugins/ControlsPanel.plugin.js"
+copy_addon_if_changed "$REPO/UsagePanel.plugin.js" "$BD/plugins/UsagePanel.plugin.js"
+copy_addon_if_changed "$REPO/health/HealthPanel.plugin.js" "$BD/plugins/HealthPanel.plugin.js"
+copy_addon_if_changed "$REPO/panes/ChannelPanes.plugin.js" "$BD/plugins/ChannelPanes.plugin.js"
+copy_addon_if_changed "$REPO/pins/PinnedChannels.plugin.js" "$BD/plugins/PinnedChannels.plugin.js"
+copy_addon_if_changed "$REPO/pad/PromptPad.plugin.js" "$BD/plugins/PromptPad.plugin.js"
+copy_addon_if_changed "$REPO/agents/AgentsPanel.plugin.js" "$BD/plugins/AgentsPanel.plugin.js"
+copy_addon_if_changed "$REPO/reader/ReplyReader.plugin.js" "$BD/plugins/ReplyReader.plugin.js"
+copy_atomic_if_changed "$REPO/export.py" "$BD/usage-panel/export.py"
+copy_atomic_if_changed "$REPO/health/health-export.py" "$BD/usage-panel/health-export.py"
+copy_atomic_if_changed "$REPO/agents/ccdm_state.py" "$BD/agents-panel/ccdm_state.py"
 echo "Copied the theme, 8 plugins and 3 collector scripts."
 
 # launchctl bootout returns before the old job is fully gone; a bootstrap right after it can fail ("Bootstrap failed:
