@@ -84,6 +84,23 @@ function unique(values) {
   return [...new Set(values.filter(Boolean).map(String))];
 }
 
+class MissingChannelError extends Error {
+  constructor(channelId, message) {
+    super(message);
+    this.name = "MissingChannelError";
+    this.channelId = String(channelId);
+  }
+}
+
+function normalizeChannelId(value, source) {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new Error(
+      `Invalid numeric channel ID in ${source}: ${value} exceeds safe integer precision; store Discord IDs as strings`
+    );
+  }
+  return String(value);
+}
+
 function rootToken() {
   const stateDir = expandHome(process.env.ROOT_DISCORD_STATE_DIR || "~/.claude/channels/discord");
   let contents;
@@ -131,9 +148,23 @@ async function discordApi(token, route, options = {}) {
     body = JSON.stringify(options.json);
   }
   const res = await fetch(`${API}${route}`, { method, headers, body });
-  if (options.allow404 && res.status === 404) {
-    options.on404?.();
-    return null;
+  if (res.status === 404) {
+    const text = await res.text().catch(() => "");
+    let parsed = null;
+    if (text) {
+      try { parsed = JSON.parse(text); } catch { /* plain-text error */ }
+    }
+    const info = { status: 404, code: parsed?.code ?? null, message: parsed?.message || text };
+    const tolerated = typeof options.allow404 === "function"
+      ? options.allow404(info)
+      : Boolean(options.allow404);
+    if (tolerated) {
+      options.on404?.(info);
+      return null;
+    }
+    const errorMessage = `${method} ${route} failed: Discord API 404${text ? `: ${text}` : ""}`;
+    if (info.code === 10003) throw new MissingChannelError(options.channelId || "", errorMessage);
+    throw new Error(errorMessage);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -153,63 +184,126 @@ async function ensureGuestRole(registry, projectName, project, token) {
   return role.id;
 }
 
-// Resolves to false when a tolerated 404 (a member who is not in the server)
-// left the overwrite unwritten.
-async function putOverwrite(token, channelId, overwriteId, type, allow, deny, allow404 = false) {
-  let written = true;
+// Resolves to "written", "missing-member" (404 Unknown Member when tolerated),
+// or "missing-channel" (404 Unknown Channel when tolerated).
+async function putOverwrite(token, channelId, overwriteId, type, allow, deny, options = {}) {
+  const opts = typeof options === "boolean" ? { allowMissingMember: options } : options;
+  const allowMissingMember = Boolean(opts.allowMissingMember);
+  const allowMissingChannel = Boolean(opts.allowMissingChannel);
+  let outcome = "written";
   await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, {
     method: "PUT",
+    channelId,
     json: { allow: String(allow), deny: String(deny), type },
-    allow404,
-    on404: () => { written = false; },
+    allow404: ({ code, message }) => {
+      if (code === 10003) return allowMissingChannel;
+      if (code === 10007 || (code == null && /unknown member/i.test(String(message || "")))) {
+        return allowMissingMember;
+      }
+      return false;
+    },
+    on404: ({ code }) => {
+      outcome = code === 10003 ? "missing-channel" : "missing-member";
+    },
   });
-  return written;
+  return outcome;
 }
 
 async function deleteOverwrite(token, channelId, overwriteId) {
-  await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, { method: "DELETE", allow404: true });
+  await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, { method: "DELETE", channelId, allow404: true });
 }
 
-async function managedChannelIds(registry, token) {
+async function fetchGuildChannels(registry, token) {
   const channels = await discordApi(token, `/guilds/${registry.guild_id}/channels`);
-  const managedParents = new Set([...(registry.category_ids || []), ...(registry.guest_deny_channel_ids || [])]);
-  return channels
-    .filter((channel) => managedParents.has(channel.id) || managedParents.has(channel.parent_id))
-    .map((channel) => channel.id);
+  if (!Array.isArray(channels)) {
+    throw new Error(`GET /guilds/${registry.guild_id}/channels returned unexpected non-array payload`);
+  }
+  return channels;
 }
 
-async function deniedChannelIds(registry, targetProject, token) {
+async function deniedChannelIds(registry, targetProjectName, targetProject, token, guildChannels = null) {
+  const channels = guildChannels ?? await fetchGuildChannels(registry, token);
+  const liveChannelIds = new Set(channels.map((channel) => String(channel.id)));
+  const targetChannelId = normalizeChannelId(targetProject.channel_id, `project '${targetProjectName}'`);
+  if (!liveChannelIds.has(targetChannelId)) {
+    throw new MissingChannelError(
+      targetChannelId,
+      `Discord channel ${targetChannelId} for project '${targetProjectName}' no longer exists in guild ${registry.guild_id}`
+    );
+  }
+  const categoryIds = (registry.category_ids || [])
+    .filter((id) => id !== null && id !== undefined && id !== "")
+    .map((id) => normalizeChannelId(id, "category_ids"));
+  const guestDenyIds = (registry.guest_deny_channel_ids || [])
+    .filter((id) => id !== null && id !== undefined && id !== "")
+    .map((id) => normalizeChannelId(id, "guest_deny_channel_ids"));
+  const siblingProjectChannels = Object.entries(registry.projects || [])
+    .filter(([, project]) => project?.channel_id !== null && project?.channel_id !== undefined && project?.channel_id !== "")
+    .map(([name, project]) => [name, normalizeChannelId(project.channel_id, `project '${name}'`)])
+    .filter(([, channelId]) => channelId !== targetChannelId);
+
+  const warned = new Set();
+  const warnIfMissing = (channelId, source) => {
+    if (channelId === targetChannelId || liveChannelIds.has(channelId)) return;
+    const key = `${source}:${channelId}`;
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.warn(`Warning: skipping missing Discord channel ${channelId} (${source}).`);
+  };
+  for (const id of categoryIds) warnIfMissing(id, "category_ids");
+  for (const id of guestDenyIds) warnIfMissing(id, "guest_deny_channel_ids");
+  for (const [name, id] of siblingProjectChannels) warnIfMissing(id, `project '${name}'`);
+
+  const managedParents = new Set(unique([...categoryIds, ...guestDenyIds]));
+  const managedChannels = channels
+    .filter((channel) => (
+      managedParents.has(String(channel.id)) ||
+      (channel.parent_id != null && managedParents.has(String(channel.parent_id)))
+    ))
+    .map((channel) => String(channel.id));
   return unique([
-    ...(registry.category_ids || []),
-    ...(registry.guest_deny_channel_ids || []),
-    ...(await managedChannelIds(registry, token)),
-    ...Object.values(registry.projects || {})
-      .map((project) => project.channel_id)
-      .filter((channelId) => channelId && channelId !== targetProject.channel_id),
-  ]).filter((channelId) => channelId !== targetProject.channel_id);
+    ...categoryIds,
+    ...guestDenyIds,
+    ...managedChannels,
+    ...siblingProjectChannels.map(([, channelId]) => channelId),
+  ]).filter((channelId) => channelId !== targetChannelId && liveChannelIds.has(channelId));
 }
 
 // Denies the guests every other managed location and allows them the project
 // channel. With a `roleId` (role mode) the role gets the same overwrites; with
 // a null one, only member overwrites are written. Returns the guests whose member
 // overwrites a tolerated 404 left unwritten.
-async function syncDiscordPermissions(registry, project, roleId, token, userIds = project.guest_user_ids || [], options = {}) {
+async function syncDiscordPermissions(registry, projectName, project, roleId, token, userIds = project.guest_user_ids || [], options = {}) {
   const guests = unique(userIds);
   const missing = new Set();
-  const putMember = async (channelId, userId, allow, deny) => {
-    const written = await putOverwrite(token, channelId, userId, 1, allow, deny, Boolean(options.allowMissingMember));
-    if (!written) missing.add(userId);
-  };
-  const denied = await deniedChannelIds(registry, project, token);
+  const targetChannelId = normalizeChannelId(project.channel_id, `project '${projectName}'`);
+  const denied = await deniedChannelIds(registry, projectName, project, token, options.guildChannels);
   for (const channelId of denied) {
-    if (roleId !== null) await putOverwrite(token, channelId, roleId, 0, 0n, VIEW_CHANNEL);
+    if (roleId !== null) {
+      const outcome = await putOverwrite(token, channelId, roleId, 0, 0n, VIEW_CHANNEL, { allowMissingChannel: true });
+      if (outcome === "missing-channel") {
+        console.warn(`Warning: skipping deleted Discord channel ${channelId} while writing guest deny overwrites.`);
+        continue;
+      }
+    }
     for (const userId of guests) {
-      await putMember(channelId, userId, 0n, VIEW_CHANNEL);
+      const outcome = await putOverwrite(token, channelId, userId, 1, 0n, VIEW_CHANNEL, {
+        allowMissingMember: Boolean(options.allowMissingMember),
+        allowMissingChannel: true,
+      });
+      if (outcome === "missing-channel") {
+        console.warn(`Warning: skipping deleted Discord channel ${channelId} while writing guest deny overwrites.`);
+        break;
+      }
+      if (outcome === "missing-member") missing.add(userId);
     }
   }
-  if (roleId !== null) await putOverwrite(token, project.channel_id, roleId, 0, GUEST_ALLOW, 0n);
+  if (roleId !== null) await putOverwrite(token, targetChannelId, roleId, 0, GUEST_ALLOW, 0n);
   for (const userId of guests) {
-    await putMember(project.channel_id, userId, GUEST_ALLOW, 0n);
+    const outcome = await putOverwrite(token, targetChannelId, userId, 1, GUEST_ALLOW, 0n, {
+      allowMissingMember: Boolean(options.allowMissingMember),
+    });
+    if (outcome === "missing-member") missing.add(userId);
   }
   return [...missing];
 }
@@ -218,18 +312,22 @@ async function syncDiscordPermissions(registry, project, roleId, token, userIds 
 // guests, then removes guest overwrites left on the project channel for anyone
 // else. Only a member overwrite whose allow is exactly GUEST_ALLOW counts as a
 // guest's, and the owner's is never removed.
-async function syncMemberOverwrites(registry, projectName, project, token) {
+async function syncMemberOverwrites(registry, projectName, project, token, options = {}) {
+  const targetChannelId = normalizeChannelId(project.channel_id, `project '${projectName}'`);
   const guests = unique(project.guest_user_ids || []);
   if (guests.length > 0) {
-    const missing = await syncDiscordPermissions(registry, project, null, token, guests, { allowMissingMember: true });
+    const missing = await syncDiscordPermissions(registry, projectName, project, null, token, guests, {
+      allowMissingMember: true,
+      guildChannels: options.guildChannels,
+    });
     for (const userId of missing) console.log(notInServer(userId, projectName));
   }
-  const channel = await discordApi(token, `/channels/${project.channel_id}`);
+  const channel = await discordApi(token, `/channels/${targetChannelId}`, { channelId: targetChannelId });
   const kept = new Set([...guests, String(registry.discord_user_id)]);
   for (const overwrite of channel.permission_overwrites || []) {
     if (overwrite.type !== 1 || kept.has(String(overwrite.id))) continue;
     if (String(overwrite.allow) !== String(GUEST_ALLOW)) continue;
-    await deleteOverwrite(token, project.channel_id, overwrite.id);
+    await deleteOverwrite(token, targetChannelId, overwrite.id);
     console.log(`Removed the stale guest permission of ${overwrite.id} from ${projectName}.`);
   }
 }
@@ -258,7 +356,7 @@ async function prepareGuestAccess(registry, target, userId, options = {}) {
   const [[projectName, project]] = resolveProjects(registry, target);
   const roleId = guestMode(registry) === "roles" ? await ensureGuestRole(registry, projectName, project, token) : null;
   const guestUserIds = unique([...(project.guest_user_ids || []), userId]);
-  const missing = await syncDiscordPermissions(registry, project, roleId, token, guestUserIds, options);
+  const missing = await syncDiscordPermissions(registry, projectName, project, roleId, token, guestUserIds, options);
   if (roleId !== null) await putMemberRole(registry, userId, roleId, token, Boolean(options.allowMissingMember));
   return { projectName, project, roleId, token, guestUserIds, missing };
 }
@@ -343,27 +441,47 @@ async function revoke(registry, target, userId) {
 async function sync(registry, target) {
   const token = rootToken();
   const memberMode = guestMode(registry) === "member-overwrites";
+  let cachedGuildChannels = null;
+  const getGuildChannels = async () => (cachedGuildChannels ||= await fetchGuildChannels(registry, token));
   for (const [projectName, project] of resolveProjects(registry, target)) {
     if (!project.channel_id) continue;
-    if (memberMode) {
-      await syncMemberOverwrites(registry, projectName, project, token);
-      console.log(`Synced ${projectName}.`);
-      continue;
-    }
-    if ((project.guest_user_ids || []).length > 0 && !project.guest_role_id) {
-      const roleId = await ensureGuestRole(registry, projectName, project, token);
-      await updateGuestEntry(projectName, entry => {
-        entry.guest_role_id = entry.guest_role_id || roleId;
-        project.guest_role_id = entry.guest_role_id;
-      });
-    }
-    if (project.guest_role_id) {
-      await syncDiscordPermissions(registry, project, project.guest_role_id, token);
-      for (const userId of project.guest_user_ids || []) {
-        await putMemberRole(registry, userId, project.guest_role_id, token, true);
+    const projectChannelId = normalizeChannelId(project.channel_id, `project '${projectName}'`);
+    try {
+      if (memberMode) {
+        const guildChannels = (project.guest_user_ids || []).length > 0 ? await getGuildChannels() : null;
+        await syncMemberOverwrites(registry, projectName, project, token, { guildChannels });
+        console.log(`Synced ${projectName}.`);
+        continue;
       }
+      if ((project.guest_user_ids || []).length > 0 && !project.guest_role_id) {
+        const guildChannels = await getGuildChannels();
+        if (!guildChannels.some((channel) => String(channel.id) === projectChannelId)) {
+          throw new MissingChannelError(
+            projectChannelId,
+            `Discord channel ${projectChannelId} for project '${projectName}' no longer exists in guild ${registry.guild_id}`
+          );
+        }
+        const roleId = await ensureGuestRole(registry, projectName, project, token);
+        await updateGuestEntry(projectName, entry => {
+          entry.guest_role_id = entry.guest_role_id || roleId;
+          project.guest_role_id = entry.guest_role_id;
+        });
+      }
+      if (project.guest_role_id) {
+        const guildChannels = await getGuildChannels();
+        await syncDiscordPermissions(registry, projectName, project, project.guest_role_id, token, project.guest_user_ids || [], { guildChannels });
+        for (const userId of project.guest_user_ids || []) {
+          await putMemberRole(registry, userId, project.guest_role_id, token, true);
+        }
+      }
+      console.log(`Synced ${projectName}.`);
+    } catch (error) {
+      if (!target && error instanceof MissingChannelError && error.channelId === projectChannelId) {
+        console.warn(`Warning: skipping project '${projectName}': Discord channel ${projectChannelId} no longer exists.`);
+        continue;
+      }
+      throw error;
     }
-    console.log(`Synced ${projectName}.`);
   }
 }
 
