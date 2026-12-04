@@ -279,6 +279,32 @@ class TestInstallScript(unittest.TestCase):
                 self.assertEqual(outside_sentinel.read_text(), "keep-me")
                 self.assertEqual(ccdm_sentinel.read_text(), "keep-me")
 
+    def test_existing_addons_updated_in_place_preserving_inode(self):
+        with tempfile.TemporaryDirectory(prefix="bd-install-inplace-") as tmp:
+            root = Path(tmp)
+            bd = root / "BetterDiscord"
+            agents = root / "LaunchAgents"
+            (bd / "themes").mkdir(parents=True)
+            (bd / "plugins").mkdir(parents=True)
+
+            # Seed existing older theme & plugin files
+            theme_dst = bd / "themes" / "FrostedGlass.theme.css"
+            plugin_dst = bd / "plugins" / "UsagePanel.plugin.js"
+            theme_dst.write_text("/* old theme */\n")
+            plugin_dst.write_text("// old plugin\n")
+            theme_ino = theme_dst.stat().st_ino
+            plugin_ino = plugin_dst.stat().st_ino
+
+            run_install(bd, agents, "--no-jobs")
+
+            # Contents updated to match repo, while keeping the exact same inodes so BetterDiscord's watcher hot-reloads cleanly
+            self.assertEqual(theme_dst.read_bytes(), (REPO / "theme" / "FrostedGlass.theme.css").read_bytes())
+            self.assertEqual(plugin_dst.read_bytes(), (REPO / "UsagePanel.plugin.js").read_bytes())
+            self.assertEqual(theme_dst.stat().st_ino, theme_ino)
+            self.assertEqual(plugin_dst.stat().st_ino, plugin_ino)
+            self.assertEqual([p.name for p in (bd / "themes").iterdir() if p.name.startswith(".")], [])
+            self.assertEqual([p.name for p in (bd / "plugins").iterdir() if p.name.startswith(".")], [])
+
 
 if __name__ == "__main__":
     unittest.main()
