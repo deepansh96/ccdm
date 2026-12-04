@@ -1,0 +1,79 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ChannelPanes harness</title>
+<style>
+  /* A stand-in for Discord's layout with the class-name shapes ChannelPanes looks for: content_* > [sidebar_*, page_* > main.chatContent_*]. */
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e12; font-family: Helvetica, Arial, sans-serif; color: #c9ced4; }
+  #titlebar { position: fixed; left: 0; right: 0; top: 0; height: 32px; background: #07090c; }
+  .base_b1 { position: fixed; left: 0; right: 0; top: 32px; bottom: 0; }
+  .content_c1 { position: absolute; inset: 0; display: flex; }
+  .sidebar_s1 { flex: 0 0 300px; background: #13171c; }
+  .page_p1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: #181c22; }
+  body.wide-min .page_p1 { min-width: 1000px; }   /* a page that will not shrink: forces the last shrink rule */
+  main.chatContent_m1 { flex: 1 1 auto; padding: 18px; font-size: 14px; }
+  .modal_x1 { position: fixed; z-index: 5000; left: 900px; top: 100px; width: 600px; height: 500px; background: #2b3036; }
+  .uploadArea_u1 { position: fixed; inset: 0; z-index: 3000; background: rgba(0,0,0,0.3); }
+  .pp-overlay { position: fixed; inset: 0; z-index: 2147483500; display: none; }
+  .pp-overlay.pp-open { display: block; }
+</style></head>
+<body>
+<div id="titlebar"></div>
+<div class="base_b1"><div class="content_c1"><div class="sidebar_s1"></div><div class="page_p1"><main class="chatContent_m1" id="main">#general</main></div></div></div>
+<script>
+  // Inputs from Playwright (window.__CP): {src, store, channels}
+  const CP = window.__CP || {};
+  const store = JSON.parse(JSON.stringify(CP.store || {}));
+  window.__store = store;
+  window.__toasts = []; window.__uploads = []; window.__draftCalls = []; window.__drafts = {}; window.__menus = {}; window.__bumps = [];
+  const channels = window.__channels = CP.channels || {};
+  const channelListeners = new Set();
+  window.emitChannels = () => { for (const fn of channelListeners) fn(); };
+  const stores = {
+    ChannelStore: {getChannel: id => channels[id] || undefined, addChangeListener: fn => channelListeners.add(fn), removeChangeListener: fn => channelListeners.delete(fn), getDMFromUserId: () => null},
+    GuildStore: {getGuild: () => null}, UserStore: {getUser: () => null},
+    MessageStore: {getMessages: () => ({length: 50})}, DraftStore: {getDraft: id => window.__drafts[id] || ""}, SelectedChannelStore: {getChannelId: () => "1"},
+  };
+  const draftActions = {
+    saveDraft: (id, text) => { window.__draftCalls.push(["save", id, text]); window.__drafts[id] = text; },
+    clearDraft: id => { window.__draftCalls.push(["clear", id]); delete window.__drafts[id]; },
+  };
+  window.BdApi = {
+    Data: {
+      load: (p, k) => store[p] && store[p][k] !== undefined ? JSON.parse(JSON.stringify(store[p][k])) : undefined,
+      save: (p, k, v) => { (store[p] = store[p] || {})[k] = JSON.parse(JSON.stringify(v)); },
+    },
+    DOM: {
+      addStyle: (id, css) => { let s = document.getElementById("bd-style-" + id); if (!s) { s = document.createElement("style"); s.id = "bd-style-" + id; document.head.appendChild(s); } s.textContent = css; },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {showToast: text => window.__toasts.push(text)},
+    React: {Component: class { constructor(props) { this.props = props; } }, createElement: (type, props, ...kids) => ({type, props: Object.assign({}, props, {children: kids.length > 1 ? kids : kids[0]})})},
+    ReactDOM: {createRoot: () => ({render() {}, unmount() {}})},
+    ContextMenu: {patch: (id, fn) => { window.__menus[id] = fn; return () => { delete window.__menus[id]; }; }, buildItem: o => o, Group: "Group"},
+    Webpack: {
+      getStore: name => stores[name] || null,
+      getByKeys: key => key === "addFiles" ? {addFiles: o => window.__uploads.push(o), clearAll() {}} : key === "saveDraft" ? draftActions : (window.__routerLoaded && key === "transitionTo" ? {transitionTo: p => window.__nav = p, replaceWith() {}} : null),
+      getModule: () => null, Filters: {},
+    },
+  };
+  window.require = name => { if (name === "fs") return {readFileSync() { throw new Error("no debug"); }, writeFileSync() {}, renameSync() {}}; throw new Error("require(" + name + ") not stubbed"); };
+  // A chat element with Discord's shapes: the chat component on its fiber, a dispatch group above it.
+  window.fakeChat = (main, name) => {
+    const group = {emitter: {listeners: () => []}, bumpDispatchPriority: () => window.__bumps.push(name), subscribe() {}, unsubscribe() {}};
+    main["__reactFiber$harness"] = {type: function Chat() {}, memoizedProps: {channel: {id: "1"}, chatInputType: {analyticsName: "normal"}, guild: null}, return: {stateNode: {dispatchGroupRef: {current: group}}, return: null}};
+  };
+  fakeChat(document.getElementById("main"), "main");
+  // A pane's message box like Discord's Slate editor (one element per line).
+  window.fakeBox = (pane, text) => {
+    pane.body.innerHTML = '<form><div class="channelTextArea_t1"><div role="textbox" contenteditable="true"></div></div></form>';
+    window.setBox(pane, text || "");
+    return pane.body.querySelector('[role="textbox"]');
+  };
+  window.setBox = (pane, text) => {
+    const box = pane.body.querySelector('[role="textbox"]');
+    box.innerHTML = text.split("\n").map(l => '<div data-slate-node="element"><span>' + l + '</span></div>').join("");
+  };
+  window.loadPlugin = src => { const mod = {exports: {}}; new Function("module", "exports", "require", src + "\n;module.exports.__test = {fitPanes};")(mod, mod.exports, window.require); return mod.exports; };
+  window.startPlugin = () => { const P = window.loadPlugin(CP.src); window.plugin = new P(); window.plugin.start(); return window.plugin; };
+  if (CP.boot !== false) window.startPlugin();
+</script>
+</body></html>

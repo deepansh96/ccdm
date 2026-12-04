@@ -1,0 +1,327 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>PinnedChannels harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  /* Same static dark background stand-in as the other harnesses. */
+  body { background: #06090d; font-family: Helvetica, Arial, sans-serif; overflow: hidden; color: #dbdee1; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.55), transparent 100%),
+      radial-gradient(closest-side at 30% 70%, rgba(88, 60, 170, 0.50), transparent 100%),
+      radial-gradient(closest-side at 62% 30%, rgba(30, 90, 190, 0.45), transparent 100%),
+      radial-gradient(closest-side at 70% 95%, rgba(190, 60, 120, 0.30), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.25); }
+  /* the owner's "forest" palette: a dark green-black base with a dim olive/green glow */
+  html.forest body { background: #090d0a; }
+  html.forest #glow { background: radial-gradient(closest-side at 70% 10%, rgba(80, 96, 40, 0.42), transparent 100%), radial-gradient(closest-side at 25% 60%, rgba(30, 70, 50, 0.4), transparent 100%), radial-gradient(closest-side at 90% 80%, rgba(175, 96, 96, 0.18), transparent 100%); }
+  /* Fake Discord: 33 px title bar; base_ > content_ > [sidebar_ (374 wide: guild list 63 + channel list), page_].
+     The main chat header mirrors Discord's DOM structure: div.subtitleContainer_ > section.title_.container_
+     [aria-label="Channel header"] (h49, position relative, z-index 100: above a z 91 overlay!) > div.upperContainer_ (padding 8/8/8/12,
+     row h32) > [div.children_ (flex 1 1 0, overflow hidden: channel icon, hiddenVisually span, titleWrapper > h2 parent, caret,
+     icon, hiddenVisually span, titleWrapper > h2 thread), div.toolbar_ (6 px pad, 32 px buttons 6 apart, search 244x28)]. */
+  .titleBar_x1 { position: fixed; left: 0; right: 0; top: 0; height: 33px; display: flex; align-items: center; justify-content: center; color: #8a939c; font-size: 12px; }
+  /* live: #app-mount is position absolute, z-index auto (no stacking context), so the header's z-index 100 competes with body-level overlays */
+  #app-mount { position: absolute; left: 0; right: 0; top: 33px; bottom: 0; }
+  .layers_q1, .layer_w1 { position: absolute; inset: 0; }
+  .base_r1 { position: absolute; inset: 0; }
+  .content_t1 { display: flex; height: 100%; box-sizing: border-box; }
+  .sidebar_a5ad2 { position: relative; flex: none; width: 374px; background: rgba(20, 22, 27, 0.72); border-right: 1px solid rgba(255,255,255,0.05); }
+  html[data-cv-nosidebar] div[class*="base_"] > div[class*="content_"] > div[class*="sidebar_"] { display: none !important; }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 63px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 10px; top: 8.5px; height: 32px; display: flex; align-items: center; color: #dfe3e8; font: 600 15px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  .guilds_z1 { position: absolute; left: 0; top: 0; bottom: 0; width: 63px; border-right: 1px solid rgba(255,255,255,0.04); }
+  .guilds_z1 i { display: block; width: 40px; height: 40px; margin: 10px auto; border-radius: 12px; background: rgba(255,255,255,0.08); }
+  .chanlist_z2 { position: absolute; left: 63px; right: 0; top: 49px; padding: 10px 14px; font-size: 14px; color: #8e9297; line-height: 30px; }
+  .page_y1 { flex: 1 1 auto; min-width: 0; position: relative; }
+  .chat_u1 { display: flex; flex-direction: column; height: 100%; }
+  .subtitleContainer_q7 { flex: 0 1 auto; display: flex; flex-direction: column; }
+  section.title_q7 { position: relative; z-index: 100; flex: 0 0 auto; height: 49px; box-sizing: border-box; display: flex; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .upperContainer_yb2 { flex: 1 1 0%; display: flex; align-items: center; min-width: 0; padding: 8px 8px 8px 12px; box-sizing: border-box; }
+  .children_yb2 { flex: 1 1 0px; min-width: 0; height: 32px; display: flex; align-items: center; overflow: hidden; }
+  .children_yb2 .iconWrapper_yb2 { flex: 0 0 auto; width: 20px; height: 32px; display: flex; align-items: center; margin: 0 6px 0 0; color: #80848e; }
+  .children_yb2 svg { flex: none; width: 20px; height: 20px; }
+  .children_yb2 svg.caret_yb2 { width: 10px; height: 24px; margin: 0 8px 0 0; color: #80848e; }
+  .titleWrapper_yb2 { flex: 0 0 auto; min-width: 0; max-width: calc(100% - 40px); margin-right: 8px; }
+  .titleWrapper_yb2 h2 { margin: 0; display: flex; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 500 16px/24px Helvetica, Arial, sans-serif; color: #f2f3f5; }
+  .titleWrapper_yb2 h2 span.t { overflow: hidden; text-overflow: ellipsis; }
+  .hiddenVisually_fx8 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .toolbar_yb2 { flex: 0 1 auto; display: flex; align-items: center; height: 32px; padding-left: 6px; }
+  .toolbar_yb2 .clickable_yb2 { flex: 0 0 auto; width: 32px; height: 32px; margin-right: 6px; border-radius: 4px; display: flex; align-items: center; justify-content: center; color: #b5bac1; }
+  .toolbar_yb2 .clickable_yb2::before { content: ""; width: 18px; height: 18px; border-radius: 4px; background: currentColor; opacity: 0.75; }
+  .search_bw3 { flex: 0 1 244px; width: 244px; height: 28px; border-radius: 6px; background: rgba(0,0,0,0.3); color: #80848e; font-size: 13px; display: flex; align-items: center; padding: 0 8px; box-sizing: border-box; }
+  .content_h1 { flex: 1 1 auto; display: flex; min-height: 0; }
+  main.chatContent_j1 { flex: 1 1 auto; min-width: 0; padding: 16px; color: #6d7680; font-size: 14px; }
+  .membersWrap_k1 { flex: none; width: 240px; background: rgba(0,0,0,0.12); }
+  /* fake ChannelPanes pane block */
+  .cp-root { position: fixed; top: 33px; bottom: 0; right: 0; display: flex; background: rgba(12,16,20,0.6); border-left: 1px solid rgba(255,255,255,0.08); z-index: 90; }
+  .cp-root .fake-pane-head { position: absolute; left: 0; right: 0; top: 0; }
+  /* fake Usage/Health circles */
+  .fake-orb { position: fixed; width: 32px; height: 32px; border-radius: 50%; border: 1.5px solid rgba(63,207,142,0.85); box-sizing: border-box; background: #10161b; z-index: 2147483000; }
+  #toasts { position: fixed; left: 50%; bottom: 80px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; align-items: center; z-index: 2147483500; }
+  #toasts div { padding: 7px 12px; border-radius: 6px; background: #111214; color: #fff; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,0.5); }
+  .mock-menu { position: fixed; z-index: 2147483400; min-width: 160px; padding: 6px; border-radius: 6px; background: #111214; box-shadow: 0 8px 20px rgba(0,0,0,0.6); }
+  .mock-menu button { display: block; width: 100%; text-align: left; padding: 6px 8px; border: 0; border-radius: 3px; background: none; color: #dbdee1; font: 14px Helvetica, Arial, sans-serif; }
+  .mock-menu button:hover { background: #4752c4; color: #fff; }
+  .mock-menu button.danger { color: #f23f43; }
+  .mock-menu button[data-depth] { padding-left: 22px; }
+  .mock-menu button:disabled { opacity: 0.4; }
+  .mock-menu .sub { padding: 6px 8px 2px; color: #949ba4; font: 600 12px Helvetica, Arial, sans-serif; }
+  .mock-menu .sep { height: 1px; margin: 4px 6px; background: rgba(255,255,255,0.08); }
+  #caption { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 8px 16px; border-radius: 8px;
+    background: rgba(255,255,255,0.92); color: #111; font-size: 18px; font-weight: 600; display: none; z-index: 2147483600; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.85);
+    border: 2px solid #111; pointer-events: none; z-index: 2147483647; display: none; transition: transform 80ms; }
+  #cursor.down { transform: scale(0.7); background: #2a9d8f; }
+</style></head>
+<body>
+<div id="glow"></div>
+<div class="titleBar_x1">Discord (fake, PinnedChannels harness)</div>
+<div id="app-mount"><div class="layers_q1"><div class="layer_w1 baseLayer_e1" id="base-layer"><div class="base_r1"><div class="content_t1" id="content">
+  <div class="sidebar_a5ad2" id="fake-sidebar">
+    <div class="guilds_z1"><i></i><i></i><i></i><i></i></div>
+    <header class="header_bb2c1"><div class="guildDropdown_c3f1a">Acme Workspace ▾</div><button class="inviteButton_d71e0" aria-label="Invite to Server">+</button></header>
+    <div class="chanlist_z2"># general<br># cli-tools<br># web-ui<br># win-host<br>🔊 Lounge</div>
+  </div>
+  <div class="page_y1" id="page"><div class="chat_u1" id="chat">
+    <div class="content_h1"><main class="chatContent_j1">Messages would be here.</main><div class="membersWrap_k1"></div></div>
+  </div></div>
+</div></div></div></div></div>
+<div id="toasts"></div>
+<div id="caption"></div><div id="cursor"></div>
+<script>
+  // Test inputs come from window.__PC (Playwright addInitScript): {state, selected, loaded, cursor}
+  const PC = window.__PC || {};
+  const store = {PinnedChannels: {state: PC.state || undefined}};
+  window.__store = store;
+  window.__saves = 0;
+  window.__toasts = [];
+  window.__nav = [];
+  // interval bookkeeping (stop() must clear its own)
+  window.__activeIntervals = new Set();
+  const realSI = window.setInterval.bind(window), realCI = window.clearInterval.bind(window);
+  window.setInterval = (fn, ms) => { const id = realSI(fn, ms); window.__activeIntervals.add(id); return id; };
+  window.clearInterval = id => { window.__activeIntervals.delete(id); realCI(id); };
+
+  // ---- fake Flux stores ----
+  class Store {
+    constructor() { this.l = new Set(); }
+    addChangeListener(f) { this.l.add(f); }
+    removeChangeListener(f) { this.l.delete(f); }
+    emit() { for (const f of Array.from(this.l)) f(); }
+  }
+  const svgURI = (bg, letter) => "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="' + bg + '"/><text x="32" y="42" font-size="30" font-family="Helvetica" font-weight="700" text-anchor="middle" fill="#fff">' + letter + '</text></svg>');
+  const users = {
+    u1: {id: "u1", username: "sam", globalName: "Sam", getAvatarURL: () => svgURI("#c2457a", "S")},
+    u2: {id: "u2", username: "bob", globalName: "Bob", getAvatarURL: () => svgURI("#3d6fd6", "B")},
+  };
+  // PC.lateUsers: user ids UserStore does not have yet at startup (fake.userBack adds them later)
+  const lateUsers = {};
+  for (const id of PC.lateUsers || []) { lateUsers[id] = users[id]; delete users[id]; }
+  const guilds = {"100": {id: "100", name: "Acme Workspace"}};
+  const G = "100";
+  const guildChannels = [
+    {id: "201", type: 0, guild_id: G, name: "general"},
+    {id: "202", type: 11, guild_id: G, name: "api-retry", parent_id: "201"},
+    {id: "203", type: 0, guild_id: G, name: "cli-tools"},
+    {id: "204", type: 0, guild_id: G, name: "web-ui"},
+    {id: "205", type: 0, guild_id: G, name: "analytics"},
+    {id: "206", type: 0, guild_id: G, name: "win-host"},
+    {id: "207", type: 0, guild_id: G, name: "tracker"},
+    {id: "208", type: 0, guild_id: G, name: "staging-vm"},
+    {id: "209", type: 0, guild_id: G, name: "prod-vm"},
+    {id: "210", type: 5, guild_id: G, name: "announcements"},
+    {id: "211", type: 2, guild_id: G, name: "Lounge"},
+    {id: "212", type: 4, guild_id: G, name: "Workspace · Agents"},
+    {id: "501", type: 0, guild_id: G, name: "late-loader"},
+  ];
+  const dmChannels = [
+    {id: "301", type: 1, recipients: ["u1"]},
+    {id: "302", type: 3, name: "weekend plan", recipients: ["u1", "u2"], icon: "abc"},
+  ];
+  // Threads not in the store: 402 opens when navigated to (Discord fetches it), 403 never does.
+  const routableOnly = {"402": {id: "402", type: 11, guild_id: G, name: "archived-but-reachable", parent_id: "201"}};
+  const channels = {};
+  const addAll = list => { for (const c of list) channels[c.id] = c; };
+  addAll(dmChannels);
+  if (PC.loaded !== false) addAll(guildChannels.filter(c => c.id !== "501"));
+  const read = {unread: {}, mentions: {}, muted: {}};
+  let selected = PC.selected || "201";
+  const ChannelStore = Object.assign(new Store(), {
+    getChannel: id => channels[id] || null,
+    getDMFromUserId: uid => (dmChannels.find(c => c.type === 1 && c.recipients[0] === uid) || {}).id || null,
+  });
+  const GuildStore = Object.assign(new Store(), {getGuild: id => guilds[id] || null});
+  const UserStore = Object.assign(new Store(), {getUser: id => users[id] || null});
+  const ReadStateStore = Object.assign(new Store(), {hasUnread: id => !!read.unread[id], getMentionCount: id => read.mentions[id] || 0});
+  const SelectedChannelStore = Object.assign(new Store(), {getChannelId: () => selected});
+  const UserGuildSettingsStore = Object.assign(new Store(), {isChannelMuted: (g, id) => !!read.muted[id]});
+  const stores = {ChannelStore, GuildStore, UserStore, ReadStateStore, SelectedChannelStore, UserGuildSettingsStore};
+  window.__listenerCount = () => Object.values(stores).reduce((n, s) => n + s.l.size, 0);
+
+  // ---- fake header, re-created on every channel switch (as React re-mounts it) ----
+  const toolbarFor = ch => ch && (ch.type === 1 || ch.type === 3) ? 4 : (ch && [10, 11, 12].includes(ch.type) ? 5 : 6);
+  let titleOverride = null;
+  function renderHeader() {
+    const chat = document.getElementById("chat");
+    const old = chat.querySelector(".subtitleContainer_q7");
+    if (old) old.remove();
+    const ch = channels[selected] || routableOnly[selected];
+    if (!ch || ch.type === 2 || window.__noHeader) return; // voice view: no header
+    const mk = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+    const svg = cls => { const i = document.createElementNS("http://www.w3.org/2000/svg", "svg"); i.setAttribute("viewBox", "0 0 20 20"); if (cls) i.setAttribute("class", cls);
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", cls ? "M3 4l4 6-4 6" : "M7 3 5 17M13 3l-2 14M3 7h14M3 13h14"); p.setAttribute("stroke", "currentColor"); p.setAttribute("fill", "none"); i.appendChild(p); return i; };
+    const wrap = mk("div", "subtitleContainer_q7");
+    const sec = mk("section", "title_q7 theme-dark container_yb2 themed_yb2");
+    sec.setAttribute("aria-label", "Channel header");
+    const upper = mk("div", "upperContainer_yb2");
+    const kids = mk("div", "children_yb2"); kids.id = "title";
+    const icon = () => { const w = mk("div", "channelIcon_yb2 iconWrapper_yb2"); w.appendChild(svg()); return w; };
+    const title = (text, hidden) => { const w = mk("div", "titleWrapper_yb2"); const h = mk("h2", "defaultColor_mm title_yb2"); if (hidden) h.appendChild(mk("span", "hiddenVisually_fx8", hidden)); h.appendChild(mk("span", "t", text)); w.appendChild(h); return w; };
+    const isThread = [10, 11, 12].includes(ch.type);
+    kids.appendChild(icon());
+    kids.appendChild(mk("span", "hiddenVisually_fx8", ch.type === 1 ? "Direct Message" : "Text Channel"));
+    let name;
+    if (ch.type === 1) name = users[ch.recipients[0]].globalName;
+    else if (ch.type === 3) name = ch.name;
+    else if (isThread) name = (channels[ch.parent_id] || {}).name || "channel";
+    else name = titleOverride || ch.name;
+    kids.appendChild(title(name));
+    if (isThread) {
+      kids.appendChild(svg("caret_yb2"));
+      kids.appendChild(icon());
+      kids.appendChild(mk("span", "hiddenVisually_fx8", "Thread"));
+      kids.appendChild(title(titleOverride || ch.name, "Thread :"));
+    }
+    const tb = mk("div", "toolbar_yb2"); tb.id = "toolbar";
+    for (let i = 0; i < toolbarFor(ch); i++) { const b = mk("div", "iconWrapper_yb2 clickable_yb2"); b.setAttribute("role", "button"); tb.appendChild(b); }
+    tb.appendChild(mk("div", "search_bw3", "Search Acme Workspace"));
+    upper.append(kids, tb); sec.appendChild(upper); wrap.appendChild(sec);
+    chat.insertBefore(wrap, chat.firstChild);
+  }
+  renderHeader();
+  const router = {
+    transitionTo: path => {
+      window.__nav.push(path);
+      const id = path.split("/")[3];
+      if (!channels[id] && !routableOnly[id]) return; // Discord could not open it
+      selected = id; titleOverride = null; renderHeader(); SelectedChannelStore.emit();
+    },
+    replaceWith: () => {},
+  };
+  const iconUtils = {getChannelIconURL: ({id}) => svgURI("#d08b2c", "W")};
+
+  // ---- BdApi stub ----
+  const React = {createElement: (type, props, ...children) => ({type, props: Object.assign({}, props, {children: children.length === 1 ? children[0] : children})})};
+  const patches = {};
+  let openMenu = null;
+  const closeMock = () => { if (openMenu) openMenu.remove(); openMenu = null; };
+  document.addEventListener("mousedown", e => { if (openMenu && !openMenu.contains(e.target)) closeMock(); }, true);
+  window.BdApi = {
+    React,
+    Data: {
+      load: (plugin, key) => (store[plugin] && store[plugin][key] !== undefined) ? JSON.parse(JSON.stringify(store[plugin][key])) : undefined,
+      save: (plugin, key, value) => { (store[plugin] = store[plugin] || {})[key] = JSON.parse(JSON.stringify(value)); window.__saves++; },
+    },
+    DOM: {
+      addStyle: (id, css) => { const s = document.createElement("style"); s.id = "bd-style-" + id; s.textContent = css; document.head.appendChild(s); },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {showToast: (text, opts) => {
+      window.__toasts.push({text, type: opts && opts.type});
+      const t = document.createElement("div"); t.textContent = text; document.getElementById("toasts").appendChild(t); setTimeout(() => t.remove(), 2600);
+    }},
+    Webpack: {
+      getStore: name => stores[name] || null,
+      getByKeys: (...keys) => keys.includes("transitionTo") ? router : keys.includes("getChannelIconURL") ? iconUtils : null,
+      getModule: () => null,
+    },
+    ContextMenu: {
+      patch: (navId, cb) => { (patches[navId] = patches[navId] || []).push(cb); return () => { patches[navId] = patches[navId].filter(f => f !== cb); }; },
+      buildItem: props => ({kind: "item", props}),
+      Group: function Group() {},
+      buildMenu: items => ({kind: "menu", items}),
+      open: (event, menu) => {
+        closeMock();
+        openMenu = document.createElement("div"); openMenu.className = "mock-menu";
+        // like BetterDiscord's buildMenu: text, toggle (tick), submenu (shown inline, indented), separator, disabled
+        const add = (items, depth) => {
+          for (const item of items) {
+            if (item.type === "separator") { const d = document.createElement("div"); d.className = "sep"; openMenu.appendChild(d); continue; }
+            if (item.type === "submenu") { const h = document.createElement("div"); h.className = "sub"; h.textContent = item.label + " ▸"; h.setAttribute("data-submenu", item.label); openMenu.appendChild(h); add(item.items || [], depth + 1); continue; }
+            const b = document.createElement("button"); b.textContent = (item.type === "toggle" ? (item.checked ? "✓ " : "\u2003") : "") + item.label;
+            b.setAttribute("data-label", item.label); if (depth) b.setAttribute("data-depth", depth); if (item.type === "toggle") b.setAttribute("data-checked", String(!!item.checked));
+            if (item.danger) b.className = "danger"; if (item.disabled) b.disabled = true;
+            b.addEventListener("click", () => { closeMock(); item.action(); });
+            openMenu.appendChild(b);
+          }
+        };
+        add(menu.items, 0);
+        openMenu.style.left = event.clientX + "px"; openMenu.style.top = event.clientY + "px";
+        document.body.appendChild(openMenu);
+      },
+    },
+  };
+  window.__patchCount = () => Object.values(patches).reduce((n, list) => n + list.length, 0);
+  // Runs the registered patches for a menu the way BetterDiscord would, returns the labels our item(s) got.
+  window.fakeMenu = (navId, props) => {
+    const tree = {props: {children: [{kind: "existing"}]}};
+    for (const cb of patches[navId] || []) cb(tree, props);
+    const kids = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+    return kids.slice(1).map(g => g.props.children).filter(i => i && i.kind === "item").map(i => i.props);
+  };
+  window.menuAction = (navId, props) => { const items = window.fakeMenu(navId, props); if (items[0]) items[0].action(); return items.map(i => i.label); };
+
+  // ---- test controls ----
+  window.fake = {
+    ch: id => channels[id],
+    select: id => { selected = String(id); titleOverride = null; renderHeader(); SelectedChannelStore.emit(); },
+    unread: (id, on) => { read.unread[id] = !!on; ReadStateStore.emit(); },
+    mentions: (id, n) => { read.mentions[id] = n; ReadStateStore.emit(); },
+    mute: (id, on) => { read.muted[id] = !!on; UserGuildSettingsStore.emit(); },
+    title: text => { titleOverride = text; const all = document.querySelectorAll("#title h2 span.t"); all[all.length - 1].textContent = text; },
+    rerender: () => renderHeader(),
+    noHeader: on => { window.__noHeader = !!on; renderHeader(); },
+    loadGuild: () => { addAll(guildChannels); ChannelStore.emit(); },
+    userBack: id => { if (lateUsers[id]) { users[id] = lateUsers[id]; delete lateUsers[id]; } UserStore.emit(); },
+    renameUser: (id, name) => { users[id].globalName = name; UserStore.emit(); },
+    brokenAvatar: id => { users[id].getAvatarURL = () => "data:image/png;base64,AAAA"; UserStore.emit(); }, // fails to decode: an error event, no network
+    burst: (name, n) => { for (let i = 0; i < n; i++) stores[name].emit(); },
+    deleteChannel: id => { delete channels[id]; ChannelStore.emit(); },
+    layerHidden: on => document.getElementById("base-layer").setAttribute("aria-hidden", on ? "true" : "false"),
+    // ChannelPanes stand-in: padding-right on content_ and a pane block with its own header (which must be ignored)
+    panes: px => {
+      document.getElementById("content").style.paddingRight = px ? px + "px" : "";
+      let root = document.querySelector(".cp-root");
+      if (!px) { if (root) root.remove(); return; }
+      if (!root) {
+        root = document.createElement("div"); root.className = "cp-root";
+        root.innerHTML = '<div class="cp-pane" style="position:relative;width:100%;height:100%"><section class="title_q7 container_yb2 fake-pane-head" aria-label="Channel header"><div class="upperContainer_yb2"><div class="children_yb2"><div class="titleWrapper_yb2"><h2><span class="t">cli-tools (pane)</span></h2></div></div><div class="toolbar_yb2"><div class="iconWrapper_yb2 clickable_yb2"></div><div class="iconWrapper_yb2 clickable_yb2"></div></div></div></section></div>';
+        document.body.appendChild(root);
+      }
+      root.style.width = px + "px";
+    },
+    orbs: () => {
+      for (const [x, y] of [[256, 41], [296, 41], [180, 4], [210, 4], [240, 4]]) { const o = document.createElement("div"); o.className = "fake-orb"; o.style.left = x + "px"; o.style.top = y + "px"; document.body.appendChild(o); }
+    },
+  };
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (PC.cursor) {
+    const cur = document.getElementById("cursor");
+    document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true);
+    document.addEventListener("mousedown", () => cur.classList.add("down"), true);
+    document.addEventListener("mouseup", () => cur.classList.remove("down"), true);
+  }
+  window.module = {exports: {}};
+  window.require = name => { throw new Error("require(" + name + ") not stubbed"); };
+</script>
+<script>
+  // PC.src: another build of the plugin (before/after comparisons); PC.theme "forest": the owner's palette (accent #af6060)
+  if (PC.theme === "forest") { document.documentElement.classList.add("forest"); document.documentElement.style.setProperty("--main-color", "#af6060"); }
+  document.write('<script src="' + (PC.src || "../PinnedChannels.plugin.js") + '"><\/script>');
+</script>
+<script>
+  window.plugin = new module.exports();
+  window.plugin.start();
+</script>
+</body></html>

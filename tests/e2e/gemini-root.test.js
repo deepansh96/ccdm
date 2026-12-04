@@ -257,3 +257,75 @@ test("restart-root --provider gemini resolves root_gemini_account, --account, an
   assert.match(`${badEffort.stdout}\n${badEffort.stderr}`, /Invalid root_gemini_effort/);
   assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid, beforePid);
 });
+
+test("Windows refuses a non-home root_gemini_account or ROOT_GEMINI_HOME before launching", platformGate("win32", "the refusal exists only on Windows"), async () => {
+  const workspace = geminiRootWorkspace();
+  const otherHome = path.join(workspace.tmpRoot, "agy-root-other");
+  fs.mkdirSync(otherHome, { recursive: true });
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.gemini_accounts = { "agy-root": otherHome };
+  registry.root_gemini_account = "agy-root";
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  await routerWithWebhooks(workspace, ["demo"]);
+
+  const fromAccount = await restartRootGemini(workspace);
+  assert.equal(fromAccount.exitCode, 1);
+  assert.match(fromAccount.stderr, /Gemini account 'agy-root' home '.*' is not your own home; agy on Windows does not take its account from HOME/);
+  assert.deepEqual(agyEvents(workspace), []);
+
+  const fromOverride = await restartRootGemini(workspace, [], { ROOT_GEMINI_HOME: otherHome });
+  assert.equal(fromOverride.exitCode, 1);
+  assert.match(fromOverride.stderr, /ROOT_GEMINI_HOME home '.*' is not your own home; agy on Windows does not take its account from HOME/);
+  assert.deepEqual(agyEvents(workspace), []);
+});
+
+test("restart-root --provider gemini respects registry auto-compact settings, keeps auto-compact notices in primary root channel, and names ROOT_GEMINI_CHANNEL_ID on multi-channel refusal", async () => {
+  const workspace = geminiRootWorkspace({
+    gemini_auto_compact_pct: 50,
+  });
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { usage: { used: 600000, size: 1000000 }, reply: "project mention answer" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+
+  const started = await restartRootGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  // Trigger auto-compaction from a project-channel mention: notices must stay in ROOT_CHANNEL.
+  injectDiscordMessage(workspace, {
+    id: "m-compact-proj",
+    channelId: PROJECT_CHANNEL,
+    content: "<@fixture-bot-user-id> heavy project check",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  const afterCompact = await waitForState(
+    workspace,
+    (next) => botMessages(next, ROOT_CHANNEL).some((m) => m.content === "Auto-compaction complete."),
+    15000,
+  );
+  assert.deepEqual(botMessages(afterCompact, PROJECT_CHANNEL).map((m) => m.content), ["project mention answer"]);
+  assert.ok(botMessages(afterCompact, ROOT_CHANNEL).some((m) => m.content.startsWith("Auto-compaction started")));
+
+  // Invalid gemini_auto_compact_pct and ambiguous multi-channel config are refused before teardown.
+  const beforePid = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid;
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.gemini_auto_compact_pct = 150;
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  const badCompact = await restartRootGemini(workspace);
+  assert.notEqual(badCompact.exitCode, 0);
+  assert.match(`${badCompact.stdout}\n${badCompact.stderr}`, /Invalid gemini_auto_compact_pct/);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
+
+  registry.gemini_auto_compact_pct = 50;
+  registry.root_channels = [ROOT_CHANNEL, "second-root-channel"];
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  const ambiguous = await restartRootGemini(workspace);
+  assert.notEqual(ambiguous.exitCode, 0);
+  assert.match(`${ambiguous.stdout}\n${ambiguous.stderr}`, /ROOT_GEMINI_CHANNEL_ID/);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
+});

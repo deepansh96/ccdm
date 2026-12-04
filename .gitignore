@@ -18,3 +18,27 @@ __pycache__/
 *.sqlite3-*
 registry.json.lock*
 .registry.json.*.tmp
+
+# Optional custom-discord-setup dev/test artifacts
+custom-discord-setup/**/*.v[0-9]*.plugin.js
+custom-discord-setup/shots/
+custom-discord-setup/health/shots/
+custom-discord-setup/health/dev-out/
+custom-discord-setup/controls/shots/
+custom-discord-setup/agents/shots/
+custom-discord-setup/pad/shots/
+custom-discord-setup/reader/shots/
+custom-discord-setup/panes/shots/
+custom-discord-setup/panes/debug/
+custom-discord-setup/pins/shots/
+custom-discord-setup/pins/debug/
+custom-discord-setup/theme/preview/cache/
+custom-discord-setup/usage.json
+custom-discord-setup/usage-report.json
+custom-discord-setup/usage-report.lock
+custom-discord-setup/usage-report.attempt
+custom-discord-setup/**/health.json
+custom-discord-setup/**/.health-state.json
+custom-discord-setup/**/*.err.log
+custom-discord-setup/**/state.json.sig
+custom-discord-setup/agents/state.json

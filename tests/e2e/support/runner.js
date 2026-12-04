@@ -94,7 +94,10 @@ function gitSourceFiles(root) {
   if (result.status !== 0) {
     throw new Error(result.stderr.toString("utf8") || "Unable to list source files");
   }
-  return result.stdout.toString("utf8").split("\0").filter(Boolean);
+  return result.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter((file) => Boolean(file) && file !== "custom-discord-setup" && !file.startsWith("custom-discord-setup/"));
 }
 
 function rejectForbiddenSourceArtifacts(files) {

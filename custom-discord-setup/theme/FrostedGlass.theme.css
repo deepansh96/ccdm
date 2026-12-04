@@ -1,0 +1,1665 @@
+/**
+ * @name Frosted Glass
+ * @author Gibbu#1211 (rebuilt for current Discord)
+ * @version 3.0.7
+ * @description Display your picture of choice with adjustable blur and brightness. Dark theme is required.
+ * @source https://github.com/DiscordStyles/FrostedGlass
+ */
+
+/*
+ * Based on DiscordStyles/FrostedGlass (https://github.com/DiscordStyles/FrostedGlass)
+ *
+ * MIT License
+ *
+ * Copyright (c) 2020 DiscordStyles
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+:root {
+  /* Background image variables */
+  --background-image: url("https://i.imgur.com/kYW2H5C.jpg"); /* Main background image | direct image URL */
+  --background-image-blur: 5px; /* Blur intensity of --background-image | DEFAULT: 5px */
+  --background-image-size: cover; /* Size of the background image | DEFAULT: cover */
+  --background-image-position: center; /* Position of background image | DEFAULT: center */
+
+  /* Popout & Modal blur */
+  --popout-modal-blur: 5px; /* Glass blur on popouts, menus and modals | DEFAULT: 5px */
+
+  /* Brightness variables (0 = fully clear over the wallpaper, 1 = solid black) */
+  --serverlist-brightness: 0.8; /* Server rail darkness | 0 - 1 | DEFAULT: 0.8 */
+  --left-brightness: 0.8; /* Channels, DM list and user area darkness | 0 - 1 | DEFAULT: 0.8 */
+  --middle-brightness: 0.6; /* Chat and main content darkness | 0 - 1 | DEFAULT: 0.6 */
+  --right-brightness: 0; /* Additional darkness for member list & Now Playing | 0 - 1 | DEFAULT: 0 */
+  --popout-modal-brightness: 0.75; /* Darkness of popouts, menus and modals | 0 - 1 | DEFAULT: 0.75 */
+
+  /* Gradient accent variables (R, G, B triplets) */
+  --gradient-primary: 103, 58, 183; /* DEFAULT: 103, 58, 183 */
+  --gradient-secondary: 63, 81, 181; /* DEFAULT: 63, 81, 181 */
+  --gradient-direction: 320deg; /* DEFAULT: 320deg */
+
+  /* Optional colour tint over the background image */
+  --tint-colour: 255, 51, 159; /* R, G, B triplet | DEFAULT: 255, 51, 159 */
+  --tint-brightness: 0; /* Tint opacity | 0 - 1 | DEFAULT: 0 */
+
+  /* Window frame & misc */
+  --window-padding: 20px; /* Margin around the Discord frame | DEFAULT: 20px */
+  --window-roundness: 10px; /* Corner radius of the Discord frame | DEFAULT: 10px */
+  --scrollbar-colour: rgba(255, 255, 255, 0.12); /* Scrollbar thumb colour | DEFAULT: rgba(255, 255, 255, 0.12) */
+  --link-colour: #00b0f4; /* Chat link colour | DEFAULT: #00b0f4 */
+  --font: "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif; /* Main UI font | DEFAULT: gg sans stack */
+
+  /* New variables (v3) */
+  --text-shadow-strength: 0.55; /* Shadow opacity behind chat text for readability over bright images | 0 - 1 | DEFAULT: 0.55 */
+  --glass-border: rgba(255, 255, 255, 0.08); /* Subtle hairline border on frosted panes, inputs and overlays | DEFAULT: rgba(255, 255, 255, 0.08) */
+  --glass-border-strong: rgba(255, 255, 255, 0.13); /* Stronger hairline border for floating overlays, cards and inputs | DEFAULT: rgba(255, 255, 255, 0.13) */
+  --glass-sheen: rgba(255, 255, 255, 0.06); /* Subtle top specular inner highlight on elevated glass surfaces | DEFAULT: rgba(255, 255, 255, 0.06) */
+  --surface-card: rgba(0, 0, 0, 0.36); /* Unified dark translucent card fill (embeds, attachments, settings & Active Now cards) | DEFAULT: rgba(0, 0, 0, 0.36) */
+  --surface-input: rgba(0, 0, 0, 0.38); /* Unified recessed dark glass input fill (composer, search, text & select fields) | DEFAULT: rgba(0, 0, 0, 0.38) */
+  --channel-name-inactive: rgba(255, 255, 255, 0.34); /* Read, unselected, unhovered channel & thread name colour in the channel list | DEFAULT: rgba(255, 255, 255, 0.34) */
+  --channel-name-selected: color-mix(in srgb, rgb(var(--gradient-primary)) 45%, white); /* Selected channel & thread name/icon tint in the channel list | DEFAULT: 45% --gradient-primary + 55% white */
+
+  /* Derived tokens */
+  --tint: rgb(var(--tint-colour), var(--tint-brightness)); /* Combined tint overlay colour from --tint-colour and --tint-brightness */
+  --foreground-half: rgba(255, 255, 255, 0.03); /* Faintest white glass lift (pinned cards, unselected radio rows) | DEFAULT: rgba(255, 255, 255, 0.03) */
+  --foreground: rgba(255, 255, 255, 0.06); /* Subtle white glass fill (guild circles, reactions, chips) | DEFAULT: rgba(255, 255, 255, 0.06) */
+  --foreground-double: rgba(255, 255, 255, 0.11); /* Medium white glass fill (hover pills, secondary buttons) | DEFAULT: rgba(255, 255, 255, 0.11) */
+  --foreground-triple: rgba(255, 255, 255, 0.16); /* Strong white glass fill (hovered secondary buttons) | DEFAULT: rgba(255, 255, 255, 0.16) */
+  --gradient: linear-gradient(var(--gradient-direction), rgb(var(--gradient-primary)), rgb(var(--gradient-secondary))); /* Full-opacity accent gradient */
+  --gradient-20: linear-gradient(var(--gradient-direction), rgb(var(--gradient-primary), 0.2), rgb(var(--gradient-secondary), 0.2)); /* 20% opacity accent gradient (selected channel/radio tint) */
+  --gradient-45: linear-gradient(var(--gradient-direction), rgb(var(--gradient-primary), 0.45), rgb(var(--gradient-secondary), 0.45)); /* 45% opacity accent gradient (selected DM & settings nav tint) */
+  --gradient-50: linear-gradient(var(--gradient-direction), rgb(var(--gradient-primary), 0.5), rgb(var(--gradient-secondary), 0.5)); /* 50% opacity accent gradient (selected member & overlay option tint) */
+  --gradient-90: linear-gradient(var(--gradient-direction), rgb(var(--gradient-primary), 0.9), rgb(var(--gradient-secondary), 0.9)); /* 90% opacity accent gradient (translucent elevated accent surfaces) */
+  --discord-green: 67, 181, 129; /* Positive/online semantic green triplet | DEFAULT: 67, 181, 129 */
+  --discord-yellow: 219, 171, 9; /* Warning/idle semantic yellow triplet (preserved for user/plugin overrides) | DEFAULT: 219, 171, 9 */
+  --discord-red: 215, 58, 73; /* Danger/destructive semantic red triplet | DEFAULT: 215, 58, 73 */
+  --discord-purple: 89, 54, 149; /* Streaming/accent purple triplet (preserved for user/plugin overrides) | DEFAULT: 89, 54, 149 */
+  --discord-blurple: 114, 137, 218; /* Legacy Discord blurple triplet (preserved for user/plugin overrides) | DEFAULT: 114, 137, 218 */
+}
+
+/* ============================================================================
+   1. DISCORD DESIGN TOKEN OVERRIDES (Visual Refresh + Custom Theme Background)
+   ============================================================================ */
+
+html.theme-dark,
+html.theme-darker,
+html.theme-midnight,
+html.custom-theme-background,
+html.visual-refresh.theme-dark.custom-theme-background,
+html.visual-refresh.theme-darker.custom-theme-background,
+html.visual-refresh.theme-midnight.custom-theme-background,
+.theme-dark,
+.theme-darker,
+.theme-midnight,
+.visual-refresh,
+.visual-refresh .theme-dark,
+.visual-refresh.theme-dark,
+.custom-theme-background,
+.custom-theme-background .theme-dark {
+  /* Text & icons */
+  --header-primary: #ffffff;
+  --header-secondary: #c9ccd1;
+  --text-normal: #f2f3f5;
+  --text-default: #ebebef;
+  --text-strong: #ffffff;
+  --text-subtle: #ced2da;
+  --text-muted: #c4c9d4;
+  --text-link: var(--link-colour);
+  --text-brand: rgb(var(--gradient-primary));
+  --channels-default: #d5d8de;
+  --interactive-normal: #c8ccd2;
+  --interactive-hover: #f2f3f5;
+  --interactive-active: #ffffff;
+  --interactive-muted: #7c818c;
+  --interactive-text-default: #d5d8de;
+  --interactive-text-hover: #f2f3f5;
+  --interactive-text-active: #ffffff;
+  --interactive-icon-default: #c8ccd2;
+  --interactive-icon-hover: #f2f3f5;
+  --interactive-icon-active: #ffffff;
+  --icon-strong: #ffffff;
+  --icon-default: #d5d8de;
+  --icon-subtle: #b5bac1;
+  --icon-muted: #8b909a;
+  --logo-primary: #ffffff;
+  --textbox-markdown-syntax: #9ea3ad;
+
+  /* Transparent base surfaces */
+  --background-primary: transparent;
+  --background-secondary: rgba(0, 0, 0, 0.32);
+  --background-secondary-alt: transparent;
+  --background-tertiary: transparent;
+  --background-floating: transparent;
+  --background-nested-floating: rgba(0, 0, 0, 0.45);
+  --background-accent: rgba(255, 255, 255, 0.12);
+  --bg-base-primary: transparent;
+  --bg-base-secondary: transparent;
+  --bg-base-tertiary: transparent;
+  --background-base-lowest: transparent;
+  --background-base-lower: transparent;
+  --background-base-low: transparent;
+  --background-surface-high: rgba(0, 0, 0, 0.35);
+  --background-surface-higher: rgba(0, 0, 0, 0.45);
+  --background-surface-highest: rgba(0, 0, 0, 0.55);
+  --bg-surface-raised: rgba(0, 0, 0, 0.35);
+  --bg-surface-overlay: rgb(0, 0, 0, var(--popout-modal-brightness));
+  --app-frame-background: transparent;
+  --app-border-frame: transparent;
+  --chat-background-default: transparent;
+  --home-background: transparent;
+  --modal-background: transparent;
+  --modal-footer-background: rgba(0, 0, 0, 0.25);
+
+  /* Neutralise Discord's Nitro custom-theme-background gradient overlays */
+  --bg-overlay-app-frame: none;
+  --bg-overlay-chat: none;
+  --bg-overlay-home: none;
+  --bg-overlay-home-card: rgba(0, 0, 0, 0.32);
+  --bg-overlay-floating: none;
+  --bg-overlay-selected: rgba(255, 255, 255, 0.1);
+  --bg-overlay-hover: rgba(255, 255, 255, 0.06);
+  --bg-overlay-active: rgba(255, 255, 255, 0.08);
+  --bg-overlay-1: none;
+  --bg-overlay-2: none;
+  --bg-overlay-3: none;
+  --bg-overlay-4: none;
+  --bg-overlay-5: none;
+  --bg-overlay-6: none;
+  --custom-theme-background: none;
+
+  /* Cards, code blocks, inputs */
+  --card-primary-bg: var(--surface-card);
+  --card-secondary-bg: rgba(0, 0, 0, 0.24);
+  --background-code: rgba(0, 0, 0, 0.42);
+  --channeltextarea-background: var(--surface-input);
+  --input-background: var(--surface-input);
+  --input-background-default: var(--surface-input);
+  --input-border-default: var(--glass-border-strong);
+
+  /* Interactive modifiers & borders */
+  --background-modifier-hover: rgba(255, 255, 255, 0.06);
+  --background-modifier-active: rgba(255, 255, 255, 0.09);
+  --background-modifier-selected: rgba(255, 255, 255, 0.12);
+  --background-modifier-accent: rgba(255, 255, 255, 0.12);
+  --background-mod-subtle: rgba(255, 255, 255, 0.06);
+  --background-mod-normal: rgba(255, 255, 255, 0.09);
+  --background-mod-strong: rgba(255, 255, 255, 0.14);
+  --background-message-hover: rgba(4, 4, 5, 0.14);
+  --background-mentioned: rgb(var(--gradient-primary), 0.15);
+  --background-mentioned-hover: rgb(var(--gradient-primary), 0.22);
+  --border-subtle: var(--glass-border);
+  --border-normal: rgba(255, 255, 255, 0.12);
+  --border-faint: rgba(255, 255, 255, 0.05);
+
+  /* Accents & scrollbars */
+  --focus-primary: rgb(var(--gradient-primary));
+  --badge-primary-background: rgb(var(--gradient-primary));
+  --badge-primary-border: rgb(var(--gradient-primary));
+  --badge-primary-text: #ffffff;
+  --mention-foreground: #ffffff;
+  --mention-background: rgb(var(--gradient-primary), 0.35);
+  --status-speaking: rgb(var(--gradient-primary));
+  --scrollbar-thin-thumb: var(--scrollbar-colour);
+  --scrollbar-thin-track: transparent;
+  --scrollbar-auto-thumb: var(--scrollbar-colour);
+  --scrollbar-auto-track: transparent;
+  --font-primary: var(--font);
+  --font-display: var(--font);
+}
+
+/* ============================================================================
+   2. SINGLE FIXED BLURRED BACKGROUND LAYER & APP SHELL
+   ============================================================================ */
+
+html {
+  background: #0b0d12;
+}
+
+body {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+/* #app-mount isolates its own stacking context so ::before (z-index: -1) sits
+   above body and strictly behind every Discord layer and plugin panel. */
+#app-mount {
+  background: transparent !important;
+  background-image: none !important;
+  isolation: isolate;
+}
+
+#app-mount::before {
+  content: "";
+  position: fixed;
+  inset: calc(var(--background-image-blur) * -2);
+  z-index: -1;
+  pointer-events: none;
+  background-color: #0b0d12;
+  background-image:
+    linear-gradient(var(--tint), var(--tint)),
+    var(--background-image);
+  background-position: var(--background-image-position, center);
+  background-size: var(--background-image-size, cover);
+  background-repeat: no-repeat;
+  filter: blur(var(--background-image-blur));
+}
+
+#app-mount [class*="appAsidePanelWrapper_"],
+#app-mount [class*="notAppAsidePanel_"],
+#app-mount :is([class^="app_"], [class*=" app_"]),
+#app-mount [class*="app_"] > :is([class^="bg_"], [class*=" bg_"]),
+#app-mount :is([class^="layers_"], [class*=" layers_"]),
+#app-mount :is([class^="layer_"], [class*=" layer_"]),
+#app-mount [class*="baseLayer_"] > :is([class^="container_"], [class*=" container_"]),
+#app-mount :is([class^="base_"], [class*=" base_"]) {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount,
+#app-mount button,
+#app-mount input,
+#app-mount select,
+#app-mount textarea {
+  font-family: var(--font);
+}
+
+::selection {
+  background: rgb(var(--gradient-primary), 0.75);
+  color: #ffffff;
+}
+
+#app-mount input::placeholder,
+#app-mount textarea::placeholder {
+  color: rgba(255, 255, 255, 0.56);
+  opacity: 1;
+}
+
+/* Keyboard focus rings across buttons, switches, tabs, list rows & interactive controls */
+#app-mount :is(
+  button[class*="button_"],
+  [class*="lookFilled_"],
+  [class*="lookOutlined_"],
+  [class*="closeButton_"],
+  [class*="switchIndicator_"],
+  [class*="checkbox_"],
+  [class*="radioGroupOption_"],
+  [class*="circleIconButton_"],
+  [class*="actionButton_"],
+  [class*="addFriend_"],
+  [class*="navButton_"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"]
+):focus-visible {
+  outline: 2px solid rgb(var(--gradient-primary), 0.9);
+  outline-offset: 2px;
+}
+
+#app-mount :is(
+  [class*="sidebarList_"] [class*="link_"],
+  [class*="privateChannels_"] [class*="interactive_"],
+  [class*="side_"] [class*="item_"],
+  [class*="emojiItem_"]
+):focus-visible {
+  outline: 2px solid rgb(var(--gradient-primary), 0.9);
+  outline-offset: -2px;
+}
+
+/* ============================================================================
+   3. TITLE BAR (macOS SAFE) & WINDOW PADDING / ROUNDNESS
+   ============================================================================ */
+
+/* Keep Discord's native 32 px title bar row in place so macOS traffic lights,
+   back/forward and plugin title-bar buttons are never shifted or clipped.
+   A subtle top dark-glass scrim keeps window titles legible over bright skies. */
+#app-mount [class*="base_"] > :is([class^="bar_"], [class*=" bar_"]) {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.58), rgba(0, 0, 0, 0.44)) !important;
+  border: none !important;
+  box-shadow: none !important;
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+#app-mount [class*="base_"] > :is([class^="bar_"], [class*=" bar_"]) [class*="backForwardButtons_"] [class*="button_"],
+#app-mount [class*="base_"] > :is([class^="bar_"], [class*=" bar_"]) [class*="trailing_"] > * {
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--glass-border);
+  color: #e6e8ee;
+}
+
+#app-mount [class*="base_"] > :is([class^="bar_"], [class*=" bar_"]) [class*="button_"]:not([class*="disabled_"]):hover,
+#app-mount [class*="base_"] > :is([class^="bar_"], [class*=" bar_"]) [class*="trailing_"] > :hover {
+  background: var(--foreground-double);
+  border-color: var(--glass-border-strong);
+  color: #ffffff;
+}
+
+#app-mount [class*="base_"] > :is([class^="content_"], [class*=" content_"]) {
+  margin: 0 var(--window-padding) var(--window-padding);
+  width: calc(100% - var(--window-padding) * 2);
+  height: auto;
+  min-height: 0;
+  align-self: stretch;
+  flex: 1 1 auto;
+  border-radius: var(--window-roundness);
+  overflow: hidden;
+  box-sizing: border-box;
+  border: 1px solid var(--glass-border);
+}
+
+/* Settings / secondary full-screen layers also respect padding and roundness
+   while leaving the top 32 px clear for macOS traffic lights. */
+#app-mount [class*="layers_"] > :is([class^="layer_"], [class*=" layer_"]):not([class*="baseLayer_"]) {
+  top: var(--custom-app-top-bar-height, 32px);
+  right: var(--window-padding);
+  bottom: var(--window-padding);
+  left: var(--window-padding);
+  border-radius: var(--window-roundness);
+  border: 1px solid var(--glass-border);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* ============================================================================
+   4. SERVER LIST (GUILDS RAIL)
+   ============================================================================ */
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) {
+  background: transparent !important;
+  background-image: none !important;
+  border-right: 1px solid var(--glass-border);
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [role="tree"] {
+  background: rgb(0, 0, 0, var(--serverlist-brightness)) !important;
+  background-image: none !important;
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="scroller_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="scroller_"]::-webkit-scrollbar {
+  display: none;
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="childWrapper_"],
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="circleIconButton_"] {
+  background: var(--foreground);
+  color: var(--interactive-normal);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-sheen);
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [data-list-item-id="guildsnav___home"] [class*="childWrapper_"] {
+  background: var(--foreground-double);
+  color: #ffffff;
+  border-color: var(--glass-border-strong);
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="wrapper_"]:hover [class*="childWrapper_"],
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="circleIconButton_"]:hover,
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="wrapper_"][class*="selected_"] [class*="childWrapper_"],
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="circleIconButton_"][class*="selected_"] {
+  background: var(--gradient);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px 12px rgba(0, 0, 0, 0.35);
+  color: #ffffff;
+}
+
+#app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) [class*="guildSeparator_"] {
+  background: var(--glass-border);
+}
+
+#app-mount [class*="unreadMentionsBar_"],
+#app-mount [class*="unreadBar_"] {
+  background: var(--gradient) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 8px rgba(0, 0, 0, 0.4);
+  color: #ffffff !important;
+}
+
+/* ============================================================================
+   5. LEFT SIDEBAR (CHANNEL LIST, DM LIST, USER AREA)
+   ============================================================================ */
+
+/* Outer sidebar wraps both the guilds rail and sidebarList in Visual Refresh:
+   keep it transparent so the two regions keep independent brightness levels. */
+#app-mount :is([class^="sidebar_"], [class*=" sidebar_"]) {
+  background: transparent !important;
+  background-image: none !important;
+  border-radius: 0;
+}
+
+#app-mount :is([class^="sidebar_"], [class*=" sidebar_"])::after {
+  display: none;
+}
+
+#app-mount [class*="sidebarList_"] {
+  background: rgb(0, 0, 0, var(--left-brightness)) !important;
+  background-image: none !important;
+  border: none !important;
+  border-right: 1px solid var(--glass-border) !important;
+  border-radius: 0 !important;
+}
+
+#app-mount [class*="sidebarList_"] > nav,
+#app-mount [class*="sidebarList_"] [class*="privateChannels_"],
+#app-mount [class*="sidebarList_"] [class*="scroller_"],
+#app-mount [class*="sidebar_"] header[class*="header_"],
+#app-mount [class*="sidebar_"] [class*="animatedContainer_"],
+#app-mount [class*="sidebar_"] [class*="headerGlass_"],
+#app-mount [class*="sidebar_"] [class*="headerEllipse"] {
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+#app-mount [class*="sidebar_"] header[class*="header_"] {
+  border-bottom: 1px solid var(--glass-border);
+}
+
+#app-mount [class*="sidebar_"] header[class*="header_"] [class*="inviteButton_"]:hover {
+  background: var(--foreground-double);
+  color: #ffffff;
+}
+
+#app-mount [class*="sidebarResizeHandle_"] {
+  background: transparent !important;
+}
+
+/* Channel & thread rows (skeleton: containerDefault_ > wrapper_ > link_ > linkTop_ > name_ > overflow_)
+   Category headers use wrapper_ > mainContent_ > h3.name_ and are intentionally untouched.
+   Priority (lowest to highest): muted < inactive (read) < hover < unread < selected. */
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"] [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"], [class*="icon_"]) {
+  color: var(--channel-name-inactive, var(--thread-name-inactive, rgba(255, 255, 255, 0.34)));
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"][class*="modeMuted_"] [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"]) {
+  color: rgba(255, 255, 255, 0.22);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"][class*="modeMuted_"] [class*="link_"] [class*="icon_"] {
+  color: rgba(255, 255, 255, 0.28);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"]:hover [class*="link_"] {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"]:hover [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"], [class*="icon_"]) {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"]:is([class*="modeUnread_"], [class*="modeUnreadImportant_"]) [class*="link_"] {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"]:is([class*="modeUnread_"], [class*="modeUnreadImportant_"]) [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"], [class*="icon_"]) {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"][class*="modeSelected_"] [class*="link_"],
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"][class*="selected_"] > [class*="wrapper_"] [class*="link_"] {
+  background: var(--gradient-20);
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary)), inset 0 0 0 1px rgb(var(--gradient-primary), 0.28);
+}
+
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"] > [class*="wrapper_"][class*="modeSelected_"] [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"], [class*="icon_"]),
+#app-mount [class*="sidebarList_"] [class*="containerDefault_"][class*="selected_"] > [class*="wrapper_"] [class*="link_"] :is([class*="name_"], [class*="name_"] [class*="overflow_"], [class*="icon_"]) {
+  color: var(--channel-name-selected);
+  font-weight: 600;
+}
+
+#app-mount [class*="sidebarList_"] [class*="spineBorder_"] {
+  background: rgb(var(--gradient-primary), 0.7);
+}
+
+#app-mount [class*="sidebarList_"] [class*="sectionDivider_"] {
+  background: var(--glass-border);
+}
+
+/* Voice channel user-limit badge */
+#app-mount [class*="sidebarList_"] [class*="wrapper_"] [class*="users_"],
+#app-mount [class*="sidebarList_"] [class*="wrapper_"] [class*="total_"] {
+  background: var(--foreground) !important;
+  color: var(--text-muted);
+}
+
+/* DM sidebar search box & row states (unified frosted-accent list selection) */
+#app-mount [class*="privateChannels_"] [class*="searchBar_"] {
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+#app-mount [class*="privateChannels_"] [class*="searchBar_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="privateChannels_"] [class*="interactive_"]:hover {
+  background: var(--background-modifier-hover);
+  color: var(--interactive-hover);
+}
+
+#app-mount [class*="privateChannels_"] [class*="interactiveSelected_"] {
+  background: var(--gradient-45) !important;
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary)), inset 0 0 0 1px rgb(var(--gradient-primary), 0.35);
+  color: #ffffff !important;
+  --text-muted: rgba(255, 255, 255, 0.86);
+  --text-subtle: rgba(255, 255, 255, 0.88);
+}
+
+/* Bottom-left user area (elevated smoked-glass dock, avoids double-darkening over sidebar) */
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) {
+  background: rgba(14, 15, 22, 0.56) !important;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.01)) !important;
+  border: 1px solid var(--glass-border-strong) !important;
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 4px 16px rgba(0, 0, 0, 0.42);
+}
+
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) > :is([class^="container_"], [class*=" container_"]),
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) > :is([class^="wrapper_"], [class*=" wrapper_"]),
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) [class*="panel_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) [class*="accountPopoutButtonWrapper_"]:hover,
+#app-mount section:is([class^="panels_"], [class*=" panels_"]) button[class*="button_"]:hover {
+  background: var(--foreground-double);
+  color: #ffffff;
+}
+
+/* ============================================================================
+   6. MAIN CHAT, CHANNEL HEADER, MESSAGES & MESSAGE BOX
+   ============================================================================ */
+
+#app-mount :is([class^="page_"], [class*=" page_"]) {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount :is([class^="chat_"], [class*=" chat_"]) {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+  border: none !important;
+}
+
+#app-mount [class*="subtitleContainer_"],
+#app-mount section:is([class^="title_"], [class*=" title_"])[class*="themed_"],
+#app-mount [class*="chat_"] > :is([class^="content_"], [class*=" content_"]),
+#app-mount main[class*="chatContent_"],
+#app-mount [class*="messagesWrapper_"],
+#app-mount [class*="chatGradientBase_"],
+#app-mount [class*="chatHeaderBar_"],
+#app-mount [class*="noChannel_"] {
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+#app-mount section:is([class^="title_"], [class*=" title_"])[class*="themed_"] {
+  border-bottom: 1px solid var(--glass-border);
+}
+
+#app-mount section:is([class^="title_"], [class*=" title_"]) [class*="children_"]::after {
+  display: none !important;
+}
+
+#app-mount section:is([class^="title_"], [class*=" title_"]) [class*="toolbar_"] :is([class*="iconWrapper_"], [role="button"], .toolbar-icon):hover {
+  background: var(--foreground-double);
+  color: #ffffff;
+}
+
+#app-mount [class*="searchBar_"] {
+  background: var(--surface-input) !important;
+  background-image: none !important;
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+#app-mount [class*="searchBar_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="searchBar_"]:focus-within {
+  border-color: rgb(var(--gradient-primary), 0.8);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 2px rgb(var(--gradient-primary), 0.22);
+}
+
+#app-mount [class*="searchFilter_"] {
+  background: var(--foreground-double);
+  border: 1px solid var(--glass-border-strong);
+  color: var(--text-default);
+}
+
+#app-mount [class*="searchAnswer_"] {
+  background: var(--gradient);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+/* Subtle text shadow on messages for contrast over bright wallpaper areas */
+#app-mount main[class*="chatContent_"] {
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+/* Message placeholders & articles */
+#app-mount [class*="scrollerInner_"] > [class*="wrapper_"],
+#app-mount [class*="scrollerInner_"] > [class*="wrapper_"] > [class*="wrapper_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="messageListItem_"] [role="article"] {
+  background: transparent;
+}
+
+#app-mount [class*="messageListItem_"] [role="article"]:hover {
+  background: var(--background-message-hover);
+}
+
+#app-mount [class*="mentioned_"] {
+  background: var(--gradient-20) !important;
+}
+
+#app-mount [class*="mentioned_"]:hover {
+  background: var(--background-mentioned-hover) !important;
+}
+
+#app-mount [class*="mentioned_"]::before {
+  background: var(--gradient) !important;
+}
+
+#app-mount [class*="replying_"] {
+  background: rgb(var(--gradient-secondary), 0.16) !important;
+}
+
+#app-mount [class*="replying_"]:hover {
+  background: rgb(var(--gradient-secondary), 0.24) !important;
+}
+
+#app-mount [class*="replying_"]::before {
+  background: rgb(var(--gradient-secondary)) !important;
+}
+
+#app-mount [class*="repliedMessageClickableSpine_"] {
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+#app-mount [class*="repliedMessage_"]:hover [class*="repliedMessageClickableSpine_"] {
+  border-color: rgb(var(--gradient-primary), 0.85);
+}
+
+/* Message hover action toolbar (frosted glass pill so icons stay legible over text) */
+#app-mount [class*="buttonContainer_"] [class*="popover_"],
+#app-mount [class*="buttonContainer_"] [class*="buttonsInner_"] {
+  background-color: rgb(0, 0, 0, var(--popout-modal-brightness)) !important;
+  backdrop-filter: blur(var(--popout-modal-blur));
+  border: 1px solid var(--glass-border-strong) !important;
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 4px 14px rgba(0, 0, 0, 0.48);
+}
+
+#app-mount [class*="buttonContainer_"] [class*="popover_"] :is([class*="button_"], [role="button"], .msg-action-btn):hover,
+#app-mount [class*="buttonContainer_"] [class*="buttonsInner_"] :is([class*="button_"], [role="button"], .msg-action-btn):hover {
+  background: var(--foreground-double);
+  color: #ffffff;
+}
+
+/* Links, mentions, code blocks, blockquotes, spoilers, embeds, attachments, reactions, bot tags */
+#app-mount [class*="markup_"] a {
+  color: var(--link-colour);
+}
+
+#app-mount [class*="markup_"] a:hover {
+  text-decoration: underline;
+  filter: brightness(1.12);
+}
+
+#app-mount [class*="markup_"] .mention,
+#app-mount [class*="markup_"] [class*="mention_"] {
+  background: rgb(var(--gradient-primary), 0.38);
+  box-shadow: inset 0 0 0 1px rgb(var(--gradient-primary), 0.45);
+  color: #ffffff;
+}
+
+#app-mount [class*="markup_"] .mention:hover,
+#app-mount [class*="markup_"] [class*="mention_"]:hover {
+  background: rgb(var(--gradient-primary), 0.62);
+  box-shadow: inset 0 0 0 1px rgb(var(--gradient-primary), 0.72);
+}
+
+#app-mount [class*="markup_"] pre {
+  background: transparent;
+  border: none;
+  max-width: 100%;
+  overflow: visible;
+}
+
+#app-mount [class*="markup_"] code,
+#app-mount .hljs {
+  background: var(--background-code) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+  color: var(--text-default);
+}
+
+#app-mount [class*="markup_"] pre code {
+  overflow-x: auto;
+  padding: 9px 12px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+#app-mount [class*="markup_"] code.inline {
+  background: var(--background-code) !important;
+  border: 1px solid var(--glass-border-strong);
+  padding: 1px 6px;
+  border-radius: 5px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+#app-mount [class*="blockquoteContainer_"] [class*="blockquoteDivider_"] {
+  background: rgb(var(--gradient-primary), 0.8) !important;
+}
+
+#app-mount [class*="blockquoteContainer_"] blockquote {
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: 0 6px 6px 0;
+  padding: 4px 10px;
+}
+
+#app-mount [class*="spoilerContent_"] {
+  background: rgba(0, 0, 0, 0.55) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 4px;
+}
+
+/* Preserve Discord's semantic colored border-left on embeds without inner seam */
+#app-mount [class*="embedFull_"] {
+  background: var(--surface-card) !important;
+  border-top: 1px solid var(--glass-border-strong);
+  border-right: 1px solid var(--glass-border-strong);
+  border-bottom: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+
+#app-mount [class*="wrapperAudio_"],
+#app-mount [class*="textContainer_"],
+#app-mount [class*="textContainer_"] + [class*="footer_"],
+#app-mount [class*="file_"] {
+  background: var(--surface-card) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+}
+
+#app-mount [class*="file_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="reaction_"] {
+  background: var(--foreground);
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+}
+
+#app-mount [class*="reaction_"]:hover {
+  background: var(--foreground-double);
+  border-color: var(--glass-border-strong);
+}
+
+#app-mount [class*="reaction_"][class*="reactionMe_"] {
+  background: var(--gradient-50);
+  border-color: rgb(var(--gradient-primary));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+#app-mount [class*="reaction_"][class*="reactionMe_"] [class*="reactionCount_"] {
+  color: #ffffff;
+}
+
+#app-mount [class*="botTagRegular_"] {
+  background: var(--gradient);
+  color: #ffffff;
+}
+
+/* Date & unread message dividers */
+#app-mount [class*="divider_"][role="separator"] {
+  border-color: var(--glass-border);
+}
+
+#app-mount [class*="divider_"][role="separator"] > span[class*="content_"] {
+  background: rgba(10, 12, 18, 0.74) !important;
+  background-image: none !important;
+  border: 1px solid var(--glass-border);
+  color: var(--text-muted);
+  padding: 2px 10px;
+  border-radius: 999px;
+}
+
+#app-mount [class*="divider_"][class*="isUnread_"] {
+  border-color: rgb(var(--discord-red));
+}
+
+#app-mount [class*="divider_"][class*="isUnread_"] > span[class*="content_"] {
+  color: #ff7b82;
+  border-color: rgb(var(--discord-red), 0.45);
+}
+
+#app-mount [class*="divider_"][class*="isUnread_"] [class*="unreadPill_"] {
+  background: rgb(var(--discord-red)) !important;
+  color: #ffffff;
+}
+
+#app-mount [class*="newMessagesBar_"] {
+  background: var(--gradient) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px rgba(0, 0, 0, 0.32);
+  color: #ffffff;
+}
+
+#app-mount [class*="jumpToPresentBar_"] {
+  background: rgb(0, 0, 0, var(--popout-modal-brightness)) !important;
+  backdrop-filter: blur(var(--popout-modal-blur));
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 6px 18px rgba(0, 0, 0, 0.45);
+  border-radius: 8px;
+}
+
+/* Message input area (recessed dark glass input matching all other fields) */
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]),
+#app-mount form:is([class^="form_"], [class*=" form_"]),
+#app-mount [class*="channelBottomBarArea_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"])::before,
+#app-mount form:is([class^="form_"], [class*=" form_"])::before {
+  content: none !important;
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"],
+#app-mount [class*="channelTextArea_"] {
+  background: var(--surface-input) !important;
+  border: 1px solid var(--glass-border-strong) !important;
+  border-radius: 8px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"]:hover,
+#app-mount [class*="channelTextArea_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"]:focus-within,
+#app-mount [class*="channelTextArea_"]:focus-within {
+  border-color: rgb(var(--gradient-primary), 0.8) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 2px rgb(var(--gradient-primary), 0.22);
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"] [class*="scrollableContainer_"],
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"] [class*="themedBackground_"],
+#app-mount [class*="channelTextArea_"] [class*="scrollableContainer_"],
+#app-mount [class*="channelTextArea_"] [class*="themedBackground_"],
+#app-mount [class*="channelAttachmentArea_"] {
+  background: transparent !important;
+}
+
+#app-mount [class*="channelTextArea_"] [class*="attachWrapper_"]:hover,
+#app-mount [class*="channelTextArea_"] [class*="attachButton_"]:hover,
+#app-mount [class*="channelTextArea_"] [class*="buttons_"] button:hover {
+  background: var(--foreground-double);
+  border-radius: 6px;
+  color: #ffffff;
+}
+
+#app-mount [class*="channelTextArea_"] [class*="stackedBars_"],
+#app-mount [class*="channelTextArea_"] [class*="threadSuggestionBar_"] {
+  background: rgba(0, 0, 0, 0.25) !important;
+  background-image: none !important;
+  border-bottom: 1px solid var(--glass-border);
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"] [class*="placeholder_"],
+#app-mount [class*="channelTextArea_"] [class*="placeholder_"] {
+  color: rgba(255, 255, 255, 0.56) !important;
+}
+
+#app-mount main[class*="chatContent_"] form:is([class^="form_"], [class*=" form_"]) [class*="channelTextArea_"] [class*="textArea_"],
+#app-mount [class*="channelTextArea_"] [class*="textArea_"],
+#app-mount [class*="channelTextArea_"] [class*="textAreaSlate_"],
+#app-mount [class*="channelTextArea_"] [role="textbox"] {
+  color: #f2f3f5 !important;
+}
+
+#app-mount [class*="uploadDropModal_"] [class*="bgScale_"] {
+  background: var(--gradient);
+}
+
+/* ============================================================================
+   7. RIGHT REGION: MEMBER LIST, NOW PLAYING, SEARCH RESULTS, THREADS
+   ============================================================================ */
+
+/* Member list sits inside chat_ (which already applies --middle-brightness),
+   matching original Frosted Glass where --right-brightness defaults to 0. */
+#app-mount [class*="chat_"] [class*="content_"] > :has(> [class*="membersWrap_"]) {
+  background: transparent !important;
+  background-image: none !important;
+  border: none !important;
+}
+
+#app-mount [class*="membersWrap_"] {
+  background: rgb(0, 0, 0, var(--right-brightness)) !important;
+  background-image: none !important;
+  border: none !important;
+  border-left: 1px solid var(--glass-border) !important;
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+#app-mount [class*="members_"],
+#app-mount [class*="members_"] > div,
+#app-mount :is([class^="member_"], [class*=" member_"]) {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount :is([class^="member_"], [class*=" member_"]):hover [class*="childContainer_"],
+#app-mount :is([class^="member_"], [class*=" member_"]):hover [class*="layout_"] {
+  background: var(--background-modifier-hover) !important;
+}
+
+#app-mount :is([class^="member_"], [class*=" member_"])[class*="selected_"] [class*="childContainer_"],
+#app-mount :is([class^="member_"], [class*=" member_"])[class*="selected_"] [class*="layout_"] {
+  background: var(--gradient-50) !important;
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary)), inset 0 0 0 1px rgb(var(--gradient-primary), 0.38);
+  color: #ffffff;
+  --text-muted: rgba(255, 255, 255, 0.86);
+  --text-subtle: rgba(255, 255, 255, 0.88);
+}
+
+#app-mount [class*="searchResultsWrap_"] {
+  background: rgb(0, 0, 0, var(--right-brightness)) !important;
+  background-image: none !important;
+  border-left: 1px solid var(--glass-border);
+}
+
+#app-mount [class*="searchHeader_"] {
+  background: rgba(0, 0, 0, 0.35) !important;
+  border-bottom: 1px solid var(--glass-border);
+}
+
+#app-mount [class*="searchResult_"],
+#app-mount [class*="mainCard_"] {
+  background: var(--surface-card) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+}
+
+#app-mount [class*="searchResult_"]:hover,
+#app-mount [class*="mainCard_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.44) !important;
+}
+
+/* Threads sidebar & call container */
+#app-mount [class*="chat_"] + [class*="resizeHandle_"] {
+  background: transparent !important;
+}
+
+#app-mount [class*="chat_"] + [class*="resizeHandle_"] + [class*="container_"] {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+  border-left: 1px solid var(--glass-border);
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+#app-mount [class*="callContainer_"] {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+  border: none !important;
+}
+
+#app-mount [class*="callContainer_"] [class*="tile_"] {
+  background: var(--surface-card) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 10px;
+}
+
+#app-mount [class*="callContainer_"] [class*="controlButton_"] {
+  background: var(--foreground-double);
+  border: 1px solid var(--glass-border-strong);
+}
+
+#app-mount [class*="callContainer_"] [class*="controlButton_"]:hover {
+  background: var(--foreground-triple);
+}
+
+/* ============================================================================
+   8. FRIENDS / HOME, STORE, DISCOVERY & SETTINGS (from ClearVision map)
+   ============================================================================ */
+
+#app-mount [class*="page_"] :has(> [class*="tabBody_"]) {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+  border: none !important;
+}
+
+#app-mount [class*="tabBody_"],
+#app-mount [class*="peopleColumn_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="peopleColumn_"] {
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+#app-mount [class*="peopleColumn_"] [class*="addFriendInputWrapper_"] {
+  background: var(--surface-input) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+#app-mount [class*="peopleColumn_"] [class*="addFriendInputWrapper_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="peopleColumn_"] [class*="addFriendInputWrapper_"]:focus-within {
+  border-color: rgb(var(--gradient-primary), 0.8);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 2px rgb(var(--gradient-primary), 0.22);
+}
+
+#app-mount [class*="peopleColumn_"] [class*="peopleListItem_"]:hover,
+#app-mount [class*="peopleColumn_"] .friend-row:hover {
+  background: var(--background-modifier-hover);
+  border-radius: 8px;
+}
+
+#app-mount [class*="peopleColumn_"] [class*="actionButton_"] {
+  background: var(--foreground) !important;
+  border: 1px solid var(--glass-border-strong);
+  color: var(--interactive-normal);
+}
+
+#app-mount [class*="peopleColumn_"] [class*="actionButton_"]:hover {
+  background: var(--foreground-double) !important;
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+#app-mount [class*="addFriend_"] {
+  background: color-mix(in srgb, rgb(var(--discord-green)) 68%, black) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: #ffffff !important;
+}
+
+#app-mount [class*="addFriend_"]:hover {
+  filter: brightness(1.1);
+}
+
+#app-mount [class*="addFriend_"]:active {
+  filter: brightness(0.95);
+}
+
+#app-mount [class*="nowPlayingColumn_"] {
+  background: rgb(0, 0, 0, var(--right-brightness)) !important;
+  background-image: none !important;
+  border-left: 1px solid var(--glass-border);
+  text-shadow: 0 1px 3px rgb(0, 0, 0, var(--text-shadow-strength));
+}
+
+#app-mount [class*="nowPlayingColumn_"] > div,
+#app-mount [class*="nowPlayingColumn_"] [class*="scroller_"] {
+  background: transparent !important;
+  border: none !important;
+}
+
+#app-mount [class*="nowPlayingColumn_"] [class*="outer_"],
+#app-mount [class*="nowPlayingColumn_"] [class*="itemCard_"] {
+  background: var(--surface-card) !important;
+  border: 1px solid var(--glass-border-strong) !important;
+  border-radius: 8px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
+}
+
+#app-mount [class*="nowPlayingColumn_"] [class*="outer_"]:hover,
+#app-mount [class*="nowPlayingColumn_"] [class*="itemCard_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  background: rgba(0, 0, 0, 0.44) !important;
+}
+
+#app-mount [class*="applicationStore_"],
+#app-mount [class*="homeWrapper_"],
+#app-mount [class*="shop_"] {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="shopContainer_"],
+#app-mount [class*="shopScroll_"] {
+  background: transparent !important;
+}
+
+/* User & Server Settings */
+#app-mount [class*="standardSidebarView_"] {
+  background: rgba(0, 0, 0, 0.14) !important;
+  background-image: none !important;
+  backdrop-filter: blur(var(--popout-modal-blur));
+}
+
+#app-mount [class*="contentRegionScroller_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="sidebarRegion_"] {
+  background: rgb(0, 0, 0, var(--left-brightness)) !important;
+  background-image: none !important;
+  border-right: 1px solid var(--glass-border);
+}
+
+#app-mount [class*="sidebarRegionScroller_"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="contentRegion_"] {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+  background-image: none !important;
+}
+
+#app-mount [class*="contentRegion_"] [class*="closeButton_"] {
+  background: var(--surface-input);
+  border-width: 1px;
+  border-color: var(--glass-border-strong);
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 2px 8px rgba(0, 0, 0, 0.35);
+  color: #ffffff;
+}
+
+#app-mount [class*="contentRegion_"] [class*="closeButton_"]:hover {
+  background: var(--foreground-double);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+#app-mount [class*="contentRegion_"] [class*="wrapper_"]:has(> input[class*="input_"]),
+#app-mount [class*="contentRegion_"] [class*="select_"][class*="lookFilled_"],
+#app-mount [class*="contentRegion_"] [class*="selectField_"] {
+  background: var(--surface-input) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 6px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+#app-mount [class*="contentRegion_"] [class*="wrapper_"]:has(> input[class*="input_"]):hover,
+#app-mount [class*="contentRegion_"] [class*="select_"][class*="lookFilled_"]:hover,
+#app-mount [class*="contentRegion_"] [class*="selectField_"]:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="contentRegion_"] [class*="wrapper_"]:has(> input[class*="input_"]):focus-within,
+#app-mount [class*="contentRegion_"] [class*="select_"][class*="lookFilled_"]:focus-within,
+#app-mount [class*="contentRegion_"] [class*="selectField_"]:focus-within {
+  border-color: rgb(var(--gradient-primary), 0.8);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 2px rgb(var(--gradient-primary), 0.22);
+}
+
+#app-mount [class*="switchIndicator_"][aria-checked="false"] {
+  background-color: rgba(255, 255, 255, 0.18) !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+}
+
+#app-mount [class*="switchIndicator_"][aria-checked="true"] {
+  background-color: rgb(var(--discord-green)) !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+#app-mount [class*="checkbox_"] {
+  background: var(--surface-input);
+  border-color: var(--glass-border-strong) !important;
+}
+
+#app-mount [class*="checkbox_"][class*="checked_"] {
+  background: var(--gradient) !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+}
+
+#app-mount [class*="radioGroupOption_"] {
+  background: var(--foreground-half);
+  border-color: var(--glass-border);
+  border-radius: 8px;
+}
+
+#app-mount [class*="radioGroupOption_"]:hover {
+  background: var(--foreground) !important;
+  border-color: var(--glass-border-strong) !important;
+}
+
+#app-mount [class*="radioGroupOption_"][data-selected="true"],
+#app-mount [class*="radioGroupOption_"][aria-checked="true"] {
+  background: var(--gradient-20) !important;
+  border-color: rgb(var(--gradient-primary), 0.65) !important;
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary));
+  color: #ffffff;
+}
+
+#app-mount [class*="accountProfileCard_"],
+#app-mount [class*="cardPrimary_"],
+#app-mount [class*="authedAppV2_"],
+#app-mount [class*="auditLog_"],
+#app-mount .bd-addon-card,
+#app-mount .bd-store-card,
+#app-mount .bd-addon-store-card {
+  background: var(--surface-card) !important;
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 4px 16px rgba(0, 0, 0, 0.24);
+}
+
+#app-mount [class*="accountProfileCard_"] [class*="background_"],
+#app-mount [class*="accountProfileCard_"] [class*="fieldList_"] {
+  background: transparent !important;
+}
+
+/* ============================================================================
+   9. POPOUTS, MENUS, TOOLTIPS, PICKERS & MODALS (Frosted Glass Overlay)
+   ============================================================================ */
+
+#app-mount [role="menu"],
+#app-mount [class*="layerContainer_"] :is([class^="popover_"], [class*=" popover_"]),
+#app-mount [class*="layerContainer_"] :is([class^="popout_"], [class*=" popout_"]),
+#app-mount [class*="layerContainer_"] [role="listbox"],
+#app-mount [class*="layerContainer_"] :is([class^="root_"], [class*=" root_"]),
+#app-mount :is([class^="autocomplete_"], [class*=" autocomplete_"]),
+#app-mount [class*="popoutContainer_"],
+#app-mount [class*="messagesPopoutWrap_"],
+#app-mount [class*="drawerSizingWrapper_"] [class*="contentWrapper_"],
+#app-mount :is([class^="emojiPicker_"], [class*=" emojiPicker_"]),
+#app-mount [class*="layerContainer_"] :is([class^="picker_"], [class*=" picker_"]),
+#app-mount [class*="browser_"],
+#app-mount [class*="quickswitcher_"],
+#app-mount [class*="keyboardShortcutsModal_"],
+#app-mount [class*="modalBg_"],
+#app-mount [class*="selectDropdown_"],
+#app-mount [class*="noiseCancellationPopout_"],
+#app-mount [class*="addGamePopout_"],
+#app-mount [class*="contentWarningPopout_"],
+#app-mount [class*="rolePopout_"],
+#app-mount [class*="reactionTooltip_"],
+#app-mount :is([class^="tooltip_"], [class*=" tooltip_"]),
+#app-mount [class*="calendarPicker_"] .react-datepicker,
+#app-mount .user-profile-popout:not(.custom-user-profile-theme),
+#app-mount :is(.user-profile-modal, .user-profile-modal-v2):not(.custom-user-profile-theme),
+#app-mount .bd-modal-root {
+  background-color: rgb(0, 0, 0, var(--popout-modal-brightness)) !important;
+  background-image: linear-gradient(var(--tint), var(--tint)) !important;
+  backdrop-filter: blur(var(--popout-modal-blur));
+  border: 1px solid var(--glass-border-strong) !important;
+  box-shadow: inset 0 1px 0 var(--glass-sheen), 0 12px 32px rgba(0, 0, 0, 0.58) !important;
+}
+
+/* Transparent inner wrappers inside frosted overlays */
+#app-mount [class*="autocomplete_"] [class*="categoryHeader_"],
+#app-mount [class*="autocomplete_"] [class*="autocompleteInner_"],
+#app-mount [class*="messagesPopoutWrap_"] [class*="footer_"],
+#app-mount [class*="drawerSizingWrapper_"] [class*="emojiPicker_"],
+#app-mount [class*="layerContainer_"] [class*="root_"] [class*="header_"],
+#app-mount [class*="layerContainer_"] [class*="root_"] [class*="content_"],
+#app-mount [class*="quickswitcher_"] [class*="scroller_"],
+#app-mount .user-profile-popout:not(.custom-user-profile-theme) [class*="inner_"],
+#app-mount :is(.user-profile-modal, .user-profile-modal-v2):not(.custom-user-profile-theme) [class*="inner_"] {
+  background: transparent !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  border: none;
+  box-shadow: none;
+}
+
+/* Preserve structural dividers, header/footer bands, chips and inputs inside frosted overlays */
+#app-mount [class*="layerContainer_"] [class*="root_"] [class*="footer_"],
+#app-mount .bd-modal-footer,
+#app-mount [class*="drawerSizingWrapper_"] [class*="inspector_"] {
+  background: rgba(0, 0, 0, 0.24) !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  border: none;
+  border-top: 1px solid var(--glass-border);
+  box-shadow: none;
+}
+
+#app-mount [class*="messagesPopoutWrap_"] [class*="header_"],
+#app-mount [class*="drawerSizingWrapper_"] [class*="nav_"],
+#app-mount [class*="drawerSizingWrapper_"] .emoji-nav {
+  background: rgba(0, 0, 0, 0.24) !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  border: none;
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: none;
+}
+
+#app-mount [class*="messagesPopoutWrap_"] [class*="messageGroupWrapper_"] {
+  background: var(--foreground-half);
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 8px;
+  margin: 10px 12px;
+}
+
+#app-mount [class*="drawerSizingWrapper_"] [class*="navButton_"]:hover {
+  background: var(--foreground-double);
+  color: #ffffff;
+}
+
+#app-mount [class*="drawerSizingWrapper_"] [class*="navButtonActive_"] {
+  background: var(--gradient);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+#app-mount [class*="drawerSizingWrapper_"] [class*="emojiItem_"]:hover {
+  background: var(--foreground-double);
+}
+
+#app-mount [class*="drawerSizingWrapper_"] [class*="emojiItemSelected_"] {
+  background: var(--gradient-20) !important;
+  box-shadow: inset 0 0 0 1px rgb(var(--gradient-primary), 0.55);
+}
+
+#app-mount :is([class^="tooltip_"], [class*=" tooltip_"]) [class*="tooltipPointer_"] {
+  border-top-color: rgb(0, 0, 0, var(--popout-modal-brightness));
+}
+
+#app-mount .user-profile-popout [class*="role_"],
+#app-mount .user-profile-popout .role-chip {
+  background: var(--foreground);
+  border: 1px solid var(--glass-border-strong);
+  border-radius: 5px;
+}
+
+#app-mount [class*="quickswitcher_"] input,
+#app-mount [class*="drawerSizingWrapper_"] input,
+#app-mount [class*="drawerSizingWrapper_"] [class*="searchBar_"],
+#app-mount [class*="drawerSizingWrapper_"] .emoji-search,
+#app-mount .user-profile-popout input,
+#app-mount .user-profile-popout [class*="input_"],
+#app-mount .user-profile-popout .popout-msg-input {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+#app-mount [class*="quickswitcher_"] input:hover,
+#app-mount [class*="drawerSizingWrapper_"] input:hover,
+#app-mount [class*="drawerSizingWrapper_"] [class*="searchBar_"]:hover,
+#app-mount [class*="drawerSizingWrapper_"] .emoji-search:hover,
+#app-mount .user-profile-popout input:hover,
+#app-mount .user-profile-popout [class*="input_"]:hover,
+#app-mount .user-profile-popout .popout-msg-input:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+#app-mount [class*="quickswitcher_"] input:focus,
+#app-mount [class*="drawerSizingWrapper_"] input:focus,
+#app-mount [class*="drawerSizingWrapper_"] [class*="searchBar_"]:focus-within,
+#app-mount .user-profile-popout input:focus,
+#app-mount .user-profile-popout [class*="input_"]:focus-within {
+  border-color: rgb(var(--gradient-primary), 0.8);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 0 2px rgb(var(--gradient-primary), 0.22);
+  outline: none;
+}
+
+/* Notice bars match Frosted Glass's gradient accent */
+#app-mount :is([class^="notice_"], [class*=" notice_"]) {
+  background: var(--gradient-90) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 8px 24px rgba(0, 0, 0, 0.48);
+}
+
+#app-mount :is([class^="notice_"], [class*=" notice_"]) [class*="button_"] {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 6px;
+}
+
+#app-mount :is([class^="notice_"], [class*=" notice_"]) [class*="button_"]:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.48);
+}
+
+/* Menu dividers & focus / hover states */
+#app-mount [role="menu"] [class*="separator_"],
+#app-mount [role="menu"] [role="separator"],
+#app-mount [role="menu"] .menu-sep {
+  background: var(--border-normal);
+  border-color: var(--border-normal);
+}
+
+#app-mount [role="menu"] [class*="colorDefault_"][class*="focused_"],
+#app-mount [role="menu"] [class*="colorDefault_"]:active {
+  background: var(--gradient) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+#app-mount [role="menu"] [class*="colorDanger_"] {
+  color: #ff6b72;
+}
+
+#app-mount [role="menu"] [class*="colorDanger_"][class*="focused_"],
+#app-mount [role="menu"] [class*="colorDanger_"]:active {
+  background: linear-gradient(180deg, color-mix(in srgb, rgb(var(--discord-red)) 92%, black), color-mix(in srgb, rgb(var(--discord-red)) 80%, black)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+#app-mount [class*="autocomplete_"] [role="option"]:hover,
+#app-mount [class*="quickswitcher_"] [role="option"]:hover,
+#app-mount [class*="quickswitcher_"] [class*="result_"]:hover,
+#app-mount [class*="selectDropdown_"] [role="option"]:hover,
+#app-mount [class*="layerContainer_"] [role="listbox"] [role="option"]:hover {
+  background: var(--background-modifier-hover);
+  color: #ffffff;
+}
+
+#app-mount [class*="autocomplete_"] [aria-selected="true"],
+#app-mount [class*="quickswitcher_"] [aria-selected="true"],
+#app-mount [class*="selectDropdown_"] [aria-selected="true"],
+#app-mount [class*="layerContainer_"] [role="listbox"] [aria-selected="true"] {
+  background: var(--gradient-50) !important;
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary)), inset 0 0 0 1px rgb(var(--gradient-primary), 0.38);
+  color: #ffffff !important;
+  --text-muted: rgba(255, 255, 255, 0.86);
+  --text-subtle: rgba(255, 255, 255, 0.88);
+}
+
+/* ============================================================================
+   10. ACCENTS, BUTTONS, TABS, CONTROLS & SCROLLBARS
+   ============================================================================ */
+
+/* Unified 4-tier button system: primary, secondary/outline, danger, positive */
+#app-mount [class*="lookFilled_"][class*="colorBrand_"],
+#app-mount button:is([class^="primary_"], [class*=" primary_"]):not([class*="critical-"])[class*="button_"],
+#app-mount .bd-button-filled.bd-button-color-primary {
+  background: var(--gradient);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: #ffffff;
+}
+
+#app-mount [class*="lookFilled_"][class*="colorBrand_"]:hover,
+#app-mount button:is([class^="primary_"], [class*=" primary_"]):not([class*="critical-"])[class*="button_"]:hover,
+#app-mount .bd-button-filled.bd-button-color-primary:hover {
+  filter: brightness(1.08);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorBrand_"]:active,
+#app-mount button:is([class^="primary_"], [class*=" primary_"]):not([class*="critical-"])[class*="button_"]:active,
+#app-mount .bd-button-filled.bd-button-color-primary:active {
+  filter: brightness(0.95);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorPrimary_"],
+#app-mount [class*="lookOutlined_"][class*="colorPrimary_"],
+#app-mount button:is([class^="secondary_"], [class*=" secondary_"])[class*="button_"] {
+  background: var(--foreground-double);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: inset 0 1px 0 var(--glass-sheen);
+  color: #ffffff;
+}
+
+#app-mount [class*="lookFilled_"][class*="colorPrimary_"]:hover,
+#app-mount [class*="lookOutlined_"][class*="colorPrimary_"]:hover,
+#app-mount button:is([class^="secondary_"], [class*=" secondary_"])[class*="button_"]:hover {
+  background: var(--foreground-triple);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorPrimary_"]:active,
+#app-mount [class*="lookOutlined_"][class*="colorPrimary_"]:active,
+#app-mount button:is([class^="secondary_"], [class*=" secondary_"])[class*="button_"]:active {
+  background: var(--foreground);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorRed_"],
+#app-mount button[class*="critical-primary_"][class*="button_"] {
+  background: linear-gradient(180deg, color-mix(in srgb, rgb(var(--discord-red)) 92%, black), color-mix(in srgb, rgb(var(--discord-red)) 80%, black)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: #ffffff !important;
+}
+
+#app-mount [class*="lookFilled_"][class*="colorRed_"]:hover,
+#app-mount button[class*="critical-primary_"][class*="button_"]:hover {
+  filter: brightness(1.1);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorRed_"]:active,
+#app-mount button[class*="critical-primary_"][class*="button_"]:active {
+  filter: brightness(0.95);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorGreen_"] {
+  background: color-mix(in srgb, rgb(var(--discord-green)) 68%, black) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: #ffffff !important;
+}
+
+#app-mount [class*="lookFilled_"][class*="colorGreen_"]:hover {
+  filter: brightness(1.1);
+}
+
+#app-mount [class*="lookFilled_"][class*="colorGreen_"]:active {
+  filter: brightness(0.95);
+}
+
+/* Sliders */
+#app-mount [class*="slider_"] [class*="bar_"] {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+#app-mount [class*="barFill_"] {
+  background: var(--gradient);
+  border-radius: 999px;
+}
+
+#app-mount [class*="slider_"] [class*="grabber_"] {
+  border-radius: 6px;
+  border: 1px solid rgb(var(--gradient-primary), 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.48);
+}
+
+#app-mount [class*="numberBadge_"] {
+  background: var(--gradient) !important;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.78), 0 2px 6px rgba(0, 0, 0, 0.45);
+  color: #ffffff;
+}
+
+/* Horizontal pill tabs (Friends header) vs vertical sidebar nav lists (Settings) */
+#app-mount [class*="topPill_"] [class*="item_"]:hover,
+#app-mount [class*="side_"] [class*="item_"]:hover {
+  background: var(--background-modifier-hover);
+  color: #ffffff;
+}
+
+#app-mount [class*="topPill_"] [class*="item_"][class*="selected_"],
+#app-mount [class*="topPill_"] [class*="item_"][aria-selected="true"],
+#app-mount [class*="tabBar_"]:not([class*="side_"]) [role="tab"][aria-selected="true"] {
+  background: var(--gradient) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  color: #ffffff !important;
+}
+
+#app-mount [class*="side_"] [class*="item_"][class*="selected_"],
+#app-mount [class*="side_"] [class*="item_"][aria-selected="true"],
+#app-mount [class*="sidebar_"] [class*="item_"][class*="active_"] {
+  background: var(--gradient-45) !important;
+  box-shadow: inset 3px 0 0 rgb(var(--gradient-primary)), inset 0 0 0 1px rgb(var(--gradient-primary), 0.35);
+  color: #ffffff !important;
+}
+
+#app-mount ::-webkit-scrollbar {
+  width: 8px !important;
+  height: 8px !important;
+}
+
+#app-mount ::-webkit-scrollbar,
+#app-mount ::-webkit-scrollbar-track,
+#app-mount ::-webkit-scrollbar-track-piece {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+#app-mount ::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-colour) !important;
+  border: none !important;
+  border-radius: 10px !important;
+}
+
+#app-mount ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24) !important;
+}
+
+#app-mount ::-webkit-scrollbar-thumb:active {
+  background: rgb(var(--gradient-primary), 0.7) !important;
+}
+
+#app-mount ::-webkit-scrollbar-corner {
+  visibility: hidden !important;
+}
+
+/* ============================================================================
+   11. CHANNEL PANES PLUGIN INTEGRATION
+   ============================================================================ */
+
+/* Side panes (ChannelPanes plugin) get the same darkening layer as the main
+   chat so text stays readable over bright wallpapers. All other plugin classes
+   (up-, hp-, dc-, cp-, pc-, pp-) keep their own solid styles untouched. */
+.cp-pane {
+  background: rgb(0, 0, 0, var(--middle-brightness)) !important;
+}

@@ -926,7 +926,7 @@ test("restart-root-codex-agent uses root_codex_account above default_codex_accou
   assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, defaultAccountHome);
 });
 
-test("restart-root-agent resolves root_claude_account, --account, and ROOT_CLAUDE_HOME and passes CLAUDE_CONFIG_DIR into tmux and mcp.json", platformGate("posix", TMUX_ROOT), async () => {
+test("restart-root-agent resolves root_claude_account, --account, and ROOT_CLAUDE_HOME and passes CLAUDE_CONFIG_DIR into session env and mcp.json", async () => {
   const workspace = createRouterWorkspace();
   await startRouter(workspace);
   const apiHome = path.join(workspace.homeDir, ".claude-api");
@@ -945,14 +945,14 @@ test("restart-root-agent resolves root_claude_account, --account, and ROOT_CLAUD
 
   const fromRegistry = await restartRoot(workspace);
   assert.equal(fromRegistry.exitCode, 0, fromRegistry.stderr || fromRegistry.stdout);
-  let session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  let session = rootSession(workspace);
   let mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
   assert.equal(session.env.CLAUDE_CONFIG_DIR, apiHome);
   assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, apiHome);
 
   const fromAccountFlag = await restartRoot(workspace, { args: ["--account", "claude-sub"] });
   assert.equal(fromAccountFlag.exitCode, 0, fromAccountFlag.stderr || fromAccountFlag.stdout);
-  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  session = rootSession(workspace);
   mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
   assert.equal(session.env.CLAUDE_CONFIG_DIR, subHome);
   assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, subHome);
@@ -960,32 +960,34 @@ test("restart-root-agent resolves root_claude_account, --account, and ROOT_CLAUD
   // Default ~/.claude alias leaves CLAUDE_CONFIG_DIR unset so Claude uses its default home/Keychain.
   const fromDefaultAlias = await restartRoot(workspace, { args: ["--account", "claude-default"] });
   assert.equal(fromDefaultAlias.exitCode, 0, fromDefaultAlias.stderr || fromDefaultAlias.stdout);
-  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  session = rootSession(workspace);
   mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
   assert.equal(session.env.CLAUDE_CONFIG_DIR, undefined);
   assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, undefined);
 
   const fromEnvOverride = await restartRoot(workspace, { env: { ROOT_CLAUDE_HOME: overrideHome } });
   assert.equal(fromEnvOverride.exitCode, 0, fromEnvOverride.stderr || fromEnvOverride.stdout);
-  session = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent;
+  session = rootSession(workspace);
   mcp = JSON.parse(fs.readFileSync(rootFiles(workspace).mcp, "utf8"));
   assert.equal(session.env.CLAUDE_CONFIG_DIR, overrideHome);
   assert.equal(mcp.mcpServers.ccdm.env.CLAUDE_CONFIG_DIR, overrideHome);
 });
 
-test("restart-root-agent refuses unknown root_claude_account before tearing down running root_agent", platformGate("posix", TMUX_ROOT), async () => {
+test("restart-root-agent refuses unknown root_claude_account before tearing down running root_agent", async () => {
   const workspace = createRouterWorkspace();
   const registry = buildRegistry(workspace);
   registry.claude_accounts = { "claude-api": path.join(workspace.homeDir, ".claude-api") };
   registry.root_claude_account = "missing-claude";
   seedRegistry(workspace, registry);
-  const panePid = spawnOwnedProcess(workspace, "zsh root pane");
-  seedTmuxSession("root_agent", { panePid, paneOutput: "old root\n" }, { stateDir: workspace.stateDir });
+  const rootPid = spawnBystander();
+  seedTmuxSession("root_agent", { pid: rootPid, job: [rootPid], panePid: rootPid, paneOutput: "old root\n" }, { stateDir: workspace.stateDir });
 
   const result = await restartRoot(workspace);
   assert.notEqual(result.exitCode, 0);
   assert.match(`${result.stdout}\n${result.stderr}`, /root_claude_account.*unknown Claude account alias 'missing-claude'/);
-  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid, panePid);
+  assert.deepEqual(changes(workspace), []);
+  assert.equal(rootSession(workspace).pid, rootPid);
+  assert.equal(isAlive(rootPid), true);
 });
 
 test("restart-root-codex-agent validates the selected home before tearing down root_agent", platformGate("posix", CODEX_ROOT), async () => {

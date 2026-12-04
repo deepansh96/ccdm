@@ -479,7 +479,7 @@ class _CodexRoot(NamedTuple):
     codex_home: str
 
 
-def _read_root_channel(registry_path: str, channel_id: str) -> Tuple[str, str, str]:
+def _read_root_channel(registry_path: str, channel_id: str, *, provider: str = "codex") -> Tuple[str, str, str]:
     """``(channel, root bot app id, allowed user ids)`` from the registry."""
     with open(registry_path, encoding="utf-8") as stream:
         registry = json.load(stream)
@@ -491,9 +491,14 @@ def _read_root_channel(registry_path: str, channel_id: str) -> Tuple[str, str, s
         )
     if not channel_id:
         if len(root_channels) != 1:
-            usage = "scripts/ccdm restart-root --provider codex" if WIN32 else "restart-root-codex-agent.sh"
+            if provider == "gemini":
+                usage = "scripts/ccdm restart-root --provider gemini" if WIN32 else "restart-root-gemini-agent.sh"
+                env_var = "ROOT_GEMINI_CHANNEL_ID"
+            else:
+                usage = "scripts/ccdm restart-root --provider codex" if WIN32 else "restart-root-codex-agent.sh"
+                env_var = "ROOT_CODEX_CHANNEL_ID"
             raise _Refused(
-                f"Usage: {usage} <channel_id> (or set ROOT_CODEX_CHANNEL_ID)\n"
+                f"Usage: {usage} <channel_id> (or set {env_var})\n"
                 "Refusing to guess because the registry lists several root channels."
             )
         channel_id = root_channels[0]
@@ -804,6 +809,8 @@ class _GeminiRoot(NamedTuple):
     agy_home: str
     model: str
     effort: str
+    auto_compact_pct: Optional[int]
+    auto_compact_tokens: Optional[int]
 
 
 def _gemini_env(root: Path, files: _Files, gemini: _GeminiRoot) -> Dict[str, str]:
@@ -824,6 +831,10 @@ def _gemini_env(root: Path, files: _Files, gemini: _GeminiRoot) -> Dict[str, str
         env["GEMINI_MODEL"] = gemini.model
     if gemini.effort:
         env["GEMINI_EFFORT"] = gemini.effort
+    if gemini.auto_compact_pct is not None:
+        env["GEMINI_AUTO_COMPACT_PCT"] = str(gemini.auto_compact_pct)
+    if gemini.auto_compact_tokens is not None:
+        env["GEMINI_AUTO_COMPACT_TOKENS"] = str(gemini.auto_compact_tokens)
     for variable in ("CCDM_AGY_BIN", "GEMINI_CANCEL_TIMEOUT_MS", "GEMINI_TEXT_REPLY_FALLBACK"):
         if os.environ.get(variable):
             env[variable] = os.environ[variable]
@@ -841,7 +852,7 @@ def _restart_gemini(args: argparse.Namespace) -> int:
     # Everything is validated before the running root is touched.
     channel_id = args.channel or os.environ.get("ROOT_GEMINI_CHANNEL_ID") or ""
     try:
-        channel_id, registry_app_id, registry_allowed = _read_root_channel(registry_path, channel_id)
+        channel_id, registry_app_id, registry_allowed = _read_root_channel(registry_path, channel_id, provider="gemini")
         with open(registry_path, encoding="utf-8") as stream:
             registry = json.load(stream)
     except _Refused as refusal:
@@ -865,6 +876,11 @@ def _restart_gemini(args: argparse.Namespace) -> int:
     if effort and effort not in _GEMINI_EFFORTS:
         _complain(f"Invalid root_gemini_effort '{effort}' (expected low, medium, high, or xhigh)")
         return 1
+    try:
+        auto_compact_pct, auto_compact_tokens = gemini_home.parse_auto_compact_settings(registry, {}, "root")
+    except ValueError as error:
+        _complain(str(error))
+        return 1
 
     allowed_user_ids = os.environ.get("ROOT_GEMINI_ALLOWED_USER_IDS") or registry_allowed
     if not allowed_user_ids:
@@ -878,6 +894,8 @@ def _restart_gemini(args: argparse.Namespace) -> int:
         agy_home,
         model,
         effort,
+        auto_compact_pct,
+        auto_compact_tokens,
     )
     if not _router_answers(root):
         return 1
