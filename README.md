@@ -782,6 +782,19 @@ This creates a one-use invite that lasts 7 days, and a per-project guest role na
 
 A target is a project name, a channel ID, or a thread ID or link (which acts on the thread's parent project). The Router reloads guests from `registry.json`, so a guest reaches the project session on their next message, and a revoked one stops at once, with no restart. Guests can drive the project's channel and threads. They can never reach root.
 
+When people already see a project channel through their own Discord roles and must keep every other channel and thread they see, set `"guest_mode": "registry-only"` on that project in `registry.json`:
+
+- `grant` checks that the user is in the server (a read-only lookup), then adds them to `guest_user_ids`. It creates no guest role and changes no permission overwrite or member role.
+- `revoke` removes the user from `guest_user_ids`, deletes any invite recorded for them, leaves channel overwrites untouched, and takes any leftover managed guest role off them.
+- `invite` is refused, since an invite would have to grant channel access.
+- `sync`, including a bare `sync` over every project, skips the project.
+- `list` marks it `(registry-only)`, and `grant` and `list` warn when a guest role from managed mode is still set.
+- A managed `grant` or `sync` for another project still denies its guests every other managed channel, except that a guest who is also on a registry-only project's list gets a member allow on that project's channel, so they keep it.
+
+The per-project default, `"managed"`, uses the registry's top-level `guest_mode` (`roles` or `member-overwrites`; top-level `"none"` still refuses `invite`, `grant` and `sync` everywhere). Any other per-project value fails `invite`, `grant`, `revoke` and `sync` before anything is written, and `list` shows it as invalid. Every command takes a numeric Discord user ID (17-20 digits).
+
+To switch an existing managed project, set the mode, then `revoke` and `grant` each guest again: the revoke takes any old guest role off them. Member-level overwrites a managed grant wrote on other channels stay until you remove them in Discord.
+
 ## Project Conversation state
 
 The opt-in [Project Conversation state service](docs/conversation-reminders.md) sends **Conversation Reminders**. It records owner replies, `/close`, reopening and due times for registered channels and their threads. It watches every project channel as a read-only Router client and sends a `👀` as the root bot one hour after a conversation starts awaiting the owner. While reminders are ignored the gap grows to 2, 4, 6 … hours and settles at one a day.
@@ -1200,6 +1213,7 @@ CCDM needs your machine to stay awake. If it sleeps, the Router and all tmux ses
 | `channel_id` | The project's Discord channel. One channel per project, never a root channel |
 | `webhook_id` | Written by `ensure-webhook`; required to launch |
 | `guest_user_ids` | Users who may drive this project. `guest_role_id` and `guest_invites` are written beside it by `guest-access.js` |
+| `guest_mode` | Per-project guest mode: `"managed"` (default; uses the top-level `guest_mode`) or `"registry-only"` (keep guests in `guest_user_ids` without modifying Discord roles or overwrites) |
 | `agent_message_targets` | List of local project names or peer targets (`<label>:<project>`) this project's conversations may send [Agent Requests](#agent-messages) to (may include itself). Manage with `scripts/ccdm agent-messages allow\|revoke\|list`, never by hand |
 | `agent_message_accepts` | List of peer senders (`<label>:<project>`) permitted to send cross-machine [Agent Requests](#across-peer-machines) to this local project's conversations. Manage with `scripts/ccdm agent-messages accept\|revoke\|list`, never by hand |
 | `pid`, `session_id` | Runtime state written by the launchers and cleared by `stop-session.sh` |
