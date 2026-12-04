@@ -145,7 +145,7 @@ The per-project name under which a project session's messages appear in Discord,
 _Avoid_: project bot, bot nickname
 
 **Agent Message**:
-A message one **Project Conversation**'s agent sends to another **Project Conversation** through the **Router**. It is either an **Agent Request** or an **Agent Reply**, and it is never an instruction from the CCDM owner.
+A message one **Project Conversation**'s agent sends to another **Project Conversation**, on the same machine or on a **Peer Machine**, through the **Router**. It is either an **Agent Request** or an **Agent Reply**, and it is never an instruction from the CCDM owner.
 _Avoid_: relay, cross-channel message, DM
 
 **Agent Request**:
@@ -157,8 +157,20 @@ The single **Agent Message** that answers an **Agent Request** and ends the exch
 _Avoid_: Conversation Reply, response
 
 **Agent Message Grant**:
-The CCDM owner's one-way permission for every **Project Conversation** of one project to send **Agent Requests** to every **Project Conversation** of a named project, which may be the same project.
+The CCDM owner's one-way permission for every **Project Conversation** of one project to send **Agent Requests** to every **Project Conversation** of a named project, which may be the same project or a project on a **Peer Machine**.
 _Avoid_: allowlist entry, link, channel permission
+
+**Agent Message Accept**:
+The CCDM owner's one-way permission, held on the receiving machine, for one named project on a **Peer Machine** to send **Agent Requests** to every **Project Conversation** of a named local project.
+_Avoid_: inbound grant, trust entry, allowlist entry
+
+**Peer Machine**:
+Another machine's complete CCDM stack in the same Discord server, known to this machine by a label and by its root bot's Discord identity.
+_Avoid_: remote project, remote machine, node, host
+
+**Peer Channel**:
+The private Discord channel through which the **Routers** of **Peer Machines** pass **Agent Messages** to each other. No session reads it.
+_Avoid_: relay channel, shared root channel, bridge
 
 **Bot Pool**:
 The legacy set of separate Discord bot applications, one assigned per project channel, that the **Router** replaces.
@@ -177,8 +189,12 @@ _Avoid_: router, project identity
 - Both a Channel Conversation and a Thread Conversation may send and receive **Agent Messages**; the **Root-Agent Conversation** does neither.
 - An **Agent Message** appears in the sending conversation under the sender's **Project Identity** and in the receiving conversation as a root-bot post that names the sender.
 - An **Agent Request** needs an **Agent Message Grant** from the sender's project to the target's project; an **Agent Reply** needs none, because the open **Agent Request** is its permission.
-- An **Agent Message Grant** is the only thing that lets an **Agent Request** through; no approval by the CCDM owner is asked per request.
+- An **Agent Message Grant** is the only thing that lets an **Agent Request** through on one machine; no approval by the CCDM owner is asked per request.
+- An **Agent Request** to a project on a **Peer Machine** needs both an **Agent Message Grant** on the sending machine and an **Agent Message Accept** on the receiving machine; an **Agent Reply** still needs neither.
+- **Agent Messages** between **Peer Machines** travel only through the **Peer Channel**, and each **Router** acts only on what the other machine's root bot posted there.
+- **Session Scope** stops at the machine: no session reads the **Peer Channel**, and neither machine's bot gains access to the other machine's **Project Conversations**.
 - An **Agent Request** reaches only a **Project Conversation** whose session is live; it never starts a session and never reopens a **Closed Conversation**.
+- An **Agent Request** for a **Peer Machine** that is asleep or off waits for that machine until the request expires; once the machine is reachable, the live-session rule applies.
 - An **Agent Message** is never a **Conversation Reply** and never triggers a **Conversation Reminder**.
 - The **Bot Pool** exists only until every project has migrated to the **Router**.
 - The **End-to-End Test Suite** uses **Local Fakes** by default.
@@ -257,3 +273,5 @@ _Avoid_: router, project identity
 - "Command" could mean an executable script or a natural-language Discord request handled by the root agent. Resolved: default E2E targets **Executable Surfaces**; conversational behavior is smoke-tested.
 - "Comprehensive" could imply covering every documented root-agent instruction immediately. Resolved: phase one comprehensively covers current **Executable Surfaces** and tracks **Instruction-Only Workflows** as future extraction work.
 - "Black-box" does not mean every external boundary can be fully faked without source hooks. Resolved: use **Process-Level Interception** where possible and document hardcoded-boundary limitations explicitly.
+- "Remote" could mean a project whose path is `remote:` (a VM session listed in this machine's registry) or the owner's other laptop. Resolved: the other laptop is a **Peer Machine** with its own registry and **Router**; a `remote:` project is not one and takes no part in **Agent Messages**.
+- "Relay" could mean an **Agent Message** itself or the channel that carries it between machines. Resolved: the channel is the **Peer Channel**, and "relay" names neither.

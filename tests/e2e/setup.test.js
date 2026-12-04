@@ -55,6 +55,17 @@ test("registry example documents default Agent Message limits and project target
     max_characters: 4000,
   });
   assert.deepEqual(registryExample.projects["example-project"].agent_message_targets, []);
+  assert.deepEqual(registryExample.projects["example-project"].agent_message_accepts, []);
+});
+
+test("registry example documents peer machine settings", () => {
+  const registryExample = JSON.parse(fs.readFileSync("registry.example.json", "utf8"));
+
+  assert.deepEqual(registryExample.machine, { label: "mac" });
+  assert.deepEqual(registryExample.peers, {
+    win: { bot_user_id: "YOUR_PEER_BOT_USER_ID" },
+  });
+  assert.equal(registryExample.peer_channel_id, "YOUR_PEER_CHANNEL_ID");
 });
 
 test("registry example has no thread status channel or owner ping setting", () => {
@@ -385,7 +396,7 @@ const expectedRegistry = (overrides = {}) => ({
   default_codex_account: null,
   category_ids: [CATEGORY],
   projects: {},
-  machine: { id: "win", label: "Windows" },
+  machine: { id: "win", label: "win" },
   guest_mode: "member-overwrites",
   ...overrides,
 });
@@ -541,12 +552,12 @@ test("the machine names and the guest mode can be answered, and the registry fil
   const workspace = windowsWorkspace();
 
   const result = await ccdmSetup(workspace, {
-    env: SEAM, input: promptInput(OWNER, GUILD, ROOT_CHANNEL, CATEGORY, "studio-pc", "Studio PC", "none", TOKEN),
+    env: SEAM, input: promptInput(OWNER, GUILD, ROOT_CHANNEL, CATEGORY, "studio-pc", "studio-win", "none", TOKEN),
   });
 
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   assert.deepEqual(JSON.parse(fs.readFileSync(registryFile(workspace), "utf8")),
-    expectedRegistry({ machine: { id: "studio-pc", label: "Studio PC" }, guest_mode: "none" }));
+    expectedRegistry({ machine: { id: "studio-pc", label: "studio-win" }, guest_mode: "none" }));
   // A file is private only inside a private directory, and a rename on one volume keeps its access list.
   const moved = path.join(tokenDir(workspace), "registry-moved.json");
   fs.renameSync(registryFile(workspace), moved);
@@ -579,6 +590,7 @@ test("a missing or malformed answer stops setup, and nothing is written for the 
     [[OWNER, GUILD], /Error: the root channel ID is required\./],
     [[OWNER, GUILD, ROOT_CHANNEL, ""], /Error: the category ID is required\./],
     [[OWNER, GUILD, ROOT_CHANNEL, CATEGORY, "Not A Slug"], /Error: the machine id is/],
+    [[OWNER, GUILD, ROOT_CHANNEL, CATEGORY, "win", "Not A Slug"], /Error: the machine label is/],
     [[...REGISTRY_ANSWERS, ""], /Error: the bot token is required\./],
     [[...REGISTRY_ANSWERS, "two words"], /Error: a bot token has no spaces/],
   ]) {

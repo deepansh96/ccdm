@@ -1,4 +1,4 @@
-"""`ccdm threads list|create|stop|restart|close`: the operator's Thread Conversation commands.
+"""`ccdm threads list|create|stop|park|restart|close`: the operator's Thread Conversation commands.
 
 The commands themselves are scripts/thread_supervisor/threads_cli.py, which asks the
 running Thread Supervisor over its private control channel. On macOS and Linux
@@ -6,7 +6,7 @@ scripts/threads.sh runs this subcommand, and the messages keep that name.
 
 A lifecycle command hands off to a detached copy before it stops its own session.
 This one does not: the supervisor makes every change in its own process, so a
-`stop`, `restart` or `close` run inside the thread it names is carried out even
+`stop`, `park`, `restart` or `close` run inside the thread it names is carried out even
 though the caller ends with that session.
 """
 
@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 from typing import Any, List
 
-_VERBS = ("create", "list", "stop", "restart", "close")
+_VERBS = ("create", "list", "stop", "park", "restart", "close")
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -33,7 +33,7 @@ def _run(args: argparse.Namespace) -> int:
 def register(subparsers: Any) -> None:
     # Nothing here is an option to argparse: a message may hold any word, and bad usage keeps exit 2 and its own text.
     parser = subparsers.add_parser(
-        "threads", help="List, create, stop, restart or close Thread Conversations.", add_help=False, prefix_chars="\0"
+        "threads", help="List, create, stop, park, restart or close Thread Conversations.", add_help=False, prefix_chars="\0"
     )
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     parser.set_defaults(func=_run)

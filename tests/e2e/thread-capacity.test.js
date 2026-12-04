@@ -7,8 +7,8 @@ import test from "node:test";
 
 import { injectDiscordMessage, startFakeCodexServer } from "./support/bridge.js";
 import { PYTHON } from "./support/platform.js";
-import { OWNER_ID, createRouterWorkspace, routerRegistry, routerWithWebhooks, waitFor,
-  writeProjectKey } from "./support/router.js";
+import { OWNER_ID, createPeerWorkspace, createRouterWorkspace, rawRouterSocket, routerRegistry,
+  routerWithWebhooks, runRouterCli, startRouter, waitFor, writeProjectKey } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 import { assertSupervisorStops, startThreadSupervisor, supervisorStateDir, supervisorStatus,
@@ -657,4 +657,160 @@ test("Gemini thread: an Agent Message does not reset the idle clock, and a runni
   assert.deepEqual([evictedG1.state, evictedG1.stop_reason], ["stopped", "evicted"]);
   assert.deepEqual(notices(workspace, g1).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
   assert.equal((await threadRow(workspace, g2)).state, "live");
+});
+
+test("Claude thread: cross-machine Agent Message request, reply, and records do not reset the idle clock, and a running peer agent-started turn is never evicted", async () => {
+  const peerChannelId = "peer-channel-capacity";
+  const macBotId = "111222333444555677";
+  const winBotId = "999888777666555477";
+
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    ...capsRegistry({ claude: 2 }),
+    projects: {
+      demo: {
+        channel_id: "demo-channel",
+        type: "claude",
+        transport: "router",
+        screen_name: "demo_claude",
+        agent_message_targets: ["win:beta-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: "mac-cap-token", botUser: { id: macBotId, username: "mac-bot" } });
+  const regAFile = path.join(workspaceA.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspaceA.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+    },
+  }, { token: "win-cap-token", botUser: { id: winBotId, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  regB.projects["beta-win"].path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  for (const [ws, project] of [[workspaceA, "demo"], [workspaceB, "beta-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+  updateState(workspaceA.stateDir, state => {
+    state.fixtures.claude.replyText = "on it";
+  });
+  await startThreadSupervisor(workspaceA, { env: { ...NO_IDLE_WAIT, CCDM_THREAD_IDLE_S: "2" } });
+
+  writeProjectKey(workspaceB, "beta-win", "beta-win-cap-key");
+  const betaSocket = await rawRouterSocket(workspaceB);
+  betaSocket.send({
+    type: "hello",
+    v: 1,
+    role: "project",
+    project: "beta-win",
+    key: "beta-win-cap-key",
+    capabilities: ["agent_messages"],
+  });
+  const betaHello = await waitFor(
+    () => betaSocket.frames.find(f => f.type === "hello_ok" || f.type === "hello_error"),
+    () => `beta-win cap hello: ${JSON.stringify(betaSocket.frames)}`,
+  );
+  assert.equal(betaHello.type, "hello_ok", JSON.stringify(betaHello));
+  let seq = 0;
+  const betaEvents = () => betaSocket.frames.filter(f => f.type === "event");
+  const betaRequest = async (op, args = {}) => {
+    const id = `cap-peer-${++seq}`;
+    betaSocket.send({ type: "request", id, op, args });
+    return waitFor(
+      () => betaSocket.frames.find(f => f.type === "response" && f.id === id),
+      () => `beta-win ${op}: ${JSON.stringify(betaSocket.frames)}`,
+      10000,
+    );
+  };
+
+  await idleClaudeThread(workspaceA, THREADS.a);
+  const aOwnerAt = Date.now();
+  await idleClaudeThread(workspaceA, THREADS.b);
+
+  // Wait past the 2 s idle threshold from A's last owner message.
+  const waitMs = Math.max(0, aOwnerAt + 2200 - Date.now());
+  if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+
+  // Thread A also sends a peer Agent Reply so both peer request and reply records land in A.
+  updateState(workspaceA.stateDir, state => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      [THREADS.a.id]: [
+        {
+          whenAgentKind: "request",
+          name: "send_agent_reply",
+          arguments: { request_id: "{{request_id}}", text: "Peer reply from idle thread A" },
+        },
+      ],
+    };
+  });
+  holdTurns(workspaceA, THREADS.a, THREADS.b);
+  const reqA = await betaRequest("agent_request", {
+    target: `mac:demo/${THREADS.a.id}`,
+    text: "check peer A",
+    idempotency_key: "cap-peer-claude-a",
+  });
+  assert.equal(reqA.ok, true, JSON.stringify(reqA));
+  const reqB = await betaRequest("agent_request", {
+    target: `mac:demo/${THREADS.b.id}`,
+    text: "check peer B",
+    idempotency_key: "cap-peer-claude-b",
+  });
+  assert.equal(reqB.ok, true, JSON.stringify(reqB));
+
+  await waitFor(
+    () => [THREADS.a.id, THREADS.b.id].every(id =>
+      (claude(workspaceA).channelNotifications ?? []).some(n => n.meta?.chat_id === id && n.meta?.sender === "agent" && n.meta?.machine === "win"))
+      && betaEvents().some(e => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqA.result.request_id),
+    () => "peer agent-started turns running in A and B with A's reply delivered",
+    20000,
+  );
+
+  // While A and B are running peer agent-started turns, C cannot evict either and queues.
+  threadEvent(workspaceA, THREADS.c, "create");
+  await threadRow(workspaceA, THREADS.c);
+  message(workspaceA, THREADS.c, "c-peer-cap-1", "start C");
+  await threadRow(workspaceA, THREADS.c, row => row.state === "queued");
+  await waitFor(() => notices(workspaceA, THREADS.c).length === 1, () => "C queued notice");
+  assert.deepEqual(notices(workspaceA, THREADS.c), ["Queued, 2 sessions busy."]);
+  assert.equal((await threadRow(workspaceA, THREADS.a)).state, "live");
+  assert.equal((await threadRow(workspaceA, THREADS.b)).state, "live");
+
+  // Release both peer agent-started turns; A's idle clock was NOT reset by the cross-machine
+  // request, reply, or records, so triggering drain immediately evicts A for C.
+  holdTurns(workspaceA);
+  await waitForThreadIdle(workspaceA, "demo", THREADS.a.id);
+  await waitForThreadIdle(workspaceA, "demo", THREADS.b.id);
+  const agentDoneAt = Date.now();
+  threadEvent(workspaceA, THREADS.d, "create");
+  const a = await threadRow(workspaceA, THREADS.a, row => row.state === "stopped");
+  assert.ok(Date.now() - agentDoneAt < 2000, "A was evicted immediately without waiting a fresh 2 s idle window");
+  await threadRow(workspaceA, THREADS.c, row => row.state === "live");
+  assert.deepEqual([a.state, a.stop_reason], ["stopped", "evicted"]);
+  assert.deepEqual(notices(workspaceA, THREADS.a).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
+  assert.equal((await threadRow(workspaceA, THREADS.b)).state, "live");
 });

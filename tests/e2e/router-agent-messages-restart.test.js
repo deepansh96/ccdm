@@ -9,6 +9,8 @@ import { injectDiscordMessage, injectDiscordReaction } from "./support/bridge.js
 import { assertPrivate, replaceFile } from "./support/platform.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   routerRegistry,
   routerSocketPath,
@@ -349,13 +351,13 @@ test("an overdue request expires at Router start with ⚠️ and an expired noti
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "200" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(200) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
   const beta1 = await connectAgentProject(workspace, "beta", "beta-key");
 
-  // Short request (1 min = 200ms): will come due while the Router is down.
+  // Short request (1 min = 200 ms; 800 ms on Windows): will come due while the Router is down.
   const shortReq = await demo1.request("agent_request", {
     target: "beta",
     text: "Expire while Router is down",
@@ -365,7 +367,7 @@ test("an overdue request expires at Router start with ⚠️ and an expired noti
   assert.equal(shortReq.ok, true, JSON.stringify(shortReq));
   const shortId = shortReq.result.request_id;
 
-  // Longer request (12 min = 2400ms): still open when Router comes back, expires at its original expires_at.
+  // Longer request (12 min = 2400 ms; 9.6 s on Windows): still open when Router comes back, expires at its original expires_at.
   const longReq = await demo1.request("agent_request", {
     target: "beta",
     text: "Expire after Router comes back",
@@ -395,7 +397,7 @@ test("an overdue request expires at Router start with ⚠️ and an expired noti
   await demo1.close();
   await beta1.close();
   await router.stop();
-  const waitUntilOverdue = Math.max(50, Date.parse(shortReq.result.expires_at) - Date.now() + 80);
+  const waitUntilOverdue = Math.max(50, Date.parse(shortReq.result.expires_at) - Date.now() + agentScaledMs(80));
   await new Promise((resolve) => setTimeout(resolve, waitUntilOverdue));
 
   // Start the Router back up.
@@ -447,7 +449,7 @@ test("an overdue request expires at Router start with ⚠️ and an expired noti
   const longNotice = await waitFor(
     () => demo2.events.find((event) => event.event === "agent_message" && event.kind === "notice" && event.request_id === longId),
     () => `demo2 longReq expired notice: ${JSON.stringify(demo2.events)}`,
-    8000,
+    agentScaledMs(8000),
   );
   assert.ok(Date.now() >= longExpiresAtMs - 50, "longReq should not expire before its original expires_at");
   assert.equal(longNotice.outcome, "expired");

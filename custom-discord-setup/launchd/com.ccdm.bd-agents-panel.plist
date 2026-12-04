@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.ccdm.bd-agents-panel</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGENTS_OUT</key>
+    <string>__BD__/agents-panel/state.json</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>-B</string>
+    <string>__BD__/agents-panel/ccdm_state.py</string>
+  </array>
+  <key>StartInterval</key><integer>10</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardErrorPath</key><string>__BD__/agents-panel/ccdm_state.err.log</string>
+</dict>
+</plist>

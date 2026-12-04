@@ -13,10 +13,15 @@ import {
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  createPeerWorkspace,
+  agentMinuteMs,
   createRouterWorkspace,
+  rawRouterSocket,
   routerEnv,
   routerRegistry,
   routerWithWebhooks,
+  runRouterCli,
+  startRouter,
   waitFor,
   writeProjectKey,
 } from "./support/router.js";
@@ -164,6 +169,8 @@ function spawnCodexBridge(context, { project, channelId, port, keyFile, extraEnv
     WS_PORT: String(port),
     CODEX_HOME: codexHome,
     CCDM_REMINDER_STATE_DIR: context.stateDir,
+    // On Windows a fixture on PATH is not a candidate for the Codex resolver.
+    ...(process.platform === "win32" ? { CCDM_CODEX_PATH: path.join(workspace.fixtureDir, "codex.exe") } : {}),
     ...extraEnv,
   });
   const child = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/codex-bridge.js")], {
@@ -224,7 +231,7 @@ test("Codex channel Agent Messages leave reminder state unchanged across request
   const context = codexReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   const demoKey = writeProjectKey(workspace, "demo", "demo-codex-key");
   const betaKey = writeProjectKey(workspace, "beta", "beta-codex-key");
@@ -406,7 +413,7 @@ test("Codex channel Agent Messages leave reminder state unchanged across request
   assert.deepEqual(eyesIn(workspace, "beta-channel"), []);
 
   // Notice-started turn (expired request) + text-reply fallback during an Agent Request turn:
-  // beta sends a 1-minute (500ms) request to demo; demo posts text-reply fallback without replying;
+  // beta sends a 1-minute (500 ms; 2 s on Windows) request to demo; demo posts text-reply fallback without replying;
   // request expires -> beta posts MCP reply during expiry notice turn. Neither records receipts or completions.
   injectDiscordMessage(workspace, { id: "beta-owner-2", channelId: "beta-channel", author: owner, content: "ping demo briefly" });
   await waitForFinishedTurns(demoBridge, 4, 15000, demoCodex);
@@ -618,7 +625,10 @@ test("owner steer into an agent-started Codex channel turn creates reminder cont
 });
 
 test("Codex Thread Conversations isolate Agent Messages from reminders, keep armed reminders recurring, and arm on owner steer", async () => {
-  const context = codexReminderWorkspace();
+  // The registry setting turns on the threads' text-reply fallback: on Windows a
+  // thread starts under ccdm-host, which does not pass on the supervisor's
+  // CODEX_BRIDGE_TEXT_REPLY_FALLBACK.
+  const context = codexReminderWorkspace({ demo: { text_reply_fallback: true } });
   const { workspace } = context;
   const portA = 29610;
   const portB = 29611;
@@ -707,7 +717,7 @@ test("Codex Thread Conversations isolate Agent Messages from reminders, keep arm
   });
 
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) },
   });
   if (WIN) await startThreadHost(workspace);
   await startThreadSupervisor(workspace, {
@@ -904,6 +914,369 @@ test("Codex Thread Conversations isolate Agent Messages from reminders, keep arm
   const closedThreadAfter = (await service(context, "status")).conversations.demo.threads[THREAD_A];
   assert.deepEqual([closedThreadAfter.state, closedThreadAfter.revision], ["closed", closedThreadRevision]);
   assert.equal(readState(workspace.stateDir).fixtures.discord.threads[THREAD_A].archived, true);
+
+  await stopWorker();
+  await demoBridge.stop();
+});
+
+test("cross-machine Agent Messages in a Codex channel isolate request, reply, failure notice, and expiry notice turns from Conversation Reminders, keep armed reminders recurring, restore receipts on owner steer, and keep closed channels closed", async () => {
+  const peerChannelId = "peer-channel-codex-rem";
+  const macBotId = "111222333444555633";
+  const winBotId = "999888777666555433";
+
+  const workspace = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    projects: {
+      demo: {
+        channel_id: "demo-channel",
+        type: "codex",
+        transport: "router",
+        guest_user_ids: ["guest-id"],
+        screen_name: "demo_codex",
+        assignment_generation: "gen-demo",
+        ws_port: 0,
+        session_id: null,
+        pid: null,
+        agent_message_targets: ["win:beta-win", "win:unaccepted-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: "mac-codex-rem-token", botUser: { id: macBotId, username: "mac-bot" } });
+  const regAFile = path.join(workspace.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspace.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+  fs.mkdirSync(path.join(workspace.homeDir, ".codex"), { recursive: true });
+
+  const workspaceB = createPeerWorkspace(workspace, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+      "unaccepted-win": {
+        channel_id: "unaccepted-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: [],
+        agent_message_accepts: [],
+      },
+    },
+  }, { token: "win-codex-rem-token", botUser: { id: winBotId, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  for (const project of Object.values(regB.projects)) project.path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  const clockFile = path.join(workspace.tmpDir, "reminder-clock");
+  const stateDir = path.join(workspace.homeDir, ".local", "state", "ccdm", "conversation-reminders");
+  const now = Date.now();
+  const context = {
+    workspace,
+    stateDir,
+    setClockMinutes: (minutes) => fs.writeFileSync(
+      clockFile,
+      new Date(now + minutes * 60000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    ),
+    env: { CCDM_REMINDER_NODE: process.execPath, CCDM_REMINDER_CLOCK_FILE: clockFile },
+  };
+
+  for (const [ws, project] of [[workspace, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  const demoKey = path.join(workspace.routerStateDir, "keys", "demo.key");
+  writeProjectKey(workspace, "demo", "demo-peer-codex-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-codex-key");
+
+  const peerRouterEnv = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
+  };
+  await startRouter(workspace, { env: peerRouterEnv });
+  await startRouter(workspaceB, { env: peerRouterEnv });
+
+  const betaSocket = await rawRouterSocket(workspaceB);
+  betaSocket.send({
+    type: "hello",
+    v: 1,
+    role: "project",
+    project: "beta-win",
+    key: "beta-win-codex-key",
+    capabilities: ["agent_messages"],
+  });
+  const betaHello = await waitFor(
+    () => betaSocket.frames.find((f) => f.type === "hello_ok" || f.type === "hello_error"),
+    () => `beta-win hello: ${JSON.stringify(betaSocket.frames)}`,
+  );
+  assert.equal(betaHello.type, "hello_ok", JSON.stringify(betaHello));
+  let peerSeq = 0;
+  const betaEvents = () => betaSocket.frames.filter((f) => f.type === "event");
+  const betaRequest = async (op, args = {}) => {
+    const id = `codex-peer-${++peerSeq}`;
+    betaSocket.send({ type: "request", id, op, args });
+    return waitFor(
+      () => betaSocket.frames.find((f) => f.type === "response" && f.id === id),
+      () => `beta-win ${op}: ${JSON.stringify(betaSocket.frames)}`,
+      10000,
+    );
+  };
+
+  const demoCodex = await startFakeCodexServer(workspace, {
+    channelId: "demo-channel",
+    turns: [
+      // Turn 1 (peer request from win:beta-win): MCP reply (input-needed) + send_agent_reply.
+      {
+        turnId: "peer-codex-req-1",
+        status: "completed",
+        mcpCalls: (input) => [
+          ["reply", { text: "Codex reply during peer request", conversation_disposition: "input-needed" }],
+          ["send_agent_reply", { request_id: extractRequestId(input), text: "Codex peer reply 1" }],
+        ],
+      },
+      // Turn 2 (owner message): answers owner (arms reminder) AND sends peer request to win:beta-win.
+      {
+        turnId: "peer-codex-owner-1",
+        status: "completed",
+        mcpCalls: () => [
+          ["reply", { text: "Codex answered owner before peer send", conversation_disposition: "progress" }],
+          ["send_agent_request", { target: "win:beta-win", text: "Need win status from Codex" }],
+        ],
+      },
+      // Turn 3 (peer reply from win:beta-win): text-reply fallback during reply-started turn.
+      {
+        turnId: "peer-codex-reply-turn",
+        status: "completed",
+        delta: "Codex fallback during peer reply turn",
+        completedItem: true,
+      },
+      // Turn 4 (owner trigger for failure notice): sends peer request to win:unaccepted-win, no reply.
+      {
+        turnId: "peer-codex-send-unaccepted",
+        status: "completed",
+        mcpCalls: () => [
+          ["send_agent_request", { target: "win:unaccepted-win", text: "Unaccepted peer ping from Codex" }],
+        ],
+      },
+      // Turn 5 (peer failure notice): text-reply fallback during failure-notice turn.
+      {
+        turnId: "peer-codex-fail-notice-turn",
+        status: "completed",
+        delta: "Codex fallback during peer failure notice",
+        completedItem: true,
+      },
+      // Turn 6 (owner trigger for expiring peer request): sends 1-minute request to win:beta-win, no reply.
+      {
+        turnId: "peer-codex-send-expiring",
+        status: "completed",
+        mcpCalls: () => [
+          ["send_agent_request", { target: "win:beta-win", text: "Expiring peer ping from Codex", timeout_minutes: 1 }],
+        ],
+      },
+      // Turn 7 (peer expiry notice): MCP reply during expiry-notice turn.
+      {
+        turnId: "peer-codex-exp-notice-turn",
+        status: "completed",
+        mcpCalls: () => [
+          ["reply", { text: "Codex reply during peer expiry notice", conversation_disposition: "progress" }],
+        ],
+      },
+      // Turn 8 (held peer request from win:beta-win): waits for guest + owner steer, then replies via MCP tool.
+      {
+        turnId: "peer-codex-held-steer",
+        status: "completed",
+        waitForRelease: true,
+        mcpCalls: () => [
+          ["reply", { text: "Codex reply after owner peer steer", conversation_disposition: "progress" }],
+        ],
+      },
+      // Turn 9 (peer request while closed): posts reply + send_agent_reply.
+      {
+        turnId: "peer-codex-closed-turn",
+        status: "completed",
+        mcpCalls: (input) => [
+          ["reply", { text: "Codex reply while closed on peer request", conversation_disposition: "progress" }],
+          ["send_agent_reply", { request_id: extractRequestId(input), text: "Codex peer reply while closed" }],
+        ],
+      },
+    ],
+  });
+
+  const demoBridge = spawnCodexBridge(context, {
+    project: "demo",
+    channelId: "demo-channel",
+    port: demoCodex.port,
+    keyFile: demoKey,
+    extraEnv: { CODEX_BRIDGE_TEXT_REPLY_FALLBACK: "1" },
+  });
+  await demoBridge.waitForOutput(/Listening in #demo/, 15000);
+  await waitForFinishedTurns(demoBridge, 1, 10000, demoCodex);
+
+  const stopWorker = await startReminderWorker(context, ["demo"]);
+  const demoContextFile = registeredContextFile(demoCodex, "demo-channel");
+  assert.ok(demoContextFile, "expected demo reminder context file in MCP config");
+
+  // 1. Peer request-started turn sends no receipt/turn_completed and arms no reminder.
+  const req1 = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Check mac Codex health",
+    idempotency_key: "codex-peer-rem-1",
+  });
+  assert.equal(req1.ok, true, JSON.stringify(req1));
+  await waitFor(
+    () => betaEvents().some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === req1.result.request_id),
+    () => `beta-win reply 1: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await waitForFinishedTurns(demoBridge, 2, 15000, demoCodex);
+  const afterReq1 = await service(context, "status");
+  assert.deepEqual(
+    [afterReq1.conversations.demo.state, afterReq1.conversations.demo.response_message_id, afterReq1.conversations.demo.due_at],
+    ["open-paused", null, null],
+  );
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered" || e.event_type === "turn_completed"),
+    [],
+  );
+
+  // 2. Armed reminder keeps recurring across a cross-machine exchange + peer reply-started turn.
+  injectDiscordMessage(workspace, { id: "codex-peer-owner-1", channelId: "demo-channel", author: owner, content: "ask win" });
+  const winGotReq = await waitFor(
+    () => betaEvents().find((e) => e.event === "agent_message" && e.kind === "request" && e.text === "Need win status from Codex"),
+    () => `beta-win req from codex: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await betaRequest("agent_message_ack", { delivery_id: winGotReq.delivery_id });
+  const winRep = await betaRequest("agent_reply", {
+    request_id: winGotReq.request_id,
+    text: "Win green for Codex",
+    idempotency_key: "codex-peer-rem-reply-1",
+  });
+  assert.equal(winRep.ok, true, JSON.stringify(winRep));
+  await waitForFinishedTurns(demoBridge, 4, 20000, demoCodex);
+
+  const ownerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Codex answered owner before peer send",
+  );
+  assert.ok(ownerReply);
+  const armed = await waitForStatus(context, (current) => current.conversations.demo.state === "awaiting-owner", "codex armed");
+  assert.equal(armed.conversations.demo.response_message_id, ownerReply.id);
+  const eventsAfterReply = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterReply.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+  assert.deepEqual(
+    eventsAfterReply.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
+    [[ownerReply.id]],
+  );
+
+  context.setClockMinutes(61);
+  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 1, "codex first reminder");
+  context.setClockMinutes(61 + 121);
+  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 2, "codex recurring reminder");
+
+  // 3. Peer failure notice-started turn (not_accepted) sends no receipt or turn_completed.
+  injectDiscordMessage(workspace, { id: "codex-peer-owner-2", channelId: "demo-channel", author: owner, content: "ping unaccepted" });
+  await waitForFinishedTurns(demoBridge, 6, 20000, demoCodex);
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "codex-peer-owner-2", "ack owner 2");
+  const afterFail = await service(context, "status");
+  assert.deepEqual([afterFail.conversations.demo.state, afterFail.conversations.demo.due_at], ["open-paused", null]);
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+
+  // 4. Peer expiry notice-started turn sends no receipt or turn_completed.
+  injectDiscordMessage(workspace, { id: "codex-peer-owner-3", channelId: "demo-channel", author: owner, content: "ping expiring" });
+  await waitForFinishedTurns(demoBridge, 8, 20000, demoCodex);
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "codex-peer-owner-3", "ack owner 3");
+  const afterExp = await service(context, "status");
+  assert.deepEqual([afterExp.conversations.demo.state, afterExp.conversations.demo.due_at], ["open-paused", null]);
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+
+  // 5. Owner steer into a held peer agent-started turn restores reminder receipts (guest does not).
+  const reqSteer = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Hold peer request for steer",
+    idempotency_key: "codex-peer-rem-steer-1",
+  });
+  assert.equal(reqSteer.ok, true, JSON.stringify(reqSteer));
+  await waitFor(() => demoCodex.pendingReleases().includes("peer-codex-held-steer"), () => "codex held peer turn", 15000);
+  assert.equal(fs.existsSync(demoContextFile), false, "peer agent-started turn must have no reminder context before steer");
+
+  injectDiscordMessage(workspace, { id: "codex-peer-guest-steer", channelId: "demo-channel", author: guest, content: "guest steer" });
+  await waitFor(
+    () => demoCodex.clientMessages.filter((m) => m.method === "turn/steer").length === 1,
+    () => "guest peer steer",
+    10000,
+  );
+  await demoBridge.waitForOutput(/\[steer\] Injected into active turn peer-codex-held-steer/, 10000);
+  assert.equal(fs.existsSync(demoContextFile), false, "guest steer must not create reminder context");
+
+  injectDiscordMessage(workspace, { id: "codex-peer-owner-steer", channelId: "demo-channel", author: owner, content: "owner steer" });
+  await waitFor(
+    () => demoCodex.clientMessages.filter((m) => m.method === "turn/steer").length === 2,
+    () => "owner peer steer",
+    10000,
+  );
+  await waitFor(() => fs.existsSync(demoContextFile), () => "owner steer creates reminder context", 5000);
+  demoCodex.releaseTurn("peer-codex-held-steer");
+  await waitForFinishedTurns(demoBridge, 9, 15000, demoCodex);
+
+  const steerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Codex reply after owner peer steer",
+  );
+  assert.ok(steerReply);
+  const armedAfterSteer = await waitForStatus(
+    context,
+    (current) => current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "codex-peer-owner-steer",
+    "codex armed after peer owner steer",
+  );
+  assert.equal(armedAfterSteer.conversations.demo.response_message_id, steerReply.id);
+
+  // 6. Closed Conversation stays closed through a cross-machine exchange.
+  injectDiscordMessage(workspace, { id: "codex-peer-close", channelId: "demo-channel", author: owner, content: "/close" });
+  const closedStatus = await waitForStatus(context, (current) => current.conversations.demo.state === "closed", "codex closed");
+  const closedRev = closedStatus.conversations.demo.revision;
+  const eyesBeforeClose = eyesIn(workspace, "demo-channel").length;
+
+  const reqClosed = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Still closed Codex?",
+    idempotency_key: "codex-peer-rem-closed-1",
+  });
+  assert.equal(reqClosed.ok, true, JSON.stringify(reqClosed));
+  await waitFor(
+    () => betaEvents().some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqClosed.result.request_id),
+    () => `beta-win closed reply: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await waitForFinishedTurns(demoBridge, 10, 15000, demoCodex);
+  context.setClockMinutes(61 + 121 + 61);
+  const afterClosed = await service(context, "status");
+  assert.deepEqual(
+    [afterClosed.conversations.demo.state, afterClosed.conversations.demo.revision, afterClosed.conversations.demo.reminder_message_id],
+    ["closed", closedRev, null],
+  );
+  assert.equal(eyesIn(workspace, "demo-channel").length, eyesBeforeClose);
 
   await stopWorker();
   await demoBridge.stop();

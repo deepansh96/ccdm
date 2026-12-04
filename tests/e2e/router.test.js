@@ -397,3 +397,248 @@ test("router status exits non-zero when the Router is not running", async () => 
   assert.notEqual(status.exitCode, 0);
   assert.match(status.stderr, /router unreachable/);
 });
+
+test("router status reports a healthy Peer Channel with no warning, and reports no channel when peer_channel_id is unset", async () => {
+  // Without peer_channel_id: reports no channel, existing fields intact, no warning lines.
+  const unsetWorkspace = createRouterWorkspace();
+  await startRouter(unsetWorkspace);
+  const unsetJsonRes = await runRouterCli(unsetWorkspace, ["status", "--json"]);
+  const unsetTextRes = await runRouterCli(unsetWorkspace, ["status"]);
+  assert.equal(unsetJsonRes.exitCode, 0, unsetJsonRes.stderr || unsetJsonRes.stdout);
+  assert.equal(unsetTextRes.exitCode, 0, unsetTextRes.stderr || unsetTextRes.stdout);
+  const unsetJson = JSON.parse(unsetJsonRes.stdout);
+  assert.equal(unsetJson.gateway, "ready");
+  assert.ok(Array.isArray(unsetJson.projects));
+  assert.ok(Array.isArray(unsetJson.sessions));
+  assert.ok(Array.isArray(unsetJson.scope_violations));
+  assert.deepEqual(unsetJson.peer, {
+    label: null,
+    channel_id: null,
+    channel_exists: null,
+    missing_permissions: null,
+    everyone_can_view: null,
+    peers: [],
+    last_catch_up_at: null,
+  });
+  assert.doesNotMatch(unsetTextRes.stdout, /^peer:/m);
+  assert.doesNotMatch(unsetTextRes.stdout, /warning:/i);
+
+  // With a healthy Peer Channel setup: present, no missing permissions, not visible to @everyone, no warning.
+  const peerChannelId = "2345678901";
+  const peerWorkspace = createRouterWorkspace({
+    ...routerRegistry(),
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: peerChannelId,
+  });
+  updateState(peerWorkspace.stateDir, (state) => {
+    state.fixtures.discord.requestLog = [];
+  });
+  await startRouter(peerWorkspace);
+
+  const okJsonRes = await runRouterCli(peerWorkspace, ["status", "--json"]);
+  const okTextRes = await runRouterCli(peerWorkspace, ["status"]);
+  assert.equal(okJsonRes.exitCode, 0, okJsonRes.stderr || okJsonRes.stdout);
+  assert.equal(okTextRes.exitCode, 0, okTextRes.stderr || okTextRes.stdout);
+  const okJson = JSON.parse(okJsonRes.stdout);
+  assert.equal(okJson.gateway, "ready");
+  assert.equal(okJson.peer.label, "mac");
+  assert.equal(okJson.peer.channel_id, peerChannelId);
+  assert.equal(okJson.peer.channel_exists, true);
+  assert.deepEqual(okJson.peer.missing_permissions, []);
+  assert.equal(okJson.peer.everyone_can_view, false);
+  assert.deepEqual(okJson.peer.peers, [{ label: "win", bot_user_id: "1234567890", ignored: false }]);
+  assert.match(okTextRes.stdout, new RegExp(`\npeer: label=mac channel=${peerChannelId} peers=1`));
+  assert.doesNotMatch(okTextRes.stdout, /warning:/i);
+});
+
+test("router status warns when the Peer Channel does not exist in Discord and sends no permission change", async () => {
+  const peerChannelId = "2345678901";
+  const workspace = createRouterWorkspace({
+    ...routerRegistry(),
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: peerChannelId,
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.missingChannels = [peerChannelId];
+    state.fixtures.discord.requestLog = [];
+  });
+  await startRouter(workspace);
+
+  const jsonRes = await runRouterCli(workspace, ["status", "--json"]);
+  const textRes = await runRouterCli(workspace, ["status"]);
+  assert.equal(jsonRes.exitCode, 0, jsonRes.stderr || jsonRes.stdout);
+  assert.equal(textRes.exitCode, 0, textRes.stderr || textRes.stdout);
+
+  const json = JSON.parse(jsonRes.stdout);
+  assert.equal(json.peer.channel_id, peerChannelId);
+  assert.equal(json.peer.channel_exists, false);
+  assert.equal(json.peer.missing_permissions, null);
+  assert.equal(json.peer.everyone_can_view, null);
+  assert.match(textRes.stdout, new RegExp(`^warning: peer channel ${peerChannelId} does not exist in Discord$`, "m"));
+  assert.doesNotMatch(textRes.stdout, /missing root permissions/i);
+  assert.doesNotMatch(textRes.stdout, /@everyone/);
+
+  const discord = readState(workspace.stateDir).fixtures.discord;
+  assert.deepEqual(discord.permissionOverwrites ?? [], []);
+  assert.deepEqual(discord.permissionOverwriteDeletes ?? [], []);
+  assert.deepEqual(
+    discord.requestLog.filter(req => /\/permissions(\/|$)/.test(req.path) || (req.method === "PATCH" && /\/channels\//.test(req.path))),
+    [],
+  );
+});
+
+test("router status names each missing Peer Channel root permission in JSON and in a warning line", async () => {
+  const peerChannelId = "2345678901";
+  const workspace = createRouterWorkspace({
+    ...routerRegistry(),
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: peerChannelId,
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.requestLog = [];
+  });
+  await startRouter(workspace);
+
+  const required = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AddReactions"];
+  for (const flag of required) {
+    updateState(workspace.stateDir, (state) => {
+      state.fixtures.discord.permissionDenials = { "fixture-bot-user-id": [flag] };
+    });
+    const json = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+    const text = (await runRouterCli(workspace, ["status"])).stdout;
+    assert.equal(json.peer.channel_exists, true);
+    assert.deepEqual(json.peer.missing_permissions, [flag]);
+    assert.equal(json.peer.everyone_can_view, false);
+    assert.match(text, new RegExp(`^warning: peer channel ${peerChannelId} missing root permissions: ${flag}$`, "m"));
+  }
+
+  // Multiple missing permissions together, ignoring unrelated permissions such as ManageWebhooks.
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.permissionDenials = {
+      "fixture-bot-user-id": ["ViewChannel", "SendMessages", "ReadMessageHistory", "AddReactions", "ManageWebhooks"],
+    };
+  });
+  const allJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const allText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.deepEqual(allJson.peer.missing_permissions, required);
+  assert.match(
+    allText,
+    new RegExp(`^warning: peer channel ${peerChannelId} missing root permissions: ViewChannel, SendMessages, ReadMessageHistory, AddReactions$`, "m"),
+  );
+
+  // Restoring permissions clears the warning.
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.permissionDenials = { "fixture-bot-user-id": ["ManageWebhooks"] };
+  });
+  const clearedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const clearedText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.deepEqual(clearedJson.peer.missing_permissions, []);
+  assert.doesNotMatch(clearedText, /warning: peer channel/i);
+
+  const discord = readState(workspace.stateDir).fixtures.discord;
+  assert.deepEqual(discord.permissionOverwrites ?? [], []);
+  assert.deepEqual(discord.permissionOverwriteDeletes ?? [], []);
+  assert.deepEqual(
+    discord.requestLog.filter(req => /\/permissions(\/|$)/.test(req.path) || (req.method === "PATCH" && /\/channels\//.test(req.path))),
+    [],
+  );
+});
+
+test("router status warns when @everyone can view the Peer Channel and never modifies channel permissions", async () => {
+  const peerChannelId = "2345678901";
+  const workspace = createRouterWorkspace({
+    ...routerRegistry(),
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: peerChannelId,
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.everyoneCanViewChannels = [peerChannelId];
+    state.fixtures.discord.requestLog = [];
+  });
+  await startRouter(workspace);
+
+  const jsonRes = await runRouterCli(workspace, ["status", "--json"]);
+  const textRes = await runRouterCli(workspace, ["status"]);
+  assert.equal(jsonRes.exitCode, 0, jsonRes.stderr || jsonRes.stdout);
+  assert.equal(textRes.exitCode, 0, textRes.stderr || textRes.stdout);
+
+  const json = JSON.parse(jsonRes.stdout);
+  assert.equal(json.peer.channel_id, peerChannelId);
+  assert.equal(json.peer.channel_exists, true);
+  assert.deepEqual(json.peer.missing_permissions, []);
+  assert.equal(json.peer.everyone_can_view, true);
+  assert.match(textRes.stdout, new RegExp(`^warning: peer channel ${peerChannelId} is visible to @everyone$`, "m"));
+  assert.doesNotMatch(textRes.stdout, /missing root permissions/i);
+
+  // When both @everyone visibility and a missing permission are present, both warnings print.
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.permissionDenials = { "fixture-bot-user-id": ["AddReactions"] };
+  });
+  const bothText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.match(bothText, new RegExp(`^warning: peer channel ${peerChannelId} missing root permissions: AddReactions$`, "m"));
+  assert.match(bothText, new RegExp(`^warning: peer channel ${peerChannelId} is visible to @everyone$`, "m"));
+
+  // Once the channel is private and permissions are restored, warnings clear.
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.everyoneCanViewChannels = [];
+    delete state.fixtures.discord.permissionDenials;
+  });
+  const fixedJson = JSON.parse((await runRouterCli(workspace, ["status", "--json"])).stdout);
+  const fixedText = (await runRouterCli(workspace, ["status"])).stdout;
+  assert.equal(fixedJson.peer.everyone_can_view, false);
+  assert.deepEqual(fixedJson.peer.missing_permissions, []);
+  assert.doesNotMatch(fixedText, /warning: peer channel/i);
+
+  const discord = readState(workspace.stateDir).fixtures.discord;
+  assert.deepEqual(discord.permissionOverwrites ?? [], []);
+  assert.deepEqual(discord.permissionOverwriteDeletes ?? [], []);
+  assert.deepEqual(
+    discord.requestLog.filter(req => /\/permissions(\/|$)/.test(req.path) || (req.method === "PATCH" && /\/channels\//.test(req.path))),
+    [],
+  );
+});
+
+test("router status reports Peer Channel checks as unknown with no warning before the gateway is ready", async () => {
+  const peerChannelId = "2345678901";
+  const workspace = createRouterWorkspace({
+    ...routerRegistry(),
+    machine: { label: "mac" },
+    peers: { win: { bot_user_id: "1234567890" } },
+    peer_channel_id: peerChannelId,
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.readyDelayMs = 600000;
+    state.fixtures.discord.missingChannels = [peerChannelId];
+    state.fixtures.discord.everyoneCanViewChannels = [peerChannelId];
+    state.fixtures.discord.permissionDenials = { "fixture-bot-user-id": ["ViewChannel"] };
+    state.fixtures.discord.requestLog = [];
+  });
+  await startRouter(workspace, { waitForReady: false });
+
+  const jsonRes = await runRouterCli(workspace, ["status", "--json"]);
+  const textRes = await runRouterCli(workspace, ["status"]);
+  assert.equal(jsonRes.exitCode, 0, jsonRes.stderr || jsonRes.stdout);
+  assert.equal(textRes.exitCode, 0, textRes.stderr || textRes.stdout);
+
+  const json = JSON.parse(jsonRes.stdout);
+  assert.equal(json.gateway, "connecting");
+  assert.equal(json.peer.channel_id, peerChannelId);
+  assert.equal(json.peer.channel_exists, null);
+  assert.equal(json.peer.missing_permissions, null);
+  assert.equal(json.peer.everyone_can_view, null);
+  const demo = json.projects.find(({ project }) => project === "demo");
+  assert.equal(demo.missing_permissions, null);
+  assert.doesNotMatch(textRes.stdout, /warning:/i);
+
+  const discord = readState(workspace.stateDir).fixtures.discord;
+  assert.deepEqual(discord.permissionOverwrites ?? [], []);
+  assert.deepEqual(discord.permissionOverwriteDeletes ?? [], []);
+  assert.deepEqual(
+    discord.requestLog.filter(req => /\/permissions(\/|$)/.test(req.path) || (req.method === "PATCH" && /\/channels\//.test(req.path))),
+    [],
+  );
+});

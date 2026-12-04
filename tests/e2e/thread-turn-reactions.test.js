@@ -6,10 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { injectDiscordMessage, startFakeCodexServer } from "./support/bridge.js";
+import { injectDiscordMessage, injectDiscordReaction, startFakeCodexServer } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
-import { OWNER_ID, ROOT_TOKEN, createRouterWorkspace, routerRegistry, routerWithWebhooks, waitFor,
-  writeProjectKey } from "./support/router.js";
+import { OWNER_ID, ROOT_TOKEN, createPeerWorkspace, createRouterWorkspace, rawRouterSocket, routerRegistry,
+  routerWithWebhooks, runRouterCli, seedThreads, startRouter, waitFor, writeProjectKey } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { PYTHON } from "./support/platform.js";
 import { cleanup, registerTeardownCallback, workspaceOwnsPid } from "./support/teardown.js";
@@ -293,6 +293,21 @@ test("the owner's /close takes the ⏳ off before archiving the thread", async (
   assert.equal(discord(workspace).threads[THREAD_ID].archived, true);
   // The command itself is never marked.
   assert.deepEqual(marks(workspace).filter(([id]) => id === "close-message-1"), []);
+});
+
+test("the owner's /park mid-turn takes the ⏳ off without archiving the thread and never marks /park", async () => {
+  const workspace = threadWorkspace();
+  await supervised(workspace);
+  await busyThread(workspace);
+
+  threadMessage(workspace, "park-message-1", "/park");
+
+  const row = await threadRow(workspace, current => current.state === "stopped" && current.stop_reason === "operator");
+  await shows(workspace, ["boot-message-1 ✅"]);
+  assert.deepEqual([row.close_reason, row.mark_emoji], [null, null]);
+  assert.equal(discord(workspace).threads[THREAD_ID].archived ?? false, false);
+  // The command itself is never marked.
+  assert.deepEqual(marks(workspace).filter(([id]) => id === "park-message-1"), []);
 });
 
 test("a mark the Router failed to set is retried until Discord shows it", async () => {
@@ -1009,4 +1024,391 @@ test("Gemini thread: an owner's turn ending with a held Agent Message behind it 
   await pause(600);
   assert.deepEqual(shown(workspace), ["boot-message-1 ✅", "owner-fail-1 ⚠️", "owner-ok-1 ✅"]);
   assert.deepEqual(markCalls(workspace).filter(call => call.messageId === record2.id), []);
+});
+
+// ---- Peer Machine Agent Messages in Thread Conversations (#434) ------------
+
+function writeRoleKey(workspace, filename, key) {
+  const keysDir = path.join(workspace.routerStateDir, "keys");
+  fs.mkdirSync(keysDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(keysDir, filename), `${key}\n`, { mode: 0o600 });
+}
+
+async function connectRawRole(workspace, hello) {
+  const socket = await rawRouterSocket(workspace);
+  socket.send({ type: "hello", v: 1, ...hello });
+  const answer = await waitFor(
+    () => socket.frames.find(frame => frame.type === "hello_ok" || frame.type === "hello_error"),
+    () => `${hello.role} hello: ${JSON.stringify(socket.frames)}`,
+  );
+  assert.equal(answer.type, "hello_ok", JSON.stringify(answer));
+  let seq = 0;
+  return {
+    ...socket,
+    get events() { return socket.frames.filter(frame => frame.type === "event"); },
+    async request(op, args = {}, timeoutMs = 10000) {
+      const id = `role-req-${++seq}`;
+      socket.send({ type: "request", id, op, args });
+      return waitFor(
+        () => socket.frames.find(frame => frame.type === "response" && frame.id === id),
+        () => `${op} response: ${JSON.stringify(socket.frames)}`,
+        timeoutMs,
+      );
+    },
+  };
+}
+
+function createPeerThreadWorkspaces({ peerChannelId, macBotId, winBotId, macToken, winToken }) {
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    projects: {
+      demo: {
+        channel_id: "demo-channel",
+        type: "claude",
+        transport: "router",
+        guest_user_ids: ["guest-id"],
+        screen_name: "demo_claude",
+        agent_message_targets: ["win:beta-win", "win:unaccepted-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: macToken, botUser: { id: macBotId, username: "mac-bot" } });
+  const regAFile = path.join(workspaceA.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspaceA.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+      "unaccepted-win": {
+        channel_id: "unaccepted-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: [],
+        agent_message_accepts: [],
+      },
+    },
+  }, { token: winToken, botUser: { id: winBotId, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  for (const project of Object.values(regB.projects)) project.path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  return { workspaceA, workspaceB };
+}
+
+test("Claude thread: cross-machine request, reply, and all four peer record forms never add or settle turn marks and never cause or revert an archive", async () => {
+  const peerChannelId = "peer-channel-thread-turns";
+  const macBotId = "111222333444555655";
+  const winBotId = "999888777666555455";
+  const { workspaceA, workspaceB } = createPeerThreadWorkspaces({
+    peerChannelId,
+    macBotId,
+    winBotId,
+    macToken: "mac-thread-turns-token",
+    winToken: "win-thread-turns-token",
+  });
+  for (const [ws, project] of [[workspaceA, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+  updateState(workspaceA.stateDir, state => {
+    state.fixtures.claude.replyText = "on it";
+  });
+  await startThreadSupervisor(workspaceA, { env: FAST });
+
+  writeProjectKey(workspaceB, "beta-win", "beta-win-turn-key");
+  const betaWin = await connectRawRole(workspaceB, {
+    role: "project",
+    project: "beta-win",
+    key: "beta-win-turn-key",
+    capabilities: ["agent_messages"],
+  });
+
+  await answeredThread(workspaceA);
+  await shows(workspaceA, ["boot-message-1 ✅"]);
+
+  // 1. All four peer record forms (including labels ending in " @ mac") never become turn inputs.
+  const registryA = JSON.parse(fs.readFileSync(path.join(workspaceA.repoDir, "registry.json"), "utf8"));
+  const webhookId = registryA.projects.demo.webhook_id;
+  const peerRecords = [
+    {
+      id: "peer-rec-req-to",
+      content: "-# ⇄ Agent Request to **beta-win @ win** · req-aaaa11112222\ncheck deploy",
+      author: { id: webhookId, username: "demo-claude · 10%", bot: true },
+      webhookId,
+    },
+    {
+      id: "peer-rec-rep-from",
+      content: "-# ⇄ Agent Reply from **beta-win-codex @ win** · req-aaaa11112222\ndeploy healthy",
+      author: { id: macBotId, username: "mac-bot", bot: true },
+    },
+    {
+      id: "peer-rec-req-from",
+      content: "-# ⇄ Agent Request from **alpha-claude @ mac** · req-bbbb33334444\nverify schema",
+      author: { id: macBotId, username: "mac-bot", bot: true },
+    },
+    {
+      id: "peer-rec-rep-to",
+      content: "-# ⇄ Agent Reply to **alpha-claude @ mac** · req-bbbb33334444\nschema verified",
+      author: { id: webhookId, username: "demo-claude · 10%", bot: true },
+      webhookId,
+    },
+  ];
+  for (const record of peerRecords) {
+    injectDiscordMessage(workspaceA, { channelId: THREAD_ID, ...record });
+  }
+  threadMessage(workspaceA, "owner-after-peer-records", "thanks, now check logs");
+  await shows(workspaceA, ["boot-message-1 ✅", "owner-after-peer-records ✅"]);
+  const injectedIds = new Set(peerRecords.map(r => r.id));
+  assert.deepEqual(markCalls(workspaceA).filter(call => injectedIds.has(call.messageId)), []);
+
+  // 2. Live cross-machine request + reply never settles a pending ⏳ on the owner's latest input
+  //    and leaves the open thread unarchived.
+  holdTurns(workspaceA, true);
+  updateState(workspaceA.stateDir, state => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      [THREAD_ID]: [
+        {
+          whenAgentKind: "request",
+          name: "send_agent_reply",
+          arguments: { request_id: "{{request_id}}", text: "Thread peer reply" },
+        },
+      ],
+    };
+  });
+  const peerReq = await betaWin.request("agent_request", {
+    target: `mac:demo/${THREAD_ID}`,
+    text: "Check peer thread health",
+    idempotency_key: "thread-turns-peer-req-1",
+  });
+  assert.equal(peerReq.ok, true, JSON.stringify(peerReq));
+  await waitFor(
+    () => (claude(workspaceA).channelNotifications ?? []).some(n => n.meta?.sender === "agent" && n.meta?.machine === "win"),
+    () => "Claude peer agent notification",
+    15000,
+  );
+  // Wait for the peer reply to travel back to beta-win (so both request and reply records are in THREAD_ID).
+  await waitFor(
+    () => betaWin.events.some(e => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReq.result.request_id),
+    () => `beta-win thread peer reply: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  // Pause before sending owner-paused-1 so it gets ⏳ without joining the running peer agent turn.
+  threadMessage(workspaceA, "pause-peer-1", "/pause");
+  await waitFor(
+    () => agentReplies(workspaceA).some(message => message.content.includes("Session paused.")),
+    () => "Claude /pause ack",
+    15000,
+  );
+  threadMessage(workspaceA, "owner-paused-peer-1", "please inspect metrics next");
+  await waitFor(
+    () => shown(workspaceA).includes("owner-paused-peer-1 ⏳"),
+    () => `owner-paused-peer-1 ⏳: ${JSON.stringify(shown(workspaceA))}`,
+    15000,
+  );
+
+  // End the running peer agent-started turn; owner-paused-peer-1 must KEEP ⏳ and thread stays unarchived.
+  holdTurns(workspaceA, false);
+  await idle(workspaceA);
+  await pause(800);
+  const marksForOwnerPaused = shown(workspaceA).filter(entry => entry.startsWith("owner-paused-peer-1 "));
+  assert.deepEqual(marksForOwnerPaused, ["owner-paused-peer-1 ⏳"]);
+  assert.equal((await threadRow(workspaceA)).whose_turn, "agent");
+  assert.notEqual(discord(workspaceA).threads?.[THREAD_ID]?.archived, true);
+
+  // Reply record post in THREAD_ID must have zero turn marks; request record post must never have ⏳.
+  const threadRecords = (discord(workspaceA).messages ?? [])
+    .filter(m => m.channelId === THREAD_ID && String(m.content || "").includes(peerReq.result.request_id));
+  const reqRec = threadRecords.find(m => !m.webhookId);
+  const repRec = threadRecords.find(m => Boolean(m.webhookId));
+  assert.ok(reqRec, "receiver request record posted");
+  assert.ok(repRec, "replier reply record posted");
+  assert.deepEqual(markCalls(workspaceA).filter(call => call.messageId === repRec.id), []);
+  assert.deepEqual(markCalls(workspaceA).filter(call => call.messageId === reqRec.id && call.emoji === "⏳"), []);
+
+  // After /unpause, the owner's own turn runs and settles owner-paused-peer-1 into ✅.
+  threadMessage(workspaceA, "unpause-peer-1", "/unpause");
+  await waitFor(
+    () => shown(workspaceA).includes("owner-paused-peer-1 ✅"),
+    () => `owner-paused-peer-1 ✅: ${JSON.stringify(shown(workspaceA))}`,
+    15000,
+  );
+  assert.notEqual(discord(workspaceA).threads?.[THREAD_ID]?.archived, true);
+
+  // 3. Closing/archiving the thread and sending a peer request leaves it archived (never reverts archive).
+  threadMessage(workspaceA, "close-peer-1", "/close");
+  await threadRow(workspaceA, row => row.state === "closed");
+  await waitFor(
+    () => discord(workspaceA).threads?.[THREAD_ID]?.archived === true,
+    () => "thread archived by /close",
+    15000,
+  );
+  const threadMsgCountBeforeClosedPeer = (discord(workspaceA).messages ?? [])
+    .filter(m => m.channelId === THREAD_ID).length;
+
+  const peerReqClosed = await betaWin.request("agent_request", {
+    target: `mac:demo/${THREAD_ID}`,
+    text: "Should not reopen or unarchive closed thread",
+    idempotency_key: "thread-turns-peer-closed-1",
+  });
+  assert.equal(peerReqClosed.ok, true, JSON.stringify(peerReqClosed));
+  const closedNotice = await waitFor(
+    () => betaWin.events.find(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === peerReqClosed.result.request_id),
+    () => `beta-win target_closed notice: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+  assert.equal(closedNotice.outcome, "failed");
+  assert.equal(closedNotice.code, "target_closed");
+  assert.equal(discord(workspaceA).threads?.[THREAD_ID]?.archived, true);
+  assert.equal((await threadRow(workspaceA)).state, "closed");
+  assert.equal(
+    (discord(workspaceA).messages ?? []).filter(m => m.channelId === THREAD_ID).length,
+    threadMsgCountBeforeClosedPeer,
+  );
+});
+
+test("Peer Channel messages and reactions never reach the reminder observer or the Thread Supervisor", async () => {
+  const peerChannelId = "peer-channel-isolation-check";
+  const isoThreadId = "1700000000000434099";
+  const macBotId = "111222333444555666";
+  const winBotId = "999888777666555466";
+  const { workspaceA, workspaceB } = createPeerThreadWorkspaces({
+    peerChannelId,
+    macBotId,
+    winBotId,
+    macToken: "mac-iso-token",
+    winToken: "win-iso-token",
+  });
+  seedThreads(workspaceA, {
+    [isoThreadId]: { type: 11, parentId: "demo-channel", name: "Iso Thread", archived: false },
+  });
+  for (const [ws, project] of [[workspaceA, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  writeProjectKey(workspaceA, "demo", "demo-iso-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-iso-key");
+  writeRoleKey(workspaceA, ".observer.key", "obs-iso-key");
+  writeRoleKey(workspaceA, ".supervisor.key", "sup-iso-key");
+
+  const demo = await connectRawRole(workspaceA, {
+    role: "project",
+    project: "demo",
+    key: "demo-iso-key",
+    capabilities: ["agent_messages"],
+  });
+  const observer = await connectRawRole(workspaceA, { role: "observer", key: "obs-iso-key" });
+  const supervisor = await connectRawRole(workspaceA, { role: "supervisor", key: "sup-iso-key" });
+  const betaWin = await connectRawRole(workspaceB, {
+    role: "project",
+    project: "beta-win",
+    key: "beta-win-iso-key",
+    capabilities: ["agent_messages"],
+  });
+
+  // Flow 1: cross-machine request + reply through the Peer Channel (win -> mac -> win).
+  const req1 = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Peer traffic for isolation test",
+    idempotency_key: "iso-peer-req-1",
+  });
+  assert.equal(req1.ok, true, JSON.stringify(req1));
+  const demoGotReq = await waitFor(
+    () => demo.events.find(e => e.event === "agent_message" && e.kind === "request" && e.request_id === req1.result.request_id),
+    () => `demo peer req: ${JSON.stringify(demo.events)}`,
+    15000,
+  );
+  await demo.request("agent_message_ack", { delivery_id: demoGotReq.delivery_id });
+  const demoReplied = await demo.request("agent_reply", {
+    request_id: demoGotReq.request_id,
+    text: "Peer reply for isolation test",
+    idempotency_key: "iso-peer-rep-1",
+  });
+  assert.equal(demoReplied.ok, true, JSON.stringify(demoReplied));
+  await waitFor(
+    () => betaWin.events.some(e => e.event === "agent_message" && e.kind === "reply" && e.request_id === req1.result.request_id),
+    () => `beta-win peer reply: ${JSON.stringify(betaWin.events)}`,
+    15000,
+  );
+
+  // Flow 2: cross-machine refusal (🚫 not_accepted) through the Peer Channel (mac -> win).
+  const req2 = await demo.request("agent_request", {
+    target: "win:unaccepted-win",
+    text: "Refused peer traffic",
+    idempotency_key: "iso-peer-req-2",
+  });
+  assert.equal(req2.ok, true, JSON.stringify(req2));
+  await waitFor(
+    () => demo.events.some(e => e.event === "agent_message" && e.kind === "notice" && e.request_id === req2.result.request_id && e.code === "not_accepted"),
+    () => `demo not_accepted notice: ${JSON.stringify(demo.events)}`,
+    15000,
+  );
+
+  // Flow 3: direct owner message and reaction in the Peer Channel.
+  injectDiscordMessage(workspaceA, {
+    id: "peer-ch-owner-msg",
+    channelId: peerChannelId,
+    content: "owner chatting in peer channel",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  injectDiscordReaction(workspaceA, {
+    channelId: peerChannelId,
+    messageId: "peer-ch-owner-msg",
+    emoji: "👍",
+    user: { id: OWNER_ID, username: "Owner" },
+  });
+
+  // Later observable events prove both observer and supervisor processed everything before them.
+  injectDiscordMessage(workspaceA, {
+    id: "obs-fence-msg",
+    channelId: "demo-channel",
+    content: "observer fence",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "sup-fence-msg",
+    channelId: isoThreadId,
+    content: "supervisor fence",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => observer.events.some(e => e.message_id === "obs-fence-msg")
+      && supervisor.events.some(e => e.message_id === "sup-fence-msg"),
+    () => `observer & supervisor fences: obs=${JSON.stringify(observer.events)} sup=${JSON.stringify(supervisor.events)}`,
+    15000,
+  );
+
+  const peerInObserver = observer.events.filter(
+    e => e.channel_id === peerChannelId || e.conversation_id === peerChannelId || e.thread_id === peerChannelId,
+  );
+  const peerInSupervisor = supervisor.events.filter(
+    e => e.channel_id === peerChannelId || e.thread_id === peerChannelId || e.parent_channel_id === peerChannelId,
+  );
+  assert.deepEqual(peerInObserver, [], `observer received Peer Channel events: ${JSON.stringify(peerInObserver)}`);
+  assert.deepEqual(peerInSupervisor, [], `supervisor received Peer Channel events: ${JSON.stringify(peerInSupervisor)}`);
 });

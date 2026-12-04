@@ -42,6 +42,7 @@ Read the `registry.json` file in this project's root directory.
 - `root_allowed_user_ids`: extra users (besides the owner) who may talk to you in root channels. Guests can never reach you.
 - `category_ids`: CCDM-managed category IDs that guest roles are denied on
 - `codex_accounts` / `default_codex_account`: named Codex Homes
+- `machine` (`label`), `peers`, `peer_channel_id`: optional Peer Machine settings, managed only through `scripts/ccdm peer`
 
 **Projects** (`projects` object) — registered projects:
 - `path`: project directory
@@ -50,6 +51,8 @@ Read the `registry.json` file in this project's root directory.
 - `channel_id`: the project's Discord channel, and its Session Scope
 - `webhook_id`: the project's Project Identity webhook, written by `ensure-webhook`
 - `guest_user_ids`: guests allowed in this channel
+- `guest_mode`: `managed` (default; uses the registry's top-level `guest_mode`) or `registry-only` (guests already see the channel through their own roles and keep all other access)
+- `agent_message_targets`, `agent_message_accepts`: optional one-way Agent Message Grants and peer Accepts, managed only through `scripts/ccdm agent-messages`
 - `ws_port`: Codex app-server port (Codex projects)
 - `session_id`, `pid`: runtime state, written by the start and stop commands
 - optional account and model overrides (`claude_home`, `model`, `claude_effort`, `codex_account`, `codex_model`, `codex_reasoning_effort`, `codex_service_tier`, `gemini_model`, `gemini_effort`)
@@ -231,20 +234,42 @@ You restart yourself with `scripts/ccdm restart-root`. It detaches itself, so it
 - macOS: from a terminal, `./restart-root-agent.sh` and `./restart-root-codex-agent.sh [<channel_id>]` run the same command.
 - Windows: root Codex is not supported yet, so `--provider codex` is refused.
 
-#### 13. Agent Message Grants (`allow agent messages`, `revoke agent messages`, `list agent message grants`)
+#### 13. Agent Message Grants (`allow agent messages`, `accept agent messages`, `revoke agent messages`, `list agent message grants`)
 
-Manage one-way Agent Message Grants between registered projects with `scripts/ccdm agent-messages`. The command is the same on macOS and Windows; never hand-edit `agent_message_targets` in `registry.json`, and project sessions never edit grants themselves:
+Manage one-way Agent Message Grants (`agent_message_targets`) and peer Agent Message Accepts (`agent_message_accepts`) with `scripts/ccdm agent-messages`. The command is the same on macOS and Windows; only root manages Grants and Accepts, never hand-edit `agent_message_targets` or `agent_message_accepts` in `registry.json`, and project sessions never edit them themselves:
 
 ```sh
 scripts/ccdm agent-messages allow <from> <to>
+scripts/ccdm agent-messages allow <from> <label>:<project>
+scripts/ccdm agent-messages accept <label>:<project> <local_project>
 scripts/ccdm agent-messages revoke <from> <to>
 scripts/ccdm agent-messages list [<project>] [--json]
 ```
 
-- `allow <from> <to>` grants every Project Conversation of `<from>` (its channel and threads) permission to send Agent Requests to every Project Conversation of `<to>`. Both must be registered and not `remote:`; `<from>` and `<to>` may be the same project for a self-grant. It is idempotent, warns with the guest count when `<from>` has guests (and still records the grant), and holds the shared registry lock.
-- `revoke <from> <to>` removes the grant (including a stale target whose project was deregistered). It is idempotent; revoking an absent grant exits 0 and says there was nothing to remove.
-- `list [<project>] [--json]` prints one `from -> to` line per grant, flags targets that are no longer registered as `(stale)`, filters by `<project>` when given, and outputs JSON with `--json`.
-- The Router hot-reloads the registry, so `allow` and `revoke` take effect on the next send with no Router or session restart.
+- `allow <from> <to>` grants every Project Conversation of `<from>` (its channel and threads) permission to send Agent Requests to every Project Conversation of `<to>`. Both local projects must be registered and not `remote:`; `<from>` and `<to>` may be the same project for a self-grant. For a Peer Machine target (`<label>:<project>`), `<label>` must be a recorded peer (not this machine's own label) and the command reminds you that `<label>` must also run `accept`. It is idempotent, warns with the guest count when `<from>` has guests (and still records the grant), and holds the shared registry lock.
+- `accept <label>:<project> <local_project>` lets a named project on a recorded Peer Machine send Agent Requests to `<local_project>` (registered and not `remote:`). It is idempotent and states that this machine cannot see the other machine's guests.
+- `revoke <from> <to>` removes a local or peer Grant (`<from> <to>` or `<from> <label>:<project>`) or a peer Accept (`<label>:<project> <local_project>`), including stale entries; a label on both sides is refused. It is idempotent; revoking an absent entry exits 0 and says there was nothing to remove.
+- `list [<project>] [--json]` prints Grants as `from -> to` and Accepts as `from => to (accept)`, flags unregistered targets or unknown peer labels as `(stale)`, filters both Grants and Accepts by `<project>` when given, and outputs JSON (including Accepts) with `--json`.
+- The Router hot-reloads the registry, so `allow`, `accept`, and `revoke` take effect on the next send and `list_agent_targets` with no Router or session restart.
+
+#### 14. Peer Machines (`peer`, `setup peer`, `add peer`, `remove peer`, `list peers`)
+
+Manage this machine's Peer Machine settings with `scripts/ccdm peer`. The command is the same on macOS and Windows; only root manages peer settings, never hand-edit `registry.json`, and project sessions never edit them:
+
+```sh
+scripts/ccdm peer label <label>
+scripts/ccdm peer channel <channel_id>
+scripts/ccdm peer add <label> <bot_user_id>
+scripts/ccdm peer remove <label>
+scripts/ccdm peer list [--json]
+```
+
+- The Peer Channel is created and permissioned once by hand in Discord (private to the owner and the Peer Machines' root bots); never create it or PATCH its permissions from a script.
+- Setup is three commands per machine: `label`, `channel`, then `add`. `add` requires this machine's label and the Peer Channel to be set first.
+- Labels match `^[a-z0-9][a-z0-9-]{0,31}$`. Commands refuse anything the Router would reject (invalid syntax, peer label matching own label, non-Discord IDs, duplicate peer bot user IDs, or a Peer Channel that is already a project or root channel).
+- `remove <label>` removes the peer and prints every Agent Message Grant and Agent Message Accept left stale (still naming `<label>:`). Removing an unknown label exits 0 and says there is nothing to remove.
+- `list [--json]` shows this machine's label, the Peer Channel, and each recorded peer with its bot user ID.
+- Repeating a command with the same values changes nothing and exits 0. Every write uses the shared registry lock and hot-reloads in the Router with no Router or session restart.
 
 ### Discord Polls
 

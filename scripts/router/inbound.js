@@ -10,7 +10,7 @@ const CLOSE_COMMAND = "/close";
 // In a thread, only these reach the thread session as commands; the
 // supervisor's commands never reach it.
 const THREAD_COMMANDS = new Set(["/pause", "/unpause", "/compact"]);
-const SUPERVISOR_COMMAND = /^\/(?:close|restart|clear|config|model)(?:\s|$)/;
+const SUPERVISOR_COMMAND = /^\/(?:close|park|restart|clear|config|model)(?:\s|$)/;
 // In a project channel, these are the supervisor's and never reach the session.
 const CHANNEL_COMMAND = /^\/(?:thread|config|model)(?:\s|$)/;
 // In a root channel, root's own session answers `/model` from its launch settings.

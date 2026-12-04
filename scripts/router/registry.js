@@ -11,6 +11,7 @@ const path = require("node:path");
 const { removeDirWithRetry, renameWithRetry } = require("../platform/atomic.js");
 const { makeFilePrivate } = require("../platform/privacy.js");
 const { processAlive, processIdentity } = require("../platform/process.js");
+const { envMs } = require("./deadlines.js");
 
 // How long registry writes must settle before a reload.
 const DEFAULT_RELOAD_DEBOUNCE_MS = 250;
@@ -41,6 +42,28 @@ async function readRegistry(file) {
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const isNonEmptyString = value => typeof value === "string" && value.trim() !== "";
 const isId = value => isNonEmptyString(value) || (Number.isInteger(value) && value > 0);
+const PEER_LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const isPeerLabel = value => typeof value === "string" && PEER_LABEL_RE.test(value);
+// The CLI checks digits only on purpose (human input); the Router accepts what the registry already holds.
+const isPeerId = value => (typeof value === "string" && /^[\w-]+$/.test(value)) || (Number.isInteger(value) && value > 0);
+
+function parsePeerPair(value) {
+  if (typeof value !== "string") return null;
+  const colon = value.indexOf(":");
+  if (colon <= 0 || colon !== value.lastIndexOf(":")) return null;
+  const label = value.slice(0, colon);
+  const project = value.slice(colon + 1);
+  if (!isPeerLabel(label)) return null;
+  if (!project || project === "root" || /[\s/]/.test(project)) return null;
+  return { label, project };
+}
+
+function peerLabelForBot(table, botUserId, ownBotId = null) {
+  if (!table?.peerByBotUserId || !botUserId) return null;
+  const id = String(botUserId);
+  if (ownBotId && id === String(ownBotId)) return null;
+  return table.peerByBotUserId.get(id) ?? null;
+}
 
 // How scripts/guest-access.js lets a guest into a project channel, set by the
 // top-level `guest_mode`. Absent or "roles": one guest role per project.
@@ -49,6 +72,22 @@ const isId = value => isNonEmptyString(value) || (Number.isInteger(value) && val
 const GUEST_MODES = ["roles", "member-overwrites", "none"];
 const guestModeProblem = value => (value == null || GUEST_MODES.includes(value) ? null
   : 'guest_mode must be "roles", "member-overwrites" or "none"');
+
+function hasPeerSettings(registry) {
+  if (isObject(registry.peers) && Object.keys(registry.peers).length > 0) return true;
+  if (isNonEmptyString(registry.peer_channel_id)
+    || (Number.isInteger(registry.peer_channel_id) && registry.peer_channel_id > 0)) {
+    return true;
+  }
+  if (isObject(registry.projects)) {
+    for (const project of Object.values(registry.projects)) {
+      if (isObject(project) && Array.isArray(project.agent_message_accepts) && project.agent_message_accepts.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 // Rejects a registry the Router cannot route safely, so a reload keeps the
 // last good table instead of publishing (and revoking sessions over) a
@@ -78,6 +117,57 @@ function validateRegistry(registry) {
       }
     }
   }
+  const peerSettings = hasPeerSettings(registry);
+  let ownLabel = null;
+  if (registry.machine !== undefined && !isObject(registry.machine)) {
+    problems.push("machine must be an object");
+  } else if (isObject(registry.machine) && isPeerLabel(registry.machine.label)) {
+    ownLabel = registry.machine.label;
+  } else if (peerSettings) {
+    problems.push("machine.label must match ^[a-z0-9][a-z0-9-]{0,31}$");
+  }
+  let peerChannelId = null;
+  if (registry.peer_channel_id !== undefined) {
+    if (!isPeerId(registry.peer_channel_id)) {
+      problems.push("peer_channel_id must be a Discord ID");
+    } else {
+      peerChannelId = String(registry.peer_channel_id);
+    }
+  }
+  if (registry.peers !== undefined) {
+    if (!isObject(registry.peers)) {
+      problems.push("peers must be an object keyed by peer label");
+    } else {
+      const peerEntries = Object.entries(registry.peers);
+      if (peerEntries.length > 0) {
+        if (!ownLabel) problems.push("peers requires machine.label");
+        if (!peerChannelId) problems.push("peers requires peer_channel_id");
+      }
+      const seenPeerBots = new Map();
+      for (const [label, entry] of peerEntries) {
+        if (!isPeerLabel(label)) {
+          problems.push(`peers.${label}: peer label must match ^[a-z0-9][a-z0-9-]{0,31}$`);
+        } else if (ownLabel && label === ownLabel) {
+          problems.push(`peers.${label}: peer label must not equal machine.label`);
+        }
+        if (!isObject(entry)) {
+          problems.push(`peers.${label} must be an object`);
+          continue;
+        }
+        if (!isPeerId(entry.bot_user_id)) {
+          problems.push(`peers.${label}: bot_user_id must be a Discord ID`);
+          continue;
+        }
+        const botUserId = String(entry.bot_user_id);
+        const other = seenPeerBots.get(botUserId);
+        if (other) {
+          problems.push(`peers.${label}: bot_user_id ${botUserId} is already used by peer ${other}`);
+        } else {
+          seenPeerBots.set(botUserId, label);
+        }
+      }
+    }
+  }
   if (!isObject(registry.projects)) problems.push("projects must be an object keyed by project name");
   const owners = new Map((Array.isArray(registry.root_channels) ? registry.root_channels : [])
     .filter(isId).map(id => [String(id), "root"]));
@@ -98,23 +188,59 @@ function validateRegistry(registry) {
       && !(Array.isArray(project.agent_message_targets) && project.agent_message_targets.every(isNonEmptyString))) {
       problems.push(`project ${name}: agent_message_targets must be a list of non-empty strings`);
     }
+    if (project.agent_message_accepts !== undefined
+      && !(Array.isArray(project.agent_message_accepts) && project.agent_message_accepts.every(isNonEmptyString))) {
+      problems.push(`project ${name}: agent_message_accepts must be a list of non-empty strings`);
+    }
     if (!isId(project.channel_id)) continue;
     const channel = String(project.channel_id);
     const other = owners.get(channel);
     if (other) problems.push(`project ${name}: channel_id is already ${other === "root" ? "a root channel" : `project ${other}'s channel`}`);
     else owners.set(channel, name);
   }
+  if (peerChannelId) {
+    const other = owners.get(peerChannelId);
+    if (other) {
+      problems.push(`peer_channel_id is already ${other === "root" ? "a root channel" : `project ${other}'s channel`}`);
+    }
+  }
   if (problems.length) throw new Error(`invalid registry: ${problems.join("; ")}`);
 }
 
 function buildRoutingTable(registry) {
   validateRegistry(registry);
+  const rawMachineLabel = isObject(registry.machine) ? registry.machine.label : undefined;
+  const machineLabel = isPeerLabel(rawMachineLabel) ? rawMachineLabel : null;
+  const hasLegacyLabel = rawMachineLabel !== undefined && rawMachineLabel !== null
+    && (typeof rawMachineLabel !== "string" || rawMachineLabel.trim() !== "");
+  const legacyMachineLabel = !machineLabel && hasLegacyLabel ? String(rawMachineLabel) : null;
+  const peerChannelId = registry.peer_channel_id !== undefined ? String(registry.peer_channel_id) : null;
+  const peers = new Map();
+  const peerByBotUserId = new Map();
+  if (isObject(registry.peers)) {
+    for (const [label, entry] of Object.entries(registry.peers)) {
+      const botUserId = String(entry.bot_user_id);
+      peers.set(label, { label, bot_user_id: botUserId });
+      peerByBotUserId.set(botUserId, label);
+    }
+  }
   const channels = new Map();
   const projects = new Map();
   // Every registered project channel: root may act in any.
   const registered = new Map();
   for (const [name, project] of Object.entries(registry.projects)) {
     registered.set(String(project.channel_id), name);
+    // A `remote:` project runs on another machine and has no thread sessions.
+    const remote = String(project.path || "").startsWith("remote:");
+    const accepts = new Set();
+    if (!remote) {
+      for (const entry of project.agent_message_accepts || []) {
+        const pair = parsePeerPair(entry);
+        if (pair && pair.label !== machineLabel && peers.has(pair.label)) {
+          accepts.add(`${pair.label}:${pair.project}`);
+        }
+      }
+    }
     const route = {
       project: name,
       type: PROJECT_TYPES.includes(project.type) ? project.type : "claude",
@@ -123,8 +249,8 @@ function buildRoutingTable(registry) {
       webhook_id: project.webhook_id ? String(project.webhook_id) : null,
       guests: (project.guest_user_ids || []).map(String),
       agent_message_targets: new Set(project.agent_message_targets || []),
-      // A `remote:` project runs on another machine and has no thread sessions.
-      remote: String(project.path || "").startsWith("remote:"),
+      agent_message_accepts: accepts,
+      remote,
     };
     channels.set(route.channel_id, route);
     projects.set(name, route);
@@ -132,6 +258,11 @@ function buildRoutingTable(registry) {
   return {
     ownerId: registry.discord_user_id ? String(registry.discord_user_id) : null,
     guildId: registry.guild_id ? String(registry.guild_id) : null,
+    machineLabel,
+    legacyMachineLabel,
+    peerChannelId,
+    peers,
+    peerByBotUserId,
     channels,
     projects,
     registered,
@@ -220,9 +351,7 @@ const LOCK_HELD_ERRORS = new Set(WIN32
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function lockTimeoutMs() {
-  const raw = process.env.CCDM_REGISTRY_LOCK_TIMEOUT_MS;
-  const value = Number(raw);
-  return raw && Number.isFinite(value) && value >= 0 ? value : 30000;
+  return envMs("CCDM_REGISTRY_LOCK_TIMEOUT_MS", 30000, { allowZero: true });
 }
 
 const uniqueSuffix = () => `${process.pid}-${randomBytes(8).toString("hex")}`;
@@ -444,7 +573,8 @@ async function updateRegistry(file, updater) {
 }
 
 module.exports = {
-  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, buildRoutingTable, guestModeProblem, loadRoutingTable, readRegistry, updateRegistry,
+  DEFAULT_RELOAD_DEBOUNCE_MS, GUEST_MODES, buildRoutingTable, guestModeProblem,
+  loadRoutingTable, parsePeerPair, peerLabelForBot, readRegistry, updateRegistry,
   validateRegistry, watchRegistry, withRegistryLock,
   // For the E2E suite's stale-lock race checks.
   _lockInternals: { deadKey, reclaim },

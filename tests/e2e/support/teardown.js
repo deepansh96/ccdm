@@ -8,7 +8,10 @@ import { recordDiagnostic } from "./state.js";
 
 const callbacks = [];
 const skips = [];
-let cleanupRunning = false;
+const workspaceRoots = new Set();
+let cleanupPromise = null;
+let inFlight = null;
+let shuttingDown = false;
 let handlersInstalled = false;
 
 const JOB_ACCOUNTING_INFORMATION = 1;
@@ -81,7 +84,10 @@ export function createWorkspaceJob(fixtureDir, { launcherWaitMs, killWaitMs }) {
     if (!api.QueryInformationJobObject(job, JOB_ACCOUNTING_INFORMATION, accounting, JOB_ACCOUNTING_SIZE, null)) return 0;
     return accounting.readUInt32LE(JOB_ACTIVE_PROCESSES_OFFSET);
   };
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     api.CloseHandle(stopEvent);
     api.CloseHandle(job);
   };
@@ -104,10 +110,17 @@ export function createWorkspaceJob(fixtureDir, { launcherWaitMs, killWaitMs }) {
       }
       return (async () => {
         await waitWhile(launchersRunning, launcherWaitMs);
-        api.TerminateJobObject(job, 1);
+        if (!closed) api.TerminateJobObject(job, 1);
         await waitWhile(() => launchersRunning() || activeProcesses() > 0, killWaitMs);
         close();
       })();
+    },
+    terminateSync() {
+      if (closed) return;
+      stopped = true;
+      api.SetEvent(stopEvent);
+      api.TerminateJobObject(job, 1);
+      close();
     },
   };
 }
@@ -145,6 +158,58 @@ function isRunning(pid) {
   }
 }
 
+export function writeTeardownLog(message) {
+  try {
+    process.stderr.write(message);
+  } catch {
+    // Broken stderr pipe during shutdown must not abort teardown.
+  }
+}
+
+function commandLineHasMarker(commandLine, markers) {
+  if (!commandLine) return false;
+  for (const marker of markers) {
+    if (!marker) continue;
+    let index = commandLine.indexOf(marker);
+    while (index >= 0) {
+      const before = index === 0 ? "" : commandLine[index - 1];
+      const after = index + marker.length >= commandLine.length ? "" : commandLine[index + marker.length];
+      const leftOk = before === "" || /[\s'"=:]/.test(before);
+      const rightOk = after === "" || /[\s'"/\\:]/.test(after);
+      if (leftOk && rightOk) return true;
+      index = commandLine.indexOf(marker, index + 1);
+    }
+  }
+  return false;
+}
+
+// On POSIX, finds live processes (excluding this process and its parent) whose
+// command line holds this workspace's exact tmpRoot path (or its realpath).
+export function workspaceLivePids(marker, realMarker = null) {
+  if (process.platform === "win32" || !marker) return [];
+  const markers = [...new Set([marker, realMarker].filter(Boolean))];
+  const ps = fs.existsSync("/bin/ps") ? "/bin/ps" : "ps";
+  const result = spawnSync(ps, ["-axww", "-o", "pid=,pgid=,command="], {
+    encoding: "utf8",
+    timeout: 15000,
+    windowsHide: true,
+  });
+  if (result.status !== 0 || !result.stdout) return [];
+  const matches = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const pgid = Number(match[2]);
+    const command = match[3];
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || pid === process.ppid) continue;
+    if (commandLineHasMarker(command, markers)) {
+      matches.push({ pid, pgid, command });
+    }
+  }
+  return matches;
+}
+
 // PIDs read from state may have been reused by an unrelated process, so a
 // recorded PID is signalled only when its command line holds the workspace's
 // marker (its tmpRoot path). A live process that fails the check is logged.
@@ -153,7 +218,7 @@ export function workspaceOwnsPid(pid, marker) {
   if (commandLine?.includes(marker)) return true;
   if (isRunning(pid)) {
     skips.push({ marker, pid });
-    process.stderr.write(`ccdm-e2e-teardown skipped pid ${pid}: its command line does not hold ${marker}\n`);
+    writeTeardownLog(`ccdm-e2e-teardown skipped pid ${pid}: its command line does not hold ${marker}\n`);
   }
   return false;
 }
@@ -163,47 +228,90 @@ export function teardownSkips() {
   return [...skips];
 }
 
-export function registerTeardownCallback(fn) {
-  callbacks.push(fn);
+export function registerWorkspaceRoot(tmpRoot) {
+  if (tmpRoot) workspaceRoots.add(path.resolve(tmpRoot));
 }
 
-export async function cleanup(options = {}) {
-  if (cleanupRunning) {
-    return;
+function findRegisteredWorkspaceRoot(targetPath) {
+  if (!targetPath) return null;
+  const resolved = path.resolve(targetPath);
+  for (const root of workspaceRoots) {
+    if (resolved === root || resolved.startsWith(`${root}${path.sep}`)) return root;
   }
-  cleanupRunning = true;
+  return null;
+}
+
+export function registerTeardownCallback(fn, syncFn = null) {
+  callbacks.push({ fn, syncFn });
+}
+
+async function runCleanup(options = {}) {
   const failures = [];
   while (callbacks.length > 0) {
-    const callback = callbacks.pop();
+    const entry = callbacks.pop();
+    inFlight = entry;
     try {
-      await callback();
+      await entry.fn();
     } catch (error) {
       failures.push({
         message: error.message,
         stack: error.stack,
       });
+    } finally {
+      inFlight = null;
     }
   }
+  let wroteDiagnostics = false;
   for (const failure of failures) {
     try {
       recordDiagnostic("cleanupFailures", failure, { stateDir: options.stateDir });
+      wroteDiagnostics = true;
     } catch {
       // Cleanup must continue even if diagnostics cannot be written.
+    }
+  }
+  // Recording cleanupFailures after workspace removal recreates options.stateDir
+  // so the caller can assert on it; queue a follow-up removal for the next cleanup/exit.
+  if (wroteDiagnostics && options.stateDir && process.env.CCDM_E2E_KEEP_FAILED !== "1") {
+    const recreatedRoot = findRegisteredWorkspaceRoot(options.stateDir);
+    if (recreatedRoot) {
+      registerTeardownCallback(() => {
+        if (fs.existsSync(recreatedRoot)) fs.rmSync(recreatedRoot, { force: true, recursive: true });
+      });
     }
   }
   if (options.tmpRoot && fs.existsSync(options.tmpRoot)) {
     fs.rmSync(options.tmpRoot, { force: true, recursive: true });
   }
-  cleanupRunning = false;
+}
+
+export async function cleanup(options = {}) {
+  while (cleanupPromise) {
+    await cleanupPromise;
+    if (callbacks.length === 0 && !options.tmpRoot) return;
+  }
+  cleanupPromise = runCleanup(options);
+  try {
+    await cleanupPromise;
+  } finally {
+    cleanupPromise = null;
+  }
 }
 
 function syncCleanup() {
-  if (cleanupRunning) return;
-  cleanupRunning = true;
-  while (callbacks.length > 0) {
-    const callback = callbacks.pop();
+  if (inFlight) {
+    const current = inFlight;
+    inFlight = null;
     try {
-      callback();
+      current.syncFn?.();
+    } catch {
+      // Best-effort synchronous cleanup — swallow errors.
+    }
+  }
+  while (callbacks.length > 0) {
+    const entry = callbacks.pop();
+    try {
+      (entry.syncFn ?? entry.fn)();
     } catch {
       // Best-effort synchronous cleanup — swallow errors.
     }
@@ -215,21 +323,45 @@ function installHandlers() {
     return;
   }
   handlersInstalled = true;
-  process.once("uncaughtException", (error) => {
+  // When `node --test` receives SIGINT/SIGTERM, the parent test runner exits
+  // immediately and closes this child's stdout/stderr pipes while teardown runs.
+  // Swallowing EPIPE prevents a broken pipe from crashing cleanup mid-flight.
+  for (const stream of [process.stdout, process.stderr]) {
+    stream?.on("error", (error) => {
+      if (error?.code === "EPIPE" || (shuttingDown && error?.code === "ERR_STREAM_DESTROYED")) return;
+      throw error;
+    });
+  }
+  const onUncaughtException = (error) => {
+    if (shuttingDown) return;
+    process.off("uncaughtException", onUncaughtException);
     syncCleanup();
     process.exitCode = 1;
     throw error;
-  });
-  process.once("unhandledRejection", (error) => {
+  };
+  const onUnhandledRejection = (error) => {
+    if (shuttingDown) return;
+    process.off("unhandledRejection", onUnhandledRejection);
     syncCleanup();
     process.exitCode = 1;
     throw error;
-  });
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, async () => {
-      await cleanup();
+  };
+  process.on("uncaughtException", onUncaughtException);
+  process.on("unhandledRejection", onUnhandledRejection);
+  const onSignal = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void cleanup().finally(() => {
+      if (process.platform === "win32") {
+        process.exit(signal === "SIGINT" ? 130 : 143);
+      }
+      process.removeAllListeners(signal);
       process.kill(process.pid, signal);
     });
+  };
+  const shutdownSignals = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
+  for (const signal of shutdownSignals) {
+    process.on(signal, () => onSignal(signal));
   }
   process.once("exit", () => {
     syncCleanup();

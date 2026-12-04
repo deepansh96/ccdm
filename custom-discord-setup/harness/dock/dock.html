@@ -1,0 +1,234 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Dock combined harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { background: #06090d; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden; color: #dbdee1; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.45), transparent 100%),
+      radial-gradient(closest-side at 28% 72%, rgba(88, 60, 170, 0.45), transparent 100%),
+      radial-gradient(closest-side at 60% 35%, rgba(30, 90, 190, 0.40), transparent 100%),
+      radial-gradient(closest-side at 70% 95%, rgba(190, 60, 120, 0.25), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.3); }
+
+  #app-mount { position: fixed; top: 0; left: 0; bottom: 0; width: 100%; overflow: hidden; }
+  .layers_a1, .layer_b1, .container_d1 { position: absolute; inset: 0; }
+  .baseLayer_c1 { z-index: 1; }
+  .layerContainer_m1 { position: fixed; inset: 0; pointer-events: none; z-index: 1000; }
+
+  .base_e1 {
+    position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box;
+    display: grid;
+    grid-template-columns: [start] 66px [guildsEnd] 238px [channelsEnd] 1fr [end];
+    grid-template-rows: [top] 32px [titleBarEnd] 1fr [end];
+    grid-template-areas:
+      "titleBar titleBar titleBar"
+      "content content content";
+  }
+  .bar_f1 {
+    grid-area: titleBar;
+    height: 32px; box-sizing: border-box;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(14, 17, 22, 0.88); border-bottom: 1px solid rgba(255,255,255,0.07);
+    color: #9aa4ae; font-size: 12px; font-weight: 600;
+  }
+  .content_g1 {
+    grid-area: content;
+    display: flex; min-width: 0; min-height: 0; overflow: hidden;
+  }
+  .sidebar_a5ad2 {
+    position: relative; flex: none; width: 304px;
+    background: rgba(18, 21, 27, 0.78); border-right: 1px solid rgba(255,255,255,0.06);
+  }
+  .guilds_z1 { position: absolute; left: 0; top: 0; bottom: 0; width: 66px; border-right: 1px solid rgba(255,255,255,0.05); padding-top: 8px; box-sizing: border-box; }
+  .guilds_z1 i { position: relative; display: block; width: 42px; height: 42px; margin: 8px auto; border-radius: 14px; background: rgba(255,255,255,0.08); }
+  .numberBadge__2b1f5 { position: absolute; right: -2px; bottom: -2px; min-width: 16px; height: 16px; border-radius: 8px; background: #673ab7; color: #fff; font: 700 11px/16px Helvetica, Arial, sans-serif; text-align: center; }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 66px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 10px; top: 8.5px; height: 32px; display: flex; align-items: center; color: #dfe3e8; font: 600 14px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  .chanlist_z2 { position: absolute; left: 66px; right: 0; top: 49px; bottom: 0; overflow-y: auto; padding: 10px; font-size: 13px; color: #8e9297; line-height: 28px; }
+  .chanlist_z2 .ch-item { padding: 0 8px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chanlist_z2 .ch-item.thread { padding-left: 18px; font-size: 12.5px; }
+  .chanlist_z2 .ch-item.active { background: rgba(255,255,255,0.08); color: #f2f3f5; font-weight: 600; }
+
+  .page_y1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: rgba(14, 17, 22, 0.56); }
+  section.title_q7 { flex: none; height: 49px; display: flex; align-items: center; padding: 0 14px; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .upperContainer_yb2 { flex: 1 1 0; display: flex; align-items: center; min-width: 0; }
+  .children_yb2 { flex: 1 1 0; display: flex; align-items: center; min-width: 0; overflow: hidden; }
+  .titleWrapper_yb2 h2 { margin: 0; font-size: 15px; font-weight: 600; color: #f2f3f5; }
+  .toolbar_yb2 { flex: none; display: flex; align-items: center; gap: 6px; }
+  .search_bw3 { width: 140px; height: 26px; border-radius: 6px; background: rgba(0,0,0,0.3); color: #80848e; font-size: 12px; display: flex; align-items: center; padding: 0 8px; box-sizing: border-box; }
+  main.chatContent_j1 { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; justify-content: flex-end; gap: 12px; font-size: 13.5px; line-height: 1.5; color: #c9d1d9; }
+  .msg b { color: #7fe0b3; margin-right: 8px; }
+  .msg.you b { color: #8ec5ff; }
+  form.form_f1 { margin: 0 16px 14px; }
+  .channelTextArea_f1 { border-radius: 10px; background: rgba(8, 12, 16, 0.8); border: 1px solid rgba(255,255,255,0.08); }
+  .box_b1 { min-height: 22px; padding: 10px 14px; color: #e6e9eb; font-size: 13.5px; outline: none; }
+  .box_b1:empty::before { content: attr(aria-label); color: #7d858e; }
+</style>
+</head>
+<body>
+<div id="glow"></div>
+<div id="app-mount">
+  <div class="layers_a1">
+    <div class="layer_b1 baseLayer_c1" id="base-layer">
+      <div class="container_d1">
+        <div class="base_e1" id="discord-base">
+          <div class="bar_f1" id="discord-bar">Discord — Acme Workspace</div>
+          <div class="content_g1" id="discord-content">
+            <div class="sidebar_a5ad2" id="fake-sidebar">
+              <div class="guilds_z1"><i><div class="numberBadge__2b1f5 base__2b1f5 eyebrow__2b1f5 baseShapeRound__2b1f5" id="guild-mention-badge">3</div></i><i></i><i></i><i></i></div>
+              <header class="header_bb2c1">
+                <div class="guildDropdown_c3f1a">Acme Workspace ▾</div>
+                <button class="inviteButton_d71e0" aria-label="Invite to Server">+</button>
+              </header>
+              <nav class="chanlist_z2" aria-label="Channels">
+                <div class="ch-item" data-list-item-id="channels___999"><span class="name_c1"># general</span></div>
+                <div class="ch-item" data-list-item-id="channels___1001"><span class="name_c1"># billing-api</span></div>
+                <div class="ch-item thread" data-list-item-id="channels___201"><span class="name_c1">stripe-webhook-retry</span></div>
+                <div class="ch-item thread" data-list-item-id="channels___202"><span class="name_c1">checkout-refactor</span></div>
+                <div class="ch-item" data-list-item-id="channels___1002"><span class="name_c1"># workflow</span></div>
+                <div class="ch-item thread active" data-list-item-id="channels___204"><span class="name_c1">agents-panel</span></div>
+                <div class="ch-item thread" data-list-item-id="channels___205"><span class="name_c1">vector-backfill</span></div>
+              </nav>
+            </div>
+            <div class="page_y1" id="discord-page">
+              <section class="title_q7">
+                <div class="upperContainer_yb2">
+                  <div class="children_yb2"><div class="titleWrapper_yb2"><h2><span class="t">agents-panel</span></h2></div></div>
+                  <div class="toolbar_yb2"><div class="search_bw3">Search</div></div>
+                </div>
+              </section>
+              <main class="chatContent_j1" id="main">
+                <div class="msg you"><b>you</b>Let's test the attached right-side dock column with all four panels stacked cleanly.</div>
+                <div class="msg"><b>claude · opus-4-5</b>Attached mode reserves space via base_ padding-right while leaving the title bar full width, and falls back to overlay on narrow windows.</div>
+                <div class="msg you"><b>you</b>Checking Usage, Health, Controls, and Agents stacked top-to-bottom without overlapping chat.</div>
+              </main>
+              <form class="form_f1" id="main-form">
+                <div class="channelTextArea_f1"><div class="box_b1" id="main-box" role="textbox" contenteditable="true" aria-label="Message #agents-panel"></div></div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="layerContainer_m1" id="modal-layer-container"></div>
+</div>
+<script>
+  const DK = window.__DK || {};
+  if (DK.now) {
+    const realNow = Date.now.bind(Date), off = DK.now - realNow();
+    Date.now = () => realNow() + off;
+  }
+  const files = Object.assign({}, DK.files || {});
+  const store = JSON.parse(JSON.stringify(DK.store || {}));
+  window.__store = store;
+  window.__addons = {};
+  window.__vol = 80;
+
+  const themes = (DK.themes || [
+    {id: "Frosted Glass", name: "Frosted Glass", author: "Gibbu", version: "3.0.7", on: true, css: ""},
+  ]).map(t => Object.assign({}, t));
+
+  const channels = {
+    "999": {id: "999", guild_id: "g1", name: "general", type: 0},
+    "1001": {id: "1001", guild_id: "g1", name: "billing-api", type: 0},
+    "1002": {id: "1002", guild_id: "g1", name: "workflow", type: 0},
+    "201": {id: "201", guild_id: "g1", parent_id: "1001", name: "stripe-webhook-retry", type: 11},
+    "202": {id: "202", guild_id: "g1", parent_id: "1001", name: "checkout-refactor", type: 11},
+    "203": {id: "203", guild_id: "g1", parent_id: "1001", name: "push-tokens", type: 11},
+    "204": {id: "204", guild_id: "g1", parent_id: "1002", name: "agents-panel", type: 11},
+    "205": {id: "205", guild_id: "g1", parent_id: "1002", name: "vector-backfill", type: 11},
+    "206": {id: "206", guild_id: "g1", parent_id: "1001", name: "terraform-prod-plan", type: 11},
+    "207": {id: "207", guild_id: "g1", parent_id: "1002", name: "daily-rollup", type: 11},
+    "208": {id: "208", guild_id: "g1", parent_id: "1001", name: "api-changelog", type: 11},
+    "209": {id: "209", guild_id: "g1", parent_id: "1001", name: "queue-stuck", type: 11},
+    "210": {id: "210", guild_id: "g1", parent_id: "1001", name: "tokens-v2", type: 11},
+    "211": {id: "211", guild_id: "g1", parent_id: "1001", name: "old-thread", type: 11},
+    "212": {id: "212", guild_id: "g1", parent_id: "1002", name: "fresh-thread", type: 11},
+  };
+  const unread = new Set(["201", "202", "211"]);
+  const stores = {
+    MediaEngineStore: {getOutputVolume: () => window.__vol, addChangeListener() {}, removeChangeListener() {}},
+    ChannelStore: {getChannel: id => channels[String(id)] || null, addChangeListener() {}, removeChangeListener() {}},
+    SelectedChannelStore: {getChannelId: () => "204", addChangeListener() {}, removeChangeListener() {}},
+    SelectedGuildStore: {getGuildId: () => "g1", addChangeListener() {}, removeChangeListener() {}},
+    ReadStateStore: {hasUnread: id => unread.has(String(id)), addChangeListener() {}, removeChangeListener() {}},
+    GuildStore: {getGuild: () => ({id: "g1", name: "Acme Workspace"}), addChangeListener() {}, removeChangeListener() {}},
+    MessageStore: {getMessages: () => ({_array: []}), addChangeListener() {}, removeChangeListener() {}},
+    UserStore: {getCurrentUser: () => ({id: "u1", username: "you"}), addChangeListener() {}, removeChangeListener() {}},
+  };
+
+  window.BdApi = {
+    Plugins: {folder: "/BD/plugins", get: name => window.__addons[name] || null},
+    Themes: {
+      getAll: () => themes.map(t => Object.assign({}, t)),
+      isEnabled: id => !!(themes.find(t => t.id === id) || {}).on,
+      enable: id => { const t = themes.find(x => x.id === id); if (t) t.on = true; },
+      disable: id => { const t = themes.find(x => x.id === id); if (t) t.on = false; },
+    },
+    Data: {
+      load: (p, k) => (store[p] && store[p][k] !== undefined) ? JSON.parse(JSON.stringify(store[p][k])) : undefined,
+      save: (p, k, v) => { (store[p] = store[p] || {})[k] = JSON.parse(JSON.stringify(v)); },
+    },
+    DOM: {
+      addStyle: (id, css) => { let s = document.getElementById("bd-style-" + id); if (!s) { s = document.createElement("style"); s.id = "bd-style-" + id; document.head.appendChild(s); } s.textContent = css; },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {showToast() {}},
+    Webpack: {
+      getStore: name => stores[name] || null,
+      getByKeys: (...keys) => {
+        if (keys.includes("setOutputVolume")) return {setOutputVolume: v => { window.__vol = v; }};
+        if (keys.includes("transitionTo")) return {transitionTo: () => {}, replaceWith: () => {}};
+        return undefined;
+      },
+      getModule: () => undefined,
+      getByStrings: () => undefined,
+    },
+  };
+
+  function join(...parts) {
+    const out = [];
+    for (const seg of parts.join("/").split("/")) { if (!seg || seg === ".") continue; if (seg === "..") out.pop(); else out.push(seg); }
+    return "/" + out.join("/");
+  }
+  function dirname(p) { const i = p.lastIndexOf("/"); return i > 0 ? p.slice(0, i) : "/"; }
+  const fakeFs = {
+    readFileSync(p) {
+      if (Object.prototype.hasOwnProperty.call(files, p)) return files[p];
+      const e = new Error("ENOENT: " + p); e.code = "ENOENT"; throw e;
+    },
+    statSync(p) {
+      if (Object.prototype.hasOwnProperty.call(files, p)) return {mtimeMs: 1000, size: files[p].length};
+      const e = new Error("ENOENT: " + p); e.code = "ENOENT"; throw e;
+    },
+    writeFileSync() {},
+  };
+  const fakePath = {join, dirname};
+  const fakeRequire = name => {
+    if (name === "fs") return fakeFs;
+    if (name === "path") return fakePath;
+    throw new Error("require(" + name + ") not stubbed");
+  };
+
+  window.startPlugin = (name, key) => {
+    const src = (DK.srcs || {})[key];
+    if (!src) throw new Error("missing src: " + key);
+    const mod = {exports: {}};
+    new Function("module", "exports", "require", src)(mod, mod.exports, fakeRequire);
+    const inst = new mod.exports();
+    window.__addons[name] = {instance: inst};
+    inst.start();
+    return inst;
+  };
+  window.stopPlugin = name => {
+    const a = window.__addons[name];
+    if (a && a.instance) a.instance.stop();
+    delete window.__addons[name];
+  };
+
+  for (const [name, key] of (DK.boot || [])) window.startPlugin(name, key);
+</script>
+</body></html>

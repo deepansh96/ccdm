@@ -1,0 +1,122 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>PromptPad harness</title>
+<style>
+  /* A dark stand-in for Discord: title bar, sidebar, a main chat (main.chatContent_*) whose message box
+     listens to INSERT_TEXT through its dispatch group, and a ChannelPanes pane holding a second chat. */
+  :root { --main-color: #2a9d8f; --main-font: "Helvetica Neue", Helvetica, Arial, sans-serif; --interactive-normal: #b5bac1; --interactive-hover: #fff; }
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: var(--main-font); color: #dfe3e6; }
+  body { background: radial-gradient(1200px 700px at 20% 10%, #3c6e71 0, transparent 60%), radial-gradient(900px 600px at 85% 80%, #7a5c3e 0, transparent 60%), linear-gradient(160deg, #1d3b45, #2b2f3a 55%, #3a2f2a); }
+  #titlebar { position: fixed; left: 0; right: 0; top: 0; height: 32px; background: rgba(0,0,0,0.25); z-index: 999999; }
+  #lights { position: absolute; left: 14px; top: 10px; display: flex; gap: 8px; }
+  #lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; } #lights i:nth-child(2) { background: #febc2e; } #lights i:nth-child(3) { background: #28c840; }
+  #backfwd { position: absolute; left: 81px; top: 5px; width: 54px; height: 22px; border-radius: 6px; background: rgba(255,255,255,0.05); }
+  .cp-sidebar-toggle { position: fixed; top: 5px; left: 146px; width: 26px; height: 22px; z-index: 2147482000; border: 0; border-radius: 6px; background: rgba(255,255,255,0.06); padding: 0; }
+  .sidebar_s1 { position: fixed; left: 0; top: 32px; bottom: 0; width: 300px; background: rgba(0,0,0,0.28); }
+  .sidebar_s1 p { margin: 10px 18px; color: #aab3b9; font-size: 14px; }
+  html[data-cv-nosidebar] .sidebar_s1 { display: none; }
+  .content_c1 { position: fixed; left: 300px; right: 0; top: 32px; bottom: 0; display: flex; }
+  html[data-cv-nosidebar] .content_c1 { left: 0; }
+  .page_p1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: rgba(0,0,0,0.18); }
+  main.chatContent_m1 { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: flex-end; padding: 18px 22px; font-size: 15px; line-height: 1.45; }
+  .msg { margin: 8px 0; } .msg b { color: #9fe0d6; margin-right: 6px; }
+  form.form_f1 { margin: 0 16px 18px; }
+  .box_b1 { min-height: 22px; max-height: 220px; overflow: auto; border-radius: 10px; background: rgba(0,0,0,0.35); padding: 11px 14px; color: #e6e9eb; outline: none; white-space: pre-wrap; }
+  .box_b1:empty::before { content: attr(aria-label); color: #7d858e; }
+  .box_b1 > div { min-height: 1.4em; }
+  .cp-root { width: 380px; flex: none; border-left: 1px solid rgba(255,255,255,0.06); background: rgba(0,0,0,0.22); display: flex; flex-direction: column; }
+  .cp-root main { flex: 1; padding: 14px; font-size: 14px; color: #aab3b9; }
+  .dc-root.dc-collapsed, .hp-root.hp-collapsed, .up-root.up-collapsed { position: fixed; top: 41px; width: 32px; height: 32px; border-radius: 50%; background: #2a9d8f; z-index: 2147483000; border: 0; }
+  .hp-root { background: #c05050 !important; } .up-root { background: #c9a227 !important; }
+  .pc-row { position: fixed; top: 41px; left: 560px; height: 32px; width: 300px; border-radius: 16px; background: rgba(255,255,255,0.07); z-index: 100; }
+  .popout_l1 { position: fixed; top: 90px; left: 900px; width: 220px; height: 120px; border-radius: 8px; background: #2b3036; z-index: 1002; }
+  #caption { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 7px 14px; border-radius: 8px; background: rgba(255,255,255,0.93); color: #111;
+    font-size: 15px; font-weight: 600; display: none; z-index: 2147483647; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.85); border: 2px solid #111;
+    pointer-events: none; z-index: 2147483647; display: none; }
+</style></head>
+<body>
+<div id="titlebar"><div id="lights"><i></i><i></i><i></i></div><div id="backfwd"></div></div>
+<button class="cp-sidebar-toggle" id="cp-toggle" type="button"></button>
+<div class="sidebar_s1"><p># general</p><p># prompts</p><p># agent-runs</p><p># random</p></div>
+<div class="content_c1">
+  <div class="cp-root"><main class="chatContent_pane" id="pane-main">A ChannelPanes pane (its own chat and box).
+    <form class="form_f1"><div class="box_b1" id="pane-box" role="textbox" contenteditable="true" aria-label="Message #random"></div></form></main></div>
+  <div class="page_p1"><main class="chatContent_m1" id="main">
+    <div class="msg"><b>agent</b>Done. The migration ran on staging; 3 tables changed, no data loss.</div>
+    <div class="msg"><b>you</b>Great. Next, write the rollback plan and test it against a copy of prod.</div>
+    <div class="msg"><b>agent</b>On it. I will report back with the plan and the dry-run output.</div>
+  </main>
+  <form class="form_f1"><div class="box_b1" id="main-box" role="textbox" contenteditable="true" aria-label="Message #prompts"></div></form></div>
+</div>
+<div class="pc-row"></div><div class="popout_l1"></div>
+<div id="caption"></div><div id="cursor"></div>
+<script>
+  // Inputs from Playwright (window.__PP): {src, store, mode: "ok" | "nolistener" | "ignore", cursor, boot}
+  const PP = window.__PP || {};
+  const store = JSON.parse(JSON.stringify(PP.store || {}));
+  window.__store = store;
+  window.__toasts = []; window.__clip = []; window.__rec = {winEarly: [], docCapture: [], docBubble: [], typeAnywhere: 0, paste: 0, dragDoc: 0, inserts: []};
+  // Discord's ComponentDispatch group: an emitter per chat; the chat's box listens to INSERT_TEXT / TEXTAREA_FOCUS.
+  class Emitter {
+    constructor() { this.map = {}; }
+    on(type, fn) { (this.map[type] = this.map[type] || []).push(fn); }
+    listeners(type) { return (this.map[type] || []).slice(); }
+    emit(type, ...args) { for (const fn of this.listeners(type)) fn(...args); return true; }
+  }
+  function chatWithBox(main, box, mode) {
+    const emitter = new Emitter();
+    if (mode !== "nolistener") emitter.on("INSERT_TEXT", ({plainText}) => {
+      window.__rec.inserts.push({box: box.id, text: plainText});
+      if (mode === "ignore") return;
+      if (mode === "replace") { box.innerHTML = ""; const d = document.createElement("div"); d.textContent = plainText; box.appendChild(d); return; } // replaced a longer selection
+      if (mode === "emoji") { box.innerHTML = ""; const d = document.createElement("div"); const m = plainText.match(/^(:\w+:)(.*)$/s); if (m) { const img = document.createElement("img"); img.alt = m[1]; d.append(img, m[2]); } else d.textContent = plainText; box.appendChild(d); return; }
+      if (mode === "slate") { // Discord's editor: the model changes at once, the DOM on the next render
+        const ed = box.__editor; ed.children = plainText.split("\n").map(t => ({type: "line", children: [{text: t}]}));
+        setTimeout(() => { if (ed.children.length) { box.innerHTML = ""; for (const line of ed.children) { const d = document.createElement("div"); d.textContent = line.children[0].text; box.appendChild(d); } } }, 50);
+        return;
+      }
+      // Slate-like: one block per line, inserted at the end of what is there
+      const lines = plainText.split("\n");
+      if (!box.children.length && box.textContent) { const d = document.createElement("div"); d.textContent = box.textContent; box.textContent = ""; box.appendChild(d); }
+      let last = box.lastElementChild;
+      lines.forEach((line, i) => { if (i === 0 && last) last.textContent += line; else { const d = document.createElement("div"); d.textContent = line; box.appendChild(d); last = d; } });
+    });
+    emitter.on("TEXTAREA_FOCUS", () => box.focus());
+    const group = {emitter, subscribe() {}, unsubscribe() {}, bumpDispatchPriority() {}};
+    main["__reactFiber$harness"] = {stateNode: null, return: {stateNode: {dispatchGroupRef: {current: group}}, return: null}};
+    return group;
+  }
+  chatWithBox(document.getElementById("pane-main"), document.getElementById("pane-box"), "ok");
+  chatWithBox(document.getElementById("main"), document.getElementById("main-box"), PP.mode || "ok");
+  if (PP.mode === "slate") { const box = document.getElementById("main-box"); box.__editor = {apply() {}, children: [{type: "line", children: [{text: ""}]}]}; box["__reactFiber$harness"] = {memoizedProps: {editor: box.__editor}, return: null}; }
+  if (PP.mode === "replace") document.getElementById("main-box").innerHTML = "<div>An earlier, much longer draft that was selected and gets replaced</div>";
+  window.DiscordNative = {clipboard: {copy: text => window.__clip.push(text)}};
+  window.BdApi = {
+    Data: {
+      load: (p, k) => store[p] && store[p][k] !== undefined ? JSON.parse(JSON.stringify(store[p][k])) : undefined,
+      save: (p, k, v) => { (store[p] = store[p] || {})[k] = JSON.parse(JSON.stringify(v)); window.__saves = (window.__saves || 0) + 1; },
+    },
+    DOM: {
+      addStyle: (id, css) => { let s = document.getElementById("bd-style-" + id); if (!s) { s = document.createElement("style"); s.id = "bd-style-" + id; document.head.appendChild(s); } s.textContent = css; },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {showToast: (text, o) => window.__toasts.push(text)},
+  };
+  // Stand-ins for what else listens to keys: ChannelPanes' window capture listeners (registered before PromptPad),
+  // PinnedChannels' document capture Esc handler, Discord's shortcuts and its "type anywhere" (document bubble).
+  window.addEventListener("keydown", e => window.__rec.winEarly.push(e.key), true);
+  document.addEventListener("keydown", e => window.__rec.docCapture.push(e.key), true);
+  document.addEventListener("keydown", e => {
+    window.__rec.docBubble.push(e.key);
+    const t = e.target, editable = t && (t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName));
+    if (!editable && e.key.length === 1 && !e.metaKey && !e.ctrlKey) { window.__rec.typeAnywhere++; document.getElementById("main-box").focus(); }
+  });
+  document.addEventListener("paste", () => window.__rec.paste++);
+  document.addEventListener("dragover", () => window.__rec.dragDoc++);
+  window.loadPlugin = src => { const mod = {exports: {}}; new Function("module", "exports", "require", src + "\n;module.exports.__test = {cleanData, pageTitle, countText, landed};")(mod, mod.exports, () => { throw new Error("no require"); }); return mod.exports; };
+  window.startPlugin = () => { const P = window.loadPlugin(PP.src); window.plugin = new P(); window.plugin.start(); window.helpers = P.__test; return window.plugin; };
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (PP.cursor) { const cur = document.getElementById("cursor"); document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true); }
+  if (PP.boot !== false) window.startPlugin();
+</script>
+</body></html>

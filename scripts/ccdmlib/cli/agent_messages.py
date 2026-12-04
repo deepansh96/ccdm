@@ -1,20 +1,27 @@
-"""`ccdm agent-messages allow|revoke|list|log`: manage Agent Message Grants and inspect history."""
+"""`ccdm agent-messages allow|accept|revoke|list|log`: manage Agent Message Grants and Accepts and inspect history."""
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime
-import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..platform.paths import state_root
-from .list import REGISTRY, _read_registry, fail
+from ._registry import (
+    CommandError,
+    NoChange,
+    PEER_LABEL_RE,
+    is_valid_peer_label,
+    locked_update,
+    read_registry_json,
+)
+from .list import fail
 
-_REGISTRY_UPDATE_SCRIPT = Path(__file__).resolve().parents[2] / "registry-update.py"
 _LEDGER_FILENAME = "agent-messages.jsonl"
 _LEDGER_VERSION = 1
 _DEFAULT_LOG_LIMIT = 50
@@ -29,47 +36,16 @@ _KNOWN_RECORD_TYPES = frozenset((
     "expired",
     "failed",
     "mark",
+    "peer_post_part",
+    "peer_expiry",
+    "peer_mark",
 ))
 _VALID_OPS = frozenset(("agent_request", "agent_reply"))
 _VALID_POST_KINDS = frozenset(("request", "reply"))
 _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
-
-
-class _CommandError(Exception):
-    """A validation or registry problem reported as `ccdm: …` with exit 1."""
-
-
-class _NoChange(Exception):
-    """Sentinel raised inside a locked updater when nothing in registry.json changed."""
-
-
-def _load_registry_update() -> Any:
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("ccdm_registry_update", str(_REGISTRY_UPDATE_SCRIPT))
-    if spec is None or spec.loader is None:
-        fail(f"could not load {_REGISTRY_UPDATE_SCRIPT}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _locked_update(updater: Callable[[Dict[str, Any]], None]) -> bool:
-    """Run `updater(registry)` under the shared registry lock; False if `_NoChange`."""
-    registry_update = _load_registry_update()
-    try:
-        registry_update.update_registry(str(REGISTRY), updater)
-    except _NoChange:
-        return False
-    except _CommandError as error:
-        fail(str(error))
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except (TimeoutError, OSError) as error:
-        fail(str(error))
-    return True
+_VALID_PEER_MARK_DIRECTIONS = frozenset(("placed", "received"))
+_BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
 
 
 def _targets_list(project: str, entry: Dict[str, Any]) -> List[str]:
@@ -77,7 +53,16 @@ def _targets_list(project: str, entry: Dict[str, Any]) -> List[str]:
     if raw is None:
         return []
     if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() != "" for item in raw):
-        raise _CommandError(f"project {project}: agent_message_targets must be a list of non-empty strings")
+        raise CommandError(f"project {project}: agent_message_targets must be a list of non-empty strings")
+    return list(raw)
+
+
+def _accepts_list(project: str, entry: Dict[str, Any]) -> List[str]:
+    raw = entry.get("agent_message_accepts")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() != "" for item in raw):
+        raise CommandError(f"project {project}: agent_message_accepts must be a list of non-empty strings")
     return list(raw)
 
 
@@ -90,33 +75,98 @@ def _guest_count(entry: Dict[str, Any]) -> int:
     return len(guests) if isinstance(guests, list) else 0
 
 
+def _parse_peer_pair(value: Any) -> Optional[Tuple[str, str]]:
+    if not isinstance(value, str):
+        return None
+    colon = value.find(":")
+    if colon <= 0 or colon != value.rfind(":"):
+        return None
+    label = value[:colon]
+    project = value[colon + 1 :]
+    if not PEER_LABEL_RE.fullmatch(label):
+        return None
+    if not project or project == "root" or _BAD_PEER_PROJECT_RE.search(project):
+        return None
+    return label, project
+
+
+def _own_label(registry: Dict[str, Any]) -> Optional[str]:
+    machine = registry.get("machine")
+    if isinstance(machine, dict):
+        label = machine.get("label")
+        if is_valid_peer_label(label):
+            return label
+    return None
+
+
+def _check_own_label_for_peer(registry: Dict[str, Any], *, require_label: bool = False) -> Optional[str]:
+    if "machine" not in registry:
+        if require_label:
+            raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+        return None
+    machine = registry["machine"]
+    if not isinstance(machine, dict):
+        raise CommandError("machine must be an object")
+    label = machine.get("label")
+    if is_valid_peer_label(label):
+        return label
+    if label is not None and (not isinstance(label, str) or label.strip() != ""):
+        raise CommandError(
+            f"machine.label {label!r} is not a valid peer label; "
+            "run `scripts/ccdm peer label <label>` first"
+        )
+    raise CommandError("machine label is not set; run `scripts/ccdm peer label <label>` first")
+
+
+def _validate_peer_pair(registry: Dict[str, Any], raw: str, *, for_accept: bool = False) -> Tuple[str, str]:
+    pair = _parse_peer_pair(raw)
+    if pair is None:
+        raise CommandError(f"malformed peer project {raw!r}: expected <label>:<project>")
+    label, project = pair
+    own = _check_own_label_for_peer(registry, require_label=for_accept)
+    if own is not None and label == own:
+        hint = "local projects do not use accept" if for_accept else "omit the label for a local project"
+        raise CommandError(f"peer label {label!r} is this machine's own label; {hint}")
+    peers = registry.get("peers")
+    if not isinstance(peers, dict) or label not in peers:
+        raise CommandError(f"unknown peer: {label}")
+    return label, project
+
+
 def _allow(args: argparse.Namespace) -> int:
     source = args.source
     target = args.target
     guest_count = 0
+    peer_label: Optional[str] = None
+    peer_project: Optional[str] = None
+    machine_label: Optional[str] = None
 
     def apply(registry: Dict[str, Any]) -> None:
-        nonlocal guest_count
+        nonlocal guest_count, peer_label, peer_project, machine_label
         projects = registry.get("projects")
         if not isinstance(projects, dict):
-            raise _CommandError("registry.json has no projects object")
+            raise CommandError("registry.json has no projects object")
         from_entry = projects.get(source)
         if not isinstance(from_entry, dict):
-            raise _CommandError(f"unknown project: {source}")
+            raise CommandError(f"unknown project: {source}")
         if _is_remote(from_entry):
-            raise _CommandError(f"remote project cannot send Agent Requests: {source}")
-        to_entry = projects.get(target)
-        if not isinstance(to_entry, dict):
-            raise _CommandError(f"unknown project: {target}")
-        if _is_remote(to_entry):
-            raise _CommandError(f"remote project cannot receive Agent Requests: {target}")
+            raise CommandError(f"remote project cannot send Agent Requests: {source}")
+        if ":" in target:
+            peer_label, peer_project = _validate_peer_pair(registry, target)
+            machine_label = _own_label(registry)
+        else:
+            to_entry = projects.get(target)
+            if not isinstance(to_entry, dict):
+                raise CommandError(f"unknown project: {target}")
+            if _is_remote(to_entry):
+                raise CommandError(f"remote project cannot receive Agent Requests: {target}")
         guest_count = _guest_count(from_entry)
         targets = _targets_list(source, from_entry)
         if target in targets:
-            raise _NoChange()
+            raise NoChange()
         from_entry["agent_message_targets"] = [*targets, target]
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply)
     if guest_count > 0:
         noun = "guest" if guest_count == 1 else "guests"
         print(
@@ -128,30 +178,99 @@ def _allow(args: argparse.Namespace) -> int:
         print(f"Allowed Agent Requests: {source} -> {target}")
     else:
         print(f"Already allowed: {source} -> {target}")
+    if peer_label is not None and peer_project is not None:
+        if machine_label:
+            print(
+                f"Reminder: peer {peer_label} must also accept with "
+                f"`scripts/ccdm agent-messages accept {machine_label}:{source} {peer_project}`."
+            )
+        else:
+            print(f"Reminder: peer {peer_label} must also accept requests from {source} to {peer_project}.")
+    return 0
+
+
+def _accept(args: argparse.Namespace) -> int:
+    source = args.source
+    target = args.target
+    peer_label: Optional[str] = None
+
+    def apply(registry: Dict[str, Any]) -> None:
+        nonlocal peer_label
+        projects = registry.get("projects")
+        if not isinstance(projects, dict):
+            raise CommandError("registry.json has no projects object")
+        to_entry = projects.get(target)
+        if not isinstance(to_entry, dict):
+            raise CommandError(f"unknown project: {target}")
+        if _is_remote(to_entry):
+            raise CommandError(f"remote project cannot receive Agent Requests: {target}")
+        peer_label, _ = _validate_peer_pair(registry, source, for_accept=True)
+        accepts = _accepts_list(target, to_entry)
+        if source in accepts:
+            raise NoChange()
+        to_entry["agent_message_accepts"] = [*accepts, source]
+
+    changed = locked_update(apply)
+    if changed:
+        print(f"Accepted Agent Requests: {source} => {target}")
+    else:
+        print(f"Already accepted: {source} => {target}")
+    print(
+        f"Note: this machine cannot see peer {peer_label}'s guests; "
+        f"guests in {source} may be able to trigger Agent Requests to {target}."
+    )
     return 0
 
 
 def _revoke(args: argparse.Namespace) -> int:
     source = args.source
     target = args.target
+    source_labelled = ":" in source
+    target_labelled = ":" in target
+    if source_labelled and target_labelled:
+        fail("cannot specify a peer label on both sides of revoke")
 
-    def apply(registry: Dict[str, Any]) -> None:
+    if source_labelled:
+        def apply_accept(registry: Dict[str, Any]) -> None:
+            projects = registry.get("projects")
+            if not isinstance(projects, dict):
+                raise CommandError("registry.json has no projects object")
+            to_entry = projects.get(target)
+            if not isinstance(to_entry, dict):
+                raise CommandError(f"unknown project: {target}")
+            accepts = _accepts_list(target, to_entry)
+            remaining = [item for item in accepts if item != source]
+            if len(remaining) == len(accepts):
+                raise NoChange()
+            if remaining:
+                to_entry["agent_message_accepts"] = remaining
+            else:
+                to_entry.pop("agent_message_accepts", None)
+
+        changed = locked_update(apply_accept)
+        if changed:
+            print(f"Revoked Agent Message Accept: {source} => {target}")
+        else:
+            print(f"Nothing to remove: {source} => {target} (accept) was not accepted.")
+        return 0
+
+    def apply_grant(registry: Dict[str, Any]) -> None:
         projects = registry.get("projects")
         if not isinstance(projects, dict):
-            raise _CommandError("registry.json has no projects object")
+            raise CommandError("registry.json has no projects object")
         from_entry = projects.get(source)
         if not isinstance(from_entry, dict):
-            raise _CommandError(f"unknown project: {source}")
+            raise CommandError(f"unknown project: {source}")
         targets = _targets_list(source, from_entry)
         remaining = [item for item in targets if item != target]
         if len(remaining) == len(targets):
-            raise _NoChange()
+            raise NoChange()
         if remaining:
             from_entry["agent_message_targets"] = remaining
         else:
             from_entry.pop("agent_message_targets", None)
 
-    changed = _locked_update(apply)
+    changed = locked_update(apply_grant)
     if changed:
         print(f"Revoked Agent Requests: {source} -> {target}")
     else:
@@ -159,23 +278,27 @@ def _revoke(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_projects() -> Dict[str, Any]:
-    try:
-        data = json.loads(_read_registry())
-    except FileNotFoundError:
-        fail(f"registry.json not found at {REGISTRY}")
-    except ValueError as error:
-        fail(f"registry.json is invalid JSON: {error}")
-    except OSError as error:
-        fail(str(error))
+def _read_registry_data() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    data = read_registry_json()
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         fail("registry.json has no projects object")
-    return projects
+    return data, projects
+
+
+def _is_stale_peer_pair(raw: str, recorded_peers: Set[str], own_label: Optional[str]) -> bool:
+    pair = _parse_peer_pair(raw)
+    if pair is None:
+        return True
+    label, _ = pair
+    return label not in recorded_peers or (own_label is not None and label == own_label)
 
 
 def _list(args: argparse.Namespace) -> int:
-    projects = _read_projects()
+    data, projects = _read_registry_data()
+    raw_peers = data.get("peers")
+    recorded_peers = set(raw_peers.keys()) if isinstance(raw_peers, dict) else set()
+    own = _own_label(data)
     only: Optional[str] = args.project
     rows: List[Dict[str, Any]] = []
     for source, entry in projects.items():
@@ -183,19 +306,39 @@ def _list(args: argparse.Namespace) -> int:
             continue
         try:
             targets = _targets_list(source, entry)
-        except _CommandError as error:
+        except CommandError as error:
             fail(str(error))
         for target in dict.fromkeys(targets):
             if only is not None and source != only and target != only:
                 continue
-            rows.append({"from": source, "to": target, "stale": target not in projects})
+            if ":" in target:
+                stale = _is_stale_peer_pair(target, recorded_peers, own)
+            else:
+                stale = target not in projects
+            rows.append({"from": source, "to": target, "stale": stale})
+
+    for project_name, entry in projects.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            accepts = _accepts_list(project_name, entry)
+        except CommandError as error:
+            fail(str(error))
+        for peer_source in dict.fromkeys(accepts):
+            if only is not None and project_name != only and peer_source != only:
+                continue
+            stale = _is_stale_peer_pair(peer_source, recorded_peers, own)
+            rows.append({"from": peer_source, "to": project_name, "kind": "accept", "stale": stale})
 
     if args.as_json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     for row in rows:
         suffix = " (stale)" if row["stale"] else ""
-        print(f"{row['from']} -> {row['to']}{suffix}")
+        if row.get("kind") == "accept":
+            print(f"{row['from']} => {row['to']} (accept){suffix}")
+        else:
+            print(f"{row['from']} -> {row['to']}{suffix}")
     return 0
 
 
@@ -207,6 +350,10 @@ def _ledger_path() -> Path:
 
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ""
+
+
+def _is_non_empty_str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(_is_non_empty_str(item) for item in value)
 
 
 def _is_valid_iso(value: Any) -> bool:
@@ -229,6 +376,18 @@ def _is_valid_conversation(value: Any) -> bool:
     )
 
 
+def _is_valid_peer_conversation(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and _is_non_empty_str(value.get("project"))
+        and _is_non_empty_str(value.get("machine"))
+    )
+
+
+def _is_valid_any_conversation(value: Any) -> bool:
+    return _is_valid_conversation(value) or _is_valid_peer_conversation(value)
+
+
 def _validate_ledger_record(record: Any) -> Optional[str]:
     if not isinstance(record, dict):
         return "record must be a JSON object"
@@ -246,9 +405,11 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
     if rec_type == "request":
         if not _is_non_empty_str(record.get("request_id")):
             return "request missing request_id"
-        if not _is_valid_conversation(record.get("from")) or not _is_valid_conversation(record.get("to")):
+        if not _is_valid_any_conversation(record.get("from")) or not _is_valid_any_conversation(record.get("to")):
             return "request missing conversation"
-        if not _is_non_empty_str(record.get("from_launch")) or not _is_non_empty_str(record.get("to_launch")):
+        if not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch")):
+            return "request missing launch"
+        if not record["to"].get("machine") and not _is_non_empty_str(record.get("to_launch")):
             return "request missing launch"
         if not isinstance(record.get("text"), str):
             return "request missing text"
@@ -259,18 +420,26 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "request invalid expires_at"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "request missing idempotency_key"
+        if "peer_extra_part1_ids" in record and not _is_non_empty_str_list(record["peer_extra_part1_ids"]):
+            return "request invalid peer_extra_part1_ids"
         return None
     if rec_type == "refusal":
         if not _is_non_empty_str(record.get("refusal_id")):
             return "refusal missing refusal_id"
         if record.get("op") not in _VALID_OPS:
             return "refusal invalid op"
-        if not _is_valid_conversation(record.get("from")):
+        if not _is_valid_any_conversation(record.get("from")):
             return "refusal missing from"
         if not _is_non_empty_str(record.get("code")) or not isinstance(record.get("message"), str):
             return "refusal missing code or message"
-        if not _is_non_empty_str(record.get("from_launch")) or not _is_non_empty_str(record.get("idempotency_key")):
+        if not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch")):
             return "refusal missing key"
+        if not _is_non_empty_str(record.get("idempotency_key")):
+            return "refusal missing key"
+        if "peer_extra_part1_ids" in record and not _is_non_empty_str_list(record["peer_extra_part1_ids"]):
+            return "refusal invalid peer_extra_part1_ids"
+        if "peer_part_message_ids" in record and not _is_non_empty_str_list(record["peer_part_message_ids"]):
+            return "refusal invalid peer_part_message_ids"
         return None
     if rec_type == "post":
         if not _is_non_empty_str(record.get("request_id")):
@@ -318,18 +487,30 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
     if rec_type == "reply":
         if not _is_non_empty_str(record.get("request_id")):
             return "reply missing request_id"
-        if not _is_valid_conversation(record.get("from")) or not _is_valid_conversation(record.get("to")):
+        if not _is_valid_any_conversation(record.get("from")) or not _is_valid_any_conversation(record.get("to")):
             return "reply missing conversation"
-        if not _is_non_empty_str(record.get("from_launch")) or not isinstance(record.get("text"), str):
+        if (not record["from"].get("machine") and not _is_non_empty_str(record.get("from_launch"))) or not isinstance(record.get("text"), str):
             return "reply missing body"
         if not _is_non_empty_str(record.get("idempotency_key")):
             return "reply missing idempotency_key"
-        if not isinstance(record.get("delivered_to_live_session"), bool):
+        delivered = record.get("delivered_to_live_session")
+        if record["to"].get("machine"):
+            if "delivered_to_live_session" not in record or (
+                delivered is not None and not isinstance(delivered, bool)
+            ):
+                return "reply missing delivered_to_live_session"
+        elif not isinstance(delivered, bool):
             return "reply missing delivered_to_live_session"
         return None
-    if rec_type in ("expired", "failed"):
+    if rec_type == "expired":
         if not _is_non_empty_str(record.get("request_id")):
-            return f"{rec_type} missing request_id"
+            return "expired missing request_id"
+        if "reason" in record and not _is_non_empty_str(record["reason"]):
+            return "expired invalid reason"
+        return None
+    if rec_type == "failed":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "failed missing request_id"
         return None
     if rec_type == "mark":
         if not _is_non_empty_str(record.get("request_id")):
@@ -338,6 +519,52 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "mark invalid side"
         if not _is_non_empty_str(record.get("emoji")):
             return "mark missing emoji"
+        return None
+    if rec_type == "peer_post_part":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_post_part missing request_id"
+        if record.get("kind") not in _VALID_POST_KINDS:
+            return "peer_post_part invalid kind"
+        if not _is_non_empty_str(record.get("channel_id")):
+            return "peer_post_part missing channel_id"
+        part_index = record.get("part_index")
+        if isinstance(part_index, bool) or not isinstance(part_index, int) or part_index < 0:
+            return "peer_post_part invalid part_index"
+        part_count = record.get("part_count")
+        if (
+            isinstance(part_count, bool)
+            or not isinstance(part_count, int)
+            or part_count < 1
+            or part_index >= part_count
+        ):
+            return "peer_post_part invalid part_count"
+        if not _is_non_empty_str(record.get("message_id")):
+            return "peer_post_part missing message_id"
+        discord_ts = record.get("discord_timestamp")
+        if discord_ts is not None and not _is_valid_iso(discord_ts):
+            return "peer_post_part invalid discord_timestamp"
+        return None
+    if rec_type == "peer_expiry":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_expiry missing request_id"
+        if not _is_valid_iso(record.get("expires_at")):
+            return "peer_expiry invalid expires_at"
+        if not _is_non_empty_str(record.get("part1_message_id")):
+            return "peer_expiry missing part1_message_id"
+        if not _is_valid_iso(record.get("part1_timestamp")):
+            return "peer_expiry invalid part1_timestamp"
+        return None
+    if rec_type == "peer_mark":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "peer_mark missing request_id"
+        if not _is_non_empty_str(record.get("channel_id")):
+            return "peer_mark missing channel_id"
+        if not _is_non_empty_str(record.get("message_id")):
+            return "peer_mark missing message_id"
+        if not _is_non_empty_str(record.get("emoji")):
+            return "peer_mark missing emoji"
+        if record.get("direction") not in _VALID_PEER_MARK_DIRECTIONS:
+            return "peer_mark invalid direction"
         return None
     return f"unknown record type: {rec_type}"
 
@@ -385,24 +612,45 @@ def _read_ledger_records(path: Path) -> Tuple[List[Dict[str, Any]], List[int]]:
 def _public_conversation(conv: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "project": conv["project"],
-        "provider": conv["provider"],
-        "conversation_id": conv["conversation_id"],
+        "provider": conv.get("provider"),
+        "conversation_id": conv.get("conversation_id"),
     }
+    if conv.get("machine"):
+        out["machine"] = conv["machine"]
     if conv.get("thread_id"):
         out["thread_id"] = conv["thread_id"]
         out["thread_name"] = conv.get("thread_name")
+    elif conv.get("thread"):
+        out["thread"] = conv["thread"]
     return out
+
+
+def _normalize_emoji(emoji: str) -> str:
+    return emoji.replace("\ufe0e", "").replace("\ufe0f", "")
 
 
 def _format_conversation(conv: Optional[Dict[str, Any]], fallback_target: Optional[str] = None) -> str:
     if conv is None:
         return fallback_target if fallback_target else "-"
+    if conv.get("machine"):
+        base = f"{conv['project']}-{conv['provider']}" if conv.get("provider") else str(conv["project"])
+        if conv.get("thread_id"):
+            thread_label = conv.get("thread_name") or conv["thread_id"]
+        else:
+            thread_label = conv.get("thread")
+        with_thread = f"{base} › {thread_label}" if thread_label else base
+        return f"{with_thread} @ {conv['machine']}"
     if conv.get("thread_id"):
         name = conv.get("thread_name")
         if name:
-            return f"{conv['project']}/{conv['thread_id']} ({name})"
-        return f"{conv['project']}/{conv['thread_id']}"
-    return str(conv["project"])
+            base = f"{conv['project']}/{conv['thread_id']} ({name})"
+        else:
+            base = f"{conv['project']}/{conv['thread_id']}"
+    elif conv.get("thread"):
+        base = f"{conv['project']}/{conv['thread']}"
+    else:
+        base = str(conv["project"])
+    return base
 
 
 def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -412,6 +660,7 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for record in records:
         rec_type = record["type"]
         if rec_type == "request":
+            is_outbound_peer = bool(record["to"].get("machine"))
             entry: Dict[str, Any] = {
                 "kind": "exchange",
                 "request_id": record["request_id"],
@@ -422,20 +671,46 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "ended_at": None,
                 "depth": record["depth"],
                 "outcome": "open",
+                "peer_state": "not seen" if is_outbound_peer else None,
                 "_text": record["text"],
                 "_reply": None,
                 "_reason": None,
             }
             exchanges[record["request_id"]] = entry
             entries.append(entry)
+        elif rec_type == "peer_expiry":
+            exchange = exchanges.get(record["request_id"])
+            if exchange is not None:
+                exchange["expires_at"] = record["expires_at"]
+        elif rec_type == "peer_mark":
+            if record.get("direction") == "received":
+                exchange = exchanges.get(record["request_id"])
+                if exchange is not None and exchange["to"].get("machine"):
+                    code = record.get("code")
+                    if isinstance(code, str) and code:
+                        exchange["peer_state"] = code
+                    elif _normalize_emoji(record["emoji"]) == "📥":
+                        if exchange.get("peer_state") == "not seen":
+                            exchange["peer_state"] = "received"
         elif rec_type == "reply":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
                 exchange["outcome"] = "replied"
                 exchange["ended_at"] = record["at"]
+                reply_from = _public_conversation(record["from"])
+                if exchange["to"].get("machine") and reply_from.get("machine") == exchange["to"].get("machine"):
+                    if reply_from.get("provider"):
+                        exchange["to"]["provider"] = reply_from["provider"]
+                    if reply_from.get("conversation_id"):
+                        exchange["to"]["conversation_id"] = reply_from["conversation_id"]
+                    if reply_from.get("thread_id"):
+                        exchange["to"]["thread_id"] = reply_from["thread_id"]
+                        exchange["to"]["thread_name"] = reply_from.get("thread_name")
+                if exchange.get("peer_state") == "not seen":
+                    exchange["peer_state"] = "received"
                 exchange["_reply"] = {
                     "at": record["at"],
-                    "from": _public_conversation(record["from"]),
+                    "from": reply_from,
                     "to": _public_conversation(record["to"]),
                     "delivered_to_live_session": record["delivered_to_live_session"],
                     "_text": record["text"],
@@ -445,6 +720,8 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if exchange is not None:
                 exchange["outcome"] = "expired"
                 exchange["ended_at"] = record["at"]
+                if isinstance(record.get("reason"), str) and record["reason"]:
+                    exchange["_reason"] = record["reason"]
         elif rec_type == "failed":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
@@ -452,6 +729,9 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 exchange["ended_at"] = record["at"]
                 if isinstance(record.get("reason"), str) and record["reason"]:
                     exchange["_reason"] = record["reason"]
+                code = record.get("code")
+                if exchange["to"].get("machine") and isinstance(code, str) and code:
+                    exchange["peer_state"] = code
         elif rec_type == "refusal":
             to_raw = record.get("to")
             refusal_entry: Dict[str, Any] = {
@@ -460,7 +740,7 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "request_id": record.get("request_id"),
                 "op": record["op"],
                 "from": _public_conversation(record["from"]),
-                "to": _public_conversation(to_raw) if _is_valid_conversation(to_raw) else None,
+                "to": _public_conversation(to_raw) if _is_valid_any_conversation(to_raw) else None,
                 "target": record.get("target"),
                 "at": record["at"],
                 "outcome": "refused",
@@ -501,6 +781,8 @@ def _serialize_log_entry(entry: Dict[str, Any], include_text: bool) -> Dict[str,
         "depth": entry["depth"],
         "outcome": entry["outcome"],
     }
+    if entry.get("peer_state") is not None:
+        out["peer_state"] = entry["peer_state"]
     if include_text:
         out["text"] = entry["_text"]
     if entry["_reply"] is not None:
@@ -538,6 +820,8 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
 
     route = f"{_format_conversation(entry['from'])} -> {_format_conversation(entry['to'])}"
     parts = [entry["opened_at"], entry["request_id"], route, entry["outcome"]]
+    if entry.get("peer_state") is not None:
+        parts.append(f"peer_state={entry['peer_state']}")
     if entry["outcome"] == "replied" and entry["ended_at"]:
         parts.append(f"replied_at={entry['ended_at']}")
     elif entry["outcome"] in ("expired", "failed") and entry["ended_at"]:
@@ -554,9 +838,18 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
     return lines
 
 
+def _source_project(entry: Dict[str, Any]) -> str:
+    from_conv = entry["from"]
+    if from_conv.get("machine"):
+        return f"{from_conv['machine']}:{from_conv['project']}"
+    return str(from_conv["project"])
+
+
 def _target_project(entry: Dict[str, Any]) -> Optional[str]:
     to_conv = entry.get("to")
     if isinstance(to_conv, dict):
+        if to_conv.get("machine"):
+            return f"{to_conv['machine']}:{to_conv['project']}"
         return str(to_conv["project"])
     raw_target = entry.get("target")
     if isinstance(raw_target, str) and raw_target and not raw_target.startswith(("http://", "https://")):
@@ -565,7 +858,7 @@ def _target_project(entry: Dict[str, Any]) -> Optional[str]:
 
 
 def _matches_project(entry: Dict[str, Any], project: str) -> bool:
-    return entry["from"]["project"] == project or _target_project(entry) == project
+    return _source_project(entry) == project or _target_project(entry) == project
 
 
 def _filter_log_entries(
@@ -626,20 +919,27 @@ def _log(args: argparse.Namespace) -> int:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("agent-messages", help="Manage Agent Message Grants and inspect history.")
+    parser = subparsers.add_parser(
+        "agent-messages",
+        help="Manage Agent Message Grants and Accepts and inspect history.",
+    )
     verbs = parser.add_subparsers(
         title="commands", metavar="<command>", dest="agent_messages_command", required=True
     )
     allow = verbs.add_parser("allow", help="Grant one project permission to send Agent Requests to another.")
     allow.add_argument("source", metavar="<from>", help="Sending project name.")
-    allow.add_argument("target", metavar="<to>", help="Receiving project name.")
+    allow.add_argument("target", metavar="<to>", help="Receiving project name or <label>:<project>.")
     allow.set_defaults(func=_allow)
-    revoke = verbs.add_parser("revoke", help="Revoke one project's permission to send Agent Requests to another.")
-    revoke.add_argument("source", metavar="<from>", help="Sending project name.")
-    revoke.add_argument("target", metavar="<to>", help="Receiving project name.")
+    accept = verbs.add_parser("accept", help="Accept Agent Requests from a Peer Machine project into a local project.")
+    accept.add_argument("source", metavar="<label>:<project>", help="Sending peer project (<label>:<project>).")
+    accept.add_argument("target", metavar="<local_project>", help="Receiving local project name.")
+    accept.set_defaults(func=_accept)
+    revoke = verbs.add_parser("revoke", help="Revoke a local or peer Agent Message Grant or Accept.")
+    revoke.add_argument("source", metavar="<from>", help="Sending project name or <label>:<project>.")
+    revoke.add_argument("target", metavar="<to>", help="Receiving project name or <label>:<project>.")
     revoke.set_defaults(func=_revoke)
-    listing = verbs.add_parser("list", help="List Agent Message Grants.")
-    listing.add_argument("project", nargs="?", help="Filter grants involving one project.")
+    listing = verbs.add_parser("list", help="List Agent Message Grants and Accepts.")
+    listing.add_argument("project", nargs="?", help="Filter grants and accepts involving one project.")
     listing.add_argument("--json", dest="as_json", action="store_true", help="Print a JSON array.")
     listing.set_defaults(func=_list)
     log_parser = verbs.add_parser("log", help="Print Agent Message exchange history from the Router ledger.")

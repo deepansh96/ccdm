@@ -1,5 +1,5 @@
 {
-  "budget": 146,
+  "budget": 150,
   "skips": [
     {
       "file": "codex-start.test.js",
@@ -63,6 +63,13 @@
       "tag": "posix",
       "category": "darwin-only",
       "reason": "installs through launchd and a zsh script; Windows installers have their own suites"
+    },
+    {
+      "file": "root-watchdog-launchagent.test.js",
+      "test": "*",
+      "tag": "posix",
+      "category": "darwin-only",
+      "reason": "installs through launchd and a shell script; root-watchdog CLI itself runs on Windows in root-watchdog.test.js"
     },
     {
       "file": "thread-supervisor-launchagent.test.js",

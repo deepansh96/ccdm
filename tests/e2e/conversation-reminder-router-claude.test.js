@@ -9,9 +9,15 @@ import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  createPeerWorkspace,
   createRouterWorkspace,
+  rawRouterSocket,
   routerEnv,
   routerWithWebhooks,
+  runRouterCli,
+  startRouter,
+  waitFor,
+  writeProjectKey,
 } from "./support/router.js";
 import { readState, updateState, writeState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
@@ -664,6 +670,485 @@ test("owner input joining a Claude agent-started turn restores reminder arming (
   assert.deepEqual(
     reminders(readState(workspace.stateDir)).filter((m) => m.channelId === "beta-channel"),
     [],
+  );
+
+  await service(context, "disable");
+  const stopped = await running;
+  assert.equal(stopped.exitCode, 0, stopped.stderr || stopped.stdout);
+});
+
+const PEER_CHANNEL_ID = "peer-channel-claude-rem";
+const MAC_TOKEN = "mac-claude-rem-token";
+const WIN_TOKEN = "win-claude-rem-token";
+const MAC_BOT_ID = "111222333444555611";
+const WIN_BOT_ID = "999888777666555411";
+
+function peerClaudeReminderWorkspace() {
+  const workspaceA = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { win: { bot_user_id: WIN_BOT_ID } },
+    projects: {
+      demo: {
+        channel_id: "demo-channel", type: "claude", transport: "router", screen_name: "demo_claude",
+        guest_user_ids: ["guest-id"],
+        assignment_generation: "gen-demo", session_id: null, pid: null,
+        agent_message_targets: ["win:beta-win", "win:unaccepted-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: MAC_TOKEN, botUser: { id: MAC_BOT_ID, username: "mac-bot" } });
+  const regAFile = path.join(workspaceA.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspaceA.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+
+  const workspaceB = createPeerWorkspace(workspaceA, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: PEER_CHANNEL_ID,
+    peers: { mac: { bot_user_id: MAC_BOT_ID } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel", type: "codex", transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+      "unaccepted-win": {
+        channel_id: "unaccepted-win-channel", type: "codex", transport: "router",
+        agent_message_targets: [],
+        agent_message_accepts: [],
+      },
+    },
+  }, { token: WIN_TOKEN, botUser: { id: WIN_BOT_ID, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  for (const project of Object.values(regB.projects)) project.path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  const clockFile = path.join(workspaceA.tmpDir, "reminder-clock");
+  const stateDir = path.join(workspaceA.homeDir, ".local", "state", "ccdm", "conversation-reminders");
+  return {
+    workspace: workspaceA,
+    workspaceB,
+    stateDir,
+    setClock: (value) => fs.writeFileSync(clockFile, value),
+    env: { CCDM_REMINDER_NODE: process.execPath, CCDM_REMINDER_CLOCK_FILE: clockFile },
+  };
+}
+
+async function connectPeerScriptedClient(workspace, project, key) {
+  writeProjectKey(workspace, project, key);
+  const socket = await rawRouterSocket(workspace);
+  socket.send({ type: "hello", v: 1, role: "project", project, key, capabilities: ["agent_messages"] });
+  const hello = await waitFor(
+    () => socket.frames.find((frame) => frame.type === "hello_ok" || frame.type === "hello_error"),
+    () => `peer client ${project} hello: ${JSON.stringify(socket.frames)}`,
+  );
+  assert.equal(hello.type, "hello_ok", JSON.stringify(hello));
+  let requests = 0;
+  return {
+    ...socket,
+    get events() { return socket.frames.filter((frame) => frame.type === "event"); },
+    async request(op, args = {}, timeoutMs = 10000) {
+      const id = `peer-req-${++requests}`;
+      socket.send({ type: "request", id, op, args });
+      return waitFor(
+        () => socket.frames.find((frame) => frame.type === "response" && frame.id === id),
+        () => `${op} response: ${JSON.stringify(socket.frames)}`,
+        timeoutMs,
+      );
+    },
+  };
+}
+
+test("cross-machine Agent Messages in a Claude channel isolate request, reply, failure notice, and expiry notice turns from Conversation Reminders, keep armed reminders recurring, restore receipts on owner join, and keep closed channels closed", async () => {
+  const context = peerClaudeReminderWorkspace();
+  const { workspace, workspaceB } = context;
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.history = { "demo-channel": [], [PEER_CHANNEL_ID]: [] };
+  });
+  for (const [ws, project] of [[workspace, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  const peerRouterEnv = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
+  };
+  await startRouter(workspace, { env: peerRouterEnv });
+  await startRouter(workspaceB, { env: peerRouterEnv });
+  await startProjectSession(context, "demo");
+  const betaWin = await connectPeerScriptedClient(workspaceB, "beta-win", "beta-win-key");
+
+  const now = Date.now();
+  const at = (offset) => new Date(now + offset).toISOString().replace(/\.\d{3}Z$/, "Z");
+  await service(context, "enable");
+  context.setClock(at(0));
+  const running = runScript(workspace, "scripts/conversation-reminder-service.py", {
+    args: ["run", "--project-root", workspace.repoDir, "--state-dir", context.stateDir],
+    env: routerEnv(workspace, context.env), timeoutMs: 120000,
+  });
+  await waitForStatus(context, (current) => current.conversations.demo?.reconciliation_status === "ready");
+
+  // 1. Peer request-started turn: seed older owner interaction so demo stays open-paused,
+  // then receive a peer Agent Request from win:beta-win and call reply (input-needed) + send_agent_reply.
+  injectDiscordMessage(workspace, { id: "demo-owner-old", channelId: "demo-channel", author: owner, content: "stand by" });
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "demo-owner-old");
+  await waitForState(workspace, (state) => (state.fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length >= 1, 15000);
+  const demoBefore = (await service(context, "status")).conversations.demo;
+  assert.equal(demoBefore.state, "open-paused");
+
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenAgentKind: "request",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo posting during peer request turn",
+            conversation_interaction_id: "demo-owner-old",
+            conversation_disposition: "input-needed",
+          },
+        },
+        {
+          whenAgentKind: "request",
+          name: "send_agent_reply",
+          arguments: { request_id: "{{request_id}}", text: "Mac demo peer answer" },
+        },
+      ],
+    };
+  });
+
+  const peerReq1 = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Check status from win",
+    idempotency_key: "claude-peer-rem-req-1",
+  });
+  assert.equal(peerReq1.ok, true, JSON.stringify(peerReq1));
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReq1.result.request_id),
+    () => `beta-win peer reply: ${JSON.stringify(betaWin.events)}`,
+    20000,
+  );
+  await waitForState(workspace, (state) => (state.fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length >= 2, 15000);
+
+  const afterPeerReq = await service(context, "status");
+  assert.deepEqual(
+    [afterPeerReq.conversations.demo.state, afterPeerReq.conversations.demo.revision,
+      afterPeerReq.conversations.demo.response_message_id, afterPeerReq.conversations.demo.due_at],
+    ["open-paused", demoBefore.revision, null, null],
+  );
+  const eventsAfterPeerReq = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterPeerReq.filter((e) => e.event_type === "response_delivered" || e.event_type === "turn_completed"),
+    [],
+  );
+
+  // 2. Armed reminder keeps recurring through a cross-machine exchange + peer reply-started turn.
+  const stopsBeforeExchange = (readState(workspace.stateDir).fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length;
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenSender: "owner",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo answered owner before peer send",
+            conversation_interaction_id: "{{message_id}}",
+            conversation_disposition: "progress",
+          },
+        },
+        {
+          whenSender: "owner",
+          name: "send_agent_request",
+          arguments: { target: "win:beta-win", text: "Need win build status" },
+        },
+        {
+          whenAgentKind: "reply",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo posting during peer reply turn",
+            conversation_interaction_id: "demo-owner-1",
+            conversation_disposition: "progress",
+          },
+        },
+      ],
+    };
+  });
+
+  injectDiscordMessage(workspace, { id: "demo-owner-1", channelId: "demo-channel", author: owner, content: "ask win" });
+  const winGotReq = await waitFor(
+    () => betaWin.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.text === "Need win build status"),
+    () => `beta-win request: ${JSON.stringify(betaWin.events)}`,
+    20000,
+  );
+  await betaWin.request("agent_message_ack", { delivery_id: winGotReq.delivery_id });
+  const winReplied = await betaWin.request("agent_reply", {
+    request_id: winGotReq.request_id,
+    text: "Win build is green",
+    idempotency_key: "claude-peer-rem-reply-1",
+  });
+  assert.equal(winReplied.ok, true, JSON.stringify(winReplied));
+
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo posting during peer reply turn"),
+  20000);
+  await waitForState(workspace, (state) =>
+    (state.fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length >= stopsBeforeExchange + 2, 15000);
+
+  const demoOwnerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Demo answered owner before peer send",
+  );
+  assert.ok(demoOwnerReply);
+  const afterPeerReply = await waitForStatus(context, (current) => current.conversations.demo.state === "awaiting-owner");
+  assert.equal(afterPeerReply.conversations.demo.response_message_id, demoOwnerReply.id);
+  const eventsAfterPeerReply = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterPeerReply.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [demoOwnerReply.id],
+  );
+  assert.deepEqual(
+    eventsAfterPeerReply.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
+    [[demoOwnerReply.id]],
+  );
+
+  // Armed reminder fires at +61m and recurs at +182m across the cross-machine exchange.
+  context.setClock(at(61 * 60000));
+  const firstRem = await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 1);
+  const firstEyeId = firstRem.conversations.demo.reminder_message_id;
+  assert.ok(firstEyeId);
+  context.setClock(at((61 + 121) * 60000));
+  const secondRem = await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 2);
+  assert.notEqual(secondRem.conversations.demo.reminder_message_id, firstEyeId);
+  await waitForState(workspace, (state) => (state.fixtures.discord.deletes ?? []).some((row) => row.messageId === firstEyeId), 15000);
+
+  // 3. Peer failure notice-started turn (not_accepted from win) sends no receipt or turn_completed.
+  const stopsBeforeFail = (readState(workspace.stateDir).fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length;
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenSender: "owner",
+          name: "send_agent_request",
+          arguments: { target: "win:unaccepted-win", text: "Unaccepted peer check" },
+        },
+        {
+          whenAgentKind: "notice",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo posting during peer failure notice turn",
+            conversation_interaction_id: "demo-owner-2",
+            conversation_disposition: "progress",
+          },
+        },
+      ],
+    };
+  });
+  injectDiscordMessage(workspace, { id: "demo-owner-2", channelId: "demo-channel", author: owner, content: "ping unaccepted win" });
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo posting during peer failure notice turn"),
+  20000);
+  await waitForState(workspace, (state) =>
+    (state.fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length >= stopsBeforeFail + 2, 15000);
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "demo-owner-2");
+  const afterFailNotice = await service(context, "status");
+  assert.deepEqual(
+    [afterFailNotice.conversations.demo.state, afterFailNotice.conversations.demo.response_message_id, afterFailNotice.conversations.demo.due_at],
+    ["open-paused", demoOwnerReply.id, null],
+  );
+  const eventsAfterFail = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterFail.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [demoOwnerReply.id],
+  );
+  assert.deepEqual(
+    eventsAfterFail.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
+    [[demoOwnerReply.id]],
+  );
+
+  // 4. Peer expiry notice-started turn (unanswered peer request expires) sends no receipt or turn_completed.
+  const stopsBeforeExpiry = (readState(workspace.stateDir).fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length;
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenSender: "owner",
+          name: "send_agent_request",
+          arguments: { target: "win:beta-win", text: "Expiring peer check", timeout_minutes: 1 },
+        },
+        {
+          whenAgentKind: "notice",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo posting during peer expiry notice turn",
+            conversation_interaction_id: "demo-owner-3",
+            conversation_disposition: "progress",
+          },
+        },
+      ],
+    };
+  });
+  injectDiscordMessage(workspace, { id: "demo-owner-3", channelId: "demo-channel", author: owner, content: "send expiring peer check" });
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo posting during peer expiry notice turn"),
+  20000);
+  await waitForState(workspace, (state) =>
+    (state.fixtures.claude.hookRuns ?? []).filter((r) => r.event === "Stop").length >= stopsBeforeExpiry + 2, 15000);
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "demo-owner-3");
+  const afterExpNotice = await service(context, "status");
+  assert.deepEqual(
+    [afterExpNotice.conversations.demo.state, afterExpNotice.conversations.demo.response_message_id, afterExpNotice.conversations.demo.due_at],
+    ["open-paused", demoOwnerReply.id, null],
+  );
+  const eventsAfterExp = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterExp.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [demoOwnerReply.id],
+  );
+  assert.deepEqual(
+    eventsAfterExp.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
+    [[demoOwnerReply.id]],
+  );
+
+  // 5. Owner input joining a peer agent-started turn restores receipts (guest does not).
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.holdTurnsIn = ["demo-channel"];
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenAgentKind: "request",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo peer pre-join reply",
+            conversation_interaction_id: "demo-owner-3",
+            conversation_disposition: "progress",
+          },
+        },
+      ],
+    };
+    state.fixtures.claude.midTurnToolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenSender: "guest",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo peer reply after guest joined",
+            conversation_interaction_id: "demo-owner-3",
+            conversation_disposition: "progress",
+          },
+        },
+        {
+          whenSender: "owner",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo peer reply after owner joined",
+            conversation_interaction_id: "{{message_id}}",
+            conversation_disposition: "progress",
+          },
+        },
+      ],
+    };
+  });
+
+  const peerReqJoin = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Peer request held for owner join",
+    idempotency_key: "claude-peer-rem-join-1",
+  });
+  assert.equal(peerReqJoin.ok, true, JSON.stringify(peerReqJoin));
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo peer pre-join reply"),
+  20000);
+
+  injectDiscordMessage(workspace, { id: "demo-peer-guest-mid", channelId: "demo-channel", author: guest, content: "guest mid-turn" });
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo peer reply after guest joined"),
+  15000);
+  const eventsBeforeOwnerJoin = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsBeforeOwnerJoin.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [demoOwnerReply.id],
+  );
+
+  injectDiscordMessage(workspace, { id: "demo-peer-owner-join", channelId: "demo-channel", author: owner, content: "owner joins peer turn" });
+  await waitForState(workspace, (state) =>
+    (state.fixtures.discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content === "Demo peer reply after owner joined"),
+  15000);
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.holdTurnsIn = [];
+  });
+
+  const armedAfterJoin = await waitForStatus(context, (current) =>
+    current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "demo-peer-owner-join");
+  const ownerJoinReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Demo peer reply after owner joined",
+  );
+  assert.ok(ownerJoinReply);
+  assert.equal(armedAfterJoin.conversations.demo.response_message_id, ownerJoinReply.id);
+
+  // 6. Closed Conversation stays closed through a cross-machine exchange.
+  injectDiscordMessage(workspace, { id: "demo-peer-close-1", channelId: "demo-channel", author: owner, content: "/close" });
+  const closedDemo = await waitForStatus(context, (current) => current.conversations.demo.state === "closed");
+  const closedRevision = closedDemo.conversations.demo.revision;
+  const remindersBeforeClosed = reminders(readState(workspace.stateDir)).filter((m) => m.channelId === "demo-channel").length;
+
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.claude.toolScriptsByConversation = {
+      "demo-channel": [
+        {
+          whenAgentKind: "request",
+          name: "reply",
+          arguments: {
+            chat_id: "{{chat_id}}",
+            text: "Demo note while closed during peer request",
+            conversation_interaction_id: "demo-peer-owner-join",
+            conversation_disposition: "progress",
+          },
+        },
+        {
+          whenAgentKind: "request",
+          name: "send_agent_reply",
+          arguments: { request_id: "{{request_id}}", text: "Peer reply while closed" },
+        },
+      ],
+    };
+  });
+  const peerReqClosed = await betaWin.request("agent_request", {
+    target: "mac:demo",
+    text: "Are you still closed on mac?",
+    idempotency_key: "claude-peer-rem-closed-1",
+  });
+  assert.equal(peerReqClosed.ok, true, JSON.stringify(peerReqClosed));
+  // Observable fence: beta-win receives the peer reply from the closed demo session.
+  await waitFor(
+    () => betaWin.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReqClosed.result.request_id && e.text === "Peer reply while closed"),
+    () => `beta-win closed reply: ${JSON.stringify(betaWin.events)}`,
+    20000,
+  );
+  context.setClock(at((61 + 121 + 61) * 60000));
+  const afterClosedPeer = await service(context, "status");
+  assert.deepEqual(
+    [afterClosedPeer.conversations.demo.state, afterClosedPeer.conversations.demo.revision,
+      afterClosedPeer.conversations.demo.response_message_id, afterClosedPeer.conversations.demo.reminder_message_id],
+    ["closed", closedRevision, ownerJoinReply.id, null],
+  );
+  assert.equal(
+    reminders(readState(workspace.stateDir)).filter((m) => m.channelId === "demo-channel").length,
+    remindersBeforeClosed,
   );
 
   await service(context, "disable");

@@ -115,10 +115,15 @@ async function serve() {
   }
 
   client.on("messageCreate", async message => {
+    const channelId = String(message.channelId ?? message.channel?.id);
+    if (table.peerChannelId && channelId === table.peerChannelId) {
+      server.handlePeerMessage(message);
+      return;
+    }
     // System notices are not conversation activity, including for observers.
     if (message.type !== 0 && message.type !== 19) return;
     try {
-      const thread = await threadRoute(table, String(message.channelId ?? message.channel?.id), message.channel, client);
+      const thread = await threadRoute(table, channelId, message.channel, client);
       const observed = observedMessage(table, message, thread);
       if (observed) server.deliverObserver(observed);
       if (thread) return await routeThreadMessage(message, thread);
@@ -142,6 +147,10 @@ async function serve() {
   client.on("messageReactionAdd", async (reaction, user) => {
     try {
       const channelId = String(reaction.message.channelId ?? reaction.message.channel?.id);
+      if (table.peerChannelId && channelId === table.peerChannelId) {
+        server.handlePeerReaction(reaction, user);
+        return;
+      }
       const thread = await threadRoute(table, channelId, reaction.message.channel, client);
       const routed = await classifyReaction(table, reaction, user, client.user?.id, thread);
       if (!routed) return;
@@ -185,9 +194,15 @@ async function serve() {
   client.on("threadDelete", thread => threadEvent("thread_delete", thread));
   // A resumed or re-established Gateway may have missed events; the first
   // shardReady is the initial connection, before the client is ready.
-  client.on("shardResume", () => server.deliverSupervisor({ event: "gateway_resumed" }));
+  client.on("shardResume", () => {
+    server.deliverSupervisor({ event: "gateway_resumed" });
+    server.catchUpPeerChannel("shard_resume").catch(error => log(`peer_catch_up_failed trigger=shard_resume error=${error.message}`));
+  });
   client.on("shardReady", () => {
-    if (gateway.state === "ready") server.deliverSupervisor({ event: "gateway_resumed" });
+    if (gateway.state === "ready") {
+      server.deliverSupervisor({ event: "gateway_resumed" });
+      server.catchUpPeerChannel("shard_ready").catch(error => log(`peer_catch_up_failed trigger=shard_ready error=${error.message}`));
+    }
   });
 
   const stop = () => {
@@ -204,6 +219,11 @@ async function serve() {
   bot.id = client.user.id;
   gateway.state = "ready";
   markGatewayReady();
+  if (table.peerChannelId) {
+    server.catchUpPeerChannel("startup").catch(error => log(`peer_catch_up_failed trigger=startup error=${error.message}`));
+  } else {
+    server.onPeerStartupReady();
+  }
   log(`router ready: ${table.projects.size} router project(s), socket ${socketPath()}`);
 }
 
@@ -292,17 +312,45 @@ async function status(json = false) {
       : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
     console.log(`open agent requests: ${openRequests.length}`);
     for (const req of openRequests) {
-      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}`);
+      const peerState = req.peer_state ? ` peer_state=${req.peer_state}` : "";
+      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}${peerState}`);
     }
     console.log(`recent agent refusals: ${recentRefusals.length}`);
     for (const refusal of recentRefusals) {
       console.log(`  ${refusal.at} from=${formatAgentConversation(refusal.from)} target=${refusal.target} code=${refusal.code}`);
     }
   }
+  if (result.peer) {
+    const peers = result.peer.peers ?? [];
+    if (result.peer.label || result.peer.legacy_label || result.peer.channel_id || peers.length) {
+      const label = result.peer.label ?? "none";
+      const channel = result.peer.channel_id ?? "none";
+      const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
+      console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
+      if (result.peer.legacy_label) {
+        console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
+      }
+      for (const peer of peers) {
+        const ignored = peer.ignored ? " ignored (own bot)" : "";
+        console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      if (result.peer.channel_id && result.peer.channel_exists === false) {
+        console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
+      }
+      if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
+        console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
+      }
+      if (result.peer.channel_id && result.peer.everyone_can_view === true) {
+        console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+      }
+    }
+  }
 }
 
 function formatAgentConversation(conversation) {
-  return conversation.thread_id ? `${conversation.project}/${conversation.thread_id}` : conversation.project;
+  const suffix = conversation.thread_id ?? conversation.thread;
+  const base = suffix ? `${conversation.project}/${suffix}` : conversation.project;
+  return conversation.machine ? `${conversation.machine}:${base}` : base;
 }
 
 // Thread Conversations are enabled once the supervisor is installed, configured, or connected.

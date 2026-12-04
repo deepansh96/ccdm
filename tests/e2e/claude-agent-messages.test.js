@@ -9,6 +9,7 @@ import { injectDiscordMessage } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   listenAsRouter,
   proofReply,
@@ -569,7 +570,7 @@ test("Claude receives an Agent Request notification, answers with send_agent_rep
 test("Claude receives Agent Reply and expiry notice notifications with their kinds, and omits message_id when post is null", async () => {
   const workspace = claudeAgentWorkspace();
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "200" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(200) },
   });
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
 
