@@ -9,6 +9,8 @@ import { createWorkspace, scaledTimeout } from "./runner.js";
 import { readState, recordCommandInvocation, recordState, updateState } from "./state.js";
 import { registerTeardownCallback } from "./teardown.js";
 
+const { nextEventSeq, resolveBotUser } = createRequire(import.meta.url)("./fake-discord-bots.cjs");
+
 const overlayRoots = new WeakMap();
 
 function writeOverlay(workspace) {
@@ -95,16 +97,56 @@ export function collectProcess(child, metadata, workspace) {
     closed,
     async stop() {
       if (child.exitCode !== null || child.signalCode) return closed;
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch {
+      const sendSignal = (signal) => {
+        if (process.platform !== "win32") {
+          try {
+            process.kill(-child.pid, signal);
+          } catch {
+            // Process group may already be gone.
+          }
+        }
         try {
-          child.kill("SIGTERM");
+          child.kill(signal);
         } catch {
           // The process may have already exited.
         }
+      };
+      sendSignal("SIGTERM");
+      let timer;
+      const timedOut = await Promise.race([
+        closed.then(() => false),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(true), scaledTimeout(5000));
+        }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut && child.exitCode === null && !child.signalCode) {
+        sendSignal("SIGKILL");
+        let killTimer;
+        await Promise.race([
+          closed,
+          new Promise((resolve) => {
+            killTimer = setTimeout(resolve, scaledTimeout(1000));
+          }),
+        ]);
+        clearTimeout(killTimer);
       }
       return closed;
+    },
+    stopSync() {
+      if (child.exitCode !== null || child.signalCode) return;
+      if (process.platform !== "win32") {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // Process group may already be gone.
+        }
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The process may have already exited.
+      }
     },
     async waitForOutput(pattern, timeoutMs = 5000) {
       const deadline = Date.now() + scaledTimeout(timeoutMs);
@@ -131,6 +173,7 @@ export function runPreloadProbe(workspace, code, extraEnv = {}) {
     { command: [process.execPath, "-e", code], cwd: workspace.repoDir, detached: true, env },
     workspace,
   );
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   return running.closed;
 }
 
@@ -156,6 +199,16 @@ function markCodexServer(workspace, port, values) {
 async function callRegisteredMcpTool(workspace, config, name, args) {
   const command = config.command === "node" ? process.execPath : config.command;
   const child = spawn(command, config.args ?? [], { env: bridgeChildEnv(workspace, config.env ?? {}), stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const stopChild = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    }
+  };
+  registerTeardownCallback(stopChild, stopChild);
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
@@ -575,31 +628,64 @@ export async function startFakeCodexServer(workspace, options = {}) {
 // Injection runs while the bridge's fake gateway poller marks messages
 // delivered, so it must hold the state lock like every other writer.
 export function injectDiscordMessage(workspace, message = {}) {
-  updateState(workspace.stateDir, (state) => {
+  const targetStateDir = workspace.discordStateDir ?? workspace.stateDir;
+  updateState(targetStateDir, (state) => {
+    const seq = nextEventSeq(state);
+    let author;
+    if (message.asBot !== undefined) {
+      const botUser = resolveBotUser(state, message.asBot);
+      if (!botUser) throw new Error("injectDiscordMessage asBot must be a non-empty bot token");
+      author = { bot: true, id: botUser.id, username: botUser.username, ...(message.author ?? {}) };
+    } else if (message.webhookId) {
+      author = { bot: true, id: message.webhookId, username: "Webhook", ...(message.author ?? {}) };
+    } else {
+      author = { bot: false, id: "allowed-user-id", username: "Allowed User", ...(message.author ?? {}) };
+    }
     state.fixtures.discord.injectedMessages.push({
-      author: { bot: false, id: "allowed-user-id", username: "Allowed User", ...(message.author ?? {}) },
+      author,
       channelId: message.channelId ?? "channel-id",
       type: message.type ?? 0,
       ...(message.channelType !== undefined ? { channelType: message.channelType } : {}),
       ...(message.parentId ? { parentId: message.parentId } : {}),
       content: message.content ?? "hello",
       delivered: false,
-      id: message.id ?? `message-${Date.now()}`,
+      deliveredTo: [],
+      seq,
+      id: message.id ?? `message-${Date.now()}-${seq}`,
       attachments: message.attachments ?? [],
       ...(message.webhookId ? { webhookId: message.webhookId } : {}),
       ...(message.createdTimestamp ? { createdTimestamp: message.createdTimestamp } : {}),
+      ...(message.editedTimestamp ? { editedTimestamp: message.editedTimestamp } : {}),
       ...(message.replyTo ? { replyTo: message.replyTo } : {}),
     });
   });
 }
 
 export function injectDiscordReaction(workspace, reaction = {}) {
-  updateState(workspace.stateDir, (state) => {
+  const targetStateDir = workspace.discordStateDir ?? workspace.stateDir;
+  updateState(targetStateDir, (state) => {
+    const seq = nextEventSeq(state);
+    let user;
+    if (reaction.asBot !== undefined) {
+      const botUser = resolveBotUser(state, reaction.asBot);
+      if (!botUser) throw new Error("injectDiscordReaction asBot must be a non-empty bot token");
+      user = { bot: true, id: botUser.id, partial: false, username: botUser.username, ...(reaction.user ?? {}) };
+    } else {
+      user = {
+        bot: false,
+        id: "allowed-user-id",
+        partial: false,
+        username: "Allowed User",
+        ...(reaction.user ?? {}),
+      };
+    }
     state.fixtures.discord.injectedReactions.push({
       channelId: reaction.channelId ?? "channel-id",
       delivered: false,
+      deliveredTo: [],
+      seq,
       emoji: reaction.emoji ?? "👍",
-      id: reaction.id ?? `reaction-${Date.now()}`,
+      id: reaction.id ?? `reaction-${Date.now()}-${seq}`,
       message: {
         author: { bot: true, id: "fixture-bot-user-id", username: "Fixture Bot", ...(reaction.message?.author ?? {}) },
         content: reaction.message?.content ?? "",
@@ -608,13 +694,7 @@ export function injectDiscordReaction(workspace, reaction = {}) {
       },
       messageId: reaction.messageId ?? "bot-message-id",
       partial: reaction.partial ?? false,
-      user: {
-        bot: false,
-        id: "allowed-user-id",
-        partial: false,
-        username: "Allowed User",
-        ...(reaction.user ?? {}),
-      },
+      user,
     });
   });
 }

@@ -335,7 +335,7 @@ A conversation becomes eligible only when the owner's latest Conversation Reply 
 - a management command whose only follow-up is fixed CCDM command output, such as `Compaction queued.`;
 - an interaction with recorded adapter lifecycle events (`active-turn`), which waits for the live completion.
 
-A `/close` with no later normal owner message is `closed`. A closure already recorded by the service stays closed unless history shows a later normal owner message. Reminders are identified only by recorded message IDs; any other `👀` is an ordinary message.
+A `/close` (or an in-thread `/park` / park notice) with no later normal owner message is `closed`. A closure already recorded by the service stays closed unless history shows a later normal owner message. Reminders are identified only by recorded message IDs; any other `👀` is an ordinary message.
 
 When the scan commits, the service writes this baseline, applies the buffered events on top of it, and then marks the project `ready`. Newer owner messages, reactions, `/close`, and resumed work therefore win over the historical result. A live owner message that the scan already saw is not counted twice. The worker checks the assignment generation and conversation revision before committing. An assignment change discards the old scan, and the new generation is scanned from the start.
 

@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from ccdmlib.platform.atomic import replace_with_retry  # noqa: E402
 from ccdmlib.platform.private_fs import WIN32, ensure_private_dir, make_file_private  # noqa: E402
 
 
@@ -72,6 +73,8 @@ def write_private(path, content):
     # newline="\n": Windows would write CRLF, and these files are the same on every OS.
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
         output.write(content)
+    if not WIN32:
+        os.chmod(path, 0o600)
 
 
 def create_private_home(home):
@@ -93,7 +96,7 @@ def replace_key(home, key_path, key):
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
             output.write(key + "\n")
         make_file_private(temporary)
-        os.replace(temporary, key_path)
+        replace_with_retry(temporary, key_path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -113,6 +116,8 @@ def main():
     parser.add_argument("--model", default=MODEL, help="OpenRouter model slug")
     parser.add_argument("--rotate-key", action="store_true", help="Replace only the key in an existing generated home")
     args = parser.parse_args()
+    if not isinstance(args.model, str) or not re.fullmatch(r"[^\s\x00-\x1f\x7f]+", args.model):
+        raise ValueError("A valid OpenRouter model slug is required")
     home = Path(os.path.abspath(os.path.expanduser(args.home)))
     repo = Path(__file__).resolve().parent.parent
     if home.resolve() == repo or repo in home.resolve().parents:
@@ -127,7 +132,7 @@ def main():
         key_path = home / "api-key"
         if not home.is_dir() or config.is_symlink() or marker.is_symlink() or key_path.is_symlink():
             raise ValueError("Key rotation requires an existing generated OpenRouter home")
-        current = json.loads(marker.read_text())
+        current = json.loads(marker.read_text(encoding="utf-8"))
         if (current != metadata or not config.is_file() or not key_path.is_file()):
             raise ValueError("Home configuration differs; use its original model or rotate manually")
         key = read_key()

@@ -1,0 +1,584 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ReplyReader harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { background: #06090d; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden; color: #dbdee1; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.48), transparent 100%),
+      radial-gradient(closest-side at 28% 72%, rgba(88, 60, 170, 0.42), transparent 100%),
+      radial-gradient(closest-side at 62% 30%, rgba(30, 90, 190, 0.38), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.34); }
+  .titleBar_x1 { position: fixed; left: 0; right: 0; top: 0; height: 33px; display: flex; align-items: center; justify-content: center; color: #8a939c; font-size: 12px; }
+  #app-mount { position: absolute; left: 0; right: 0; top: 33px; bottom: 0; }
+  .layers_q1, .layer_w1, .base_r1 { position: absolute; inset: 0; }
+  .content_t1 { display: flex; height: 100%; box-sizing: border-box; }
+  .sidebar_a5ad2 { position: relative; flex: none; width: 250px; background: rgba(20, 22, 27, 0.78); border-right: 1px solid rgba(255,255,255,0.06); }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 52px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 10px; top: 8.5px; height: 32px; display: flex; align-items: center; color: #dfe3e8; font: 600 15px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  .guilds_z1 { position: absolute; left: 0; top: 0; bottom: 0; width: 52px; border-right: 1px solid rgba(255,255,255,0.05); }
+  .guilds_z1 i { display: block; width: 34px; height: 34px; margin: 10px auto; border-radius: 12px; background: rgba(255,255,255,0.08); }
+  .chanlist_z2 { position: absolute; left: 52px; right: 0; top: 49px; bottom: 0; overflow-y: auto; padding: 10px 8px; font-size: 13px; color: #8e9297; line-height: 28px; }
+  .chanlist_z2 .ch-item { display: flex; align-items: center; padding: 0 8px; border-radius: 5px; cursor: pointer; }
+  .chanlist_z2 .ch-item.thread { padding-left: 16px; font-size: 12.5px; }
+  .chanlist_z2 .ch-item.active { background: rgba(255,255,255,0.08); color: #f2f3f5; font-weight: 600; }
+  .chanlist_z2 .name_c1 { display: inline-flex; align-items: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .page_y1 { flex: 1 1 auto; min-width: 0; position: relative; }
+  .chat_u1 { display: flex; flex-direction: column; height: 100%; }
+  .subtitleContainer_q7 { flex: 0 0 auto; display: flex; flex-direction: column; }
+  section.title_q7 { position: relative; z-index: 100; flex: 0 0 auto; height: 49px; box-sizing: border-box; display: flex; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .upperContainer_yb2 { flex: 1 1 0%; display: flex; align-items: center; min-width: 0; padding: 8px 12px; box-sizing: border-box; }
+  .children_yb2 { flex: 1 1 0px; min-width: 0; height: 32px; display: flex; align-items: center; overflow: hidden; }
+  .titleWrapper_yb2 h2 { margin: 0; font: 600 15px/24px Helvetica, Arial, sans-serif; color: #f2f3f5; }
+  .toolbar_yb2 { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; height: 32px; }
+  .search_bw3 { width: 160px; height: 28px; border-radius: 6px; background: rgba(0,0,0,0.32); color: #80848e; font-size: 12.5px; display: flex; align-items: center; padding: 0 8px; box-sizing: border-box; }
+
+  .content_h1 { flex: 1 1 auto; display: flex; min-height: 0; }
+  .chatCol_c1 { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+  main.chatContent_j1 { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
+  .messagesWrapper_m1 { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
+  .scroller_m1 { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 0 18px; box-sizing: border-box; }
+  .scrollerInner_m1 { list-style: none; margin: 0; padding: 0; }
+
+  /* Realistic Discord message rows (img.avatar_ + h3.header_ + #message-content-<id>) */
+  .messageListItem_m1 { margin-top: 14px; }
+  .messageListItem_m1:first-child { margin-top: 0; }
+  .message_m1 { position: relative; padding: 4px 24px 4px 72px; min-height: 44px; box-sizing: border-box; }
+  .message_m1:hover { background: rgba(255, 255, 255, 0.025); }
+  .contents_m1 { position: relative; }
+  img.avatar_m1 { position: absolute; left: -56px; top: 2px; width: 40px; height: 40px; border-radius: 50%; display: block; user-select: none; }
+  .header_m1 { margin: 0 0 3px 0; display: flex; align-items: baseline; gap: 8px; line-height: 20px; font-size: 14.5px; font-weight: 600; }
+  .subheader_m1 { font-size: 11px; color: #838e99; margin-bottom: 2px; }
+  .username_m1 { color: #7fe0b3; }
+  .message_m1.owner .username_m1 { color: #9ec5fe; }
+  .message_m1.guest .username_m1 { color: #d1b3ff; }
+  .botTag_m1 { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #5865f2; color: #fff; vertical-align: 1px; }
+  .timestamp_m1 { font-size: 11px; font-weight: 400; color: #838e99; }
+  .edited_m1 { font-size: 10.5px; color: #7a8490; margin-left: 5px; }
+  .markup_m1.messageContent_m1 { color: #dfe4ea; font-size: 14.5px; line-height: 22px; white-space: pre-wrap; word-break: break-word; }
+  .markup_m1 pre { margin: 6px 0; padding: 8px 10px; border-radius: 6px; background: rgba(10, 14, 19, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.08); font: 12.5px/18px ui-monospace, Menlo, monospace; color: #c8d3de; overflow-x: auto; }
+  .reactions_m1 { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .reaction_m1 { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 7px; font-size: 12px;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); color: #c9d2dc; }
+  .reaction_m1.me { background: rgba(63, 207, 142, 0.16); border-color: rgba(63, 207, 142, 0.45); color: #fff; }
+  .inline-edit-box { margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.18); color: #fff; }
+
+  form.form_f1 { flex: 0 0 auto; margin: 0 16px 12px; position: relative; }
+  .channelTextArea_f1 { position: relative; border-radius: 10px; background: rgba(8, 12, 16, 0.82); border: 1px solid rgba(255,255,255,0.09); overflow: visible; }
+  .autocomplete_f1 { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 5;
+    padding: 8px 12px; border-radius: 9px; background: #1a212a; border: 1px solid rgba(255,255,255,0.15);
+    box-shadow: 0 12px 32px rgba(0,0,0,0.75); color: #eef2f6; font-size: 13px; display: none; }
+  .autocomplete_f1.on { display: block; }
+  .autocomplete_f1 div { padding: 5px 6px; border-radius: 5px; }
+  .autocomplete_f1 div:first-child { background: rgba(255,255,255,0.08); }
+  .attachedBars_f1 { padding: 5px 12px; font-size: 12px; color: #a9b4c0; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .box_b1 { min-height: 22px; max-height: 120px; overflow: auto; padding: 10px 14px; color: #e6e9eb; font-size: 14px; outline: none; white-space: pre-wrap; }
+  .box_b1:empty::before { content: attr(aria-label); color: #7d858e; }
+  .typing_f1 { height: 16px; line-height: 16px; padding: 2px 4px 0; font-size: 11px; color: #8b95a1; }
+
+  /* Side pane (.cp-root) */
+  .cp-root { width: 300px; flex: none; border-left: 1px solid rgba(255,255,255,0.08); background: rgba(12,16,20,0.62); display: none; flex-direction: column; }
+  .cp-root.on { display: flex; }
+  .cp-pane { display: flex; flex-direction: column; height: 100%; }
+  .cp-head { flex: none; height: 40px; display: flex; align-items: center; padding: 0 12px; border-bottom: 1px solid rgba(255,255,255,0.08); font-weight: 600; font-size: 13px; color: #eef2f6; }
+  .cp-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+  .cp-root main.chatContent_pane { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+  .cp-root .scroller_pane { flex: 1 1 auto; overflow-y: auto; padding: 10px 10px; }
+  .cp-root .message_m1 { padding-left: 52px; padding-right: 10px; }
+  .cp-root img.avatar_m1 { left: -42px; width: 30px; height: 30px; }
+
+  #settings-host { position: fixed; right: 20px; top: 56px; width: 430px; padding: 14px; border-radius: 12px;
+    background: rgba(13, 18, 24, 0.98); border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 18px 46px rgba(0,0,0,0.8);
+    display: none; z-index: 2147483400; }
+  #settings-host.on { display: block; }
+  #settings-host h3 { margin: 0 0 10px; font-size: 14px; color: #fff; }
+  #dom-bloat { display: none; }
+
+  #toasts { position: fixed; left: 50%; bottom: 168px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 6px; align-items: center; z-index: 2147483500; pointer-events: none; }
+  #toasts div { padding: 7px 12px; border-radius: 8px; background: #141a21; border: 1px solid rgba(243, 178, 62, 0.45); color: #f7cb7c; font-size: 12.5px; box-shadow: 0 6px 18px rgba(0,0,0,0.55); }
+  #caption { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 7px 15px; border-radius: 8px;
+    background: rgba(255,255,255,0.94); color: #111; font-size: 14.5px; font-weight: 600; display: none; z-index: 2147483600; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.88);
+    border: 2px solid #111; pointer-events: none; z-index: 2147483647; display: none; transition: transform 80ms; }
+  #cursor.down { transform: scale(0.7); background: #2a9d8f; }
+</style></head>
+<body>
+<div id="glow"></div>
+<div class="titleBar_x1">Discord (ReplyReader harness)</div>
+<div id="app-mount"><div class="layers_q1"><div class="layer_w1 baseLayer_e1" id="base-layer"><div class="base_r1"><div class="content_t1" id="content">
+  <div class="sidebar_a5ad2" id="fake-sidebar">
+    <div class="guilds_z1"><i></i><i></i><i></i></div>
+    <header class="header_bb2c1"><div class="guildDropdown_c3f1a">Acme Workspace ▾</div><button class="inviteButton_d71e0" aria-label="Invite">+</button></header>
+    <nav class="chanlist_z2" id="chanlist" aria-label="Channels">
+      <div class="ch-item" data-list-item-id="channels___999"><span class="name_c1"># general</span></div>
+      <div class="ch-item" data-list-item-id="channels___1001"><span class="name_c1"># billing-api</span></div>
+      <div class="ch-item thread active" data-list-item-id="channels___204"><span class="name_c1">reply-reader-demo</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___205"><span class="name_c1">split-reply-case</span></div>
+      <div class="ch-item thread" data-list-item-id="channels___206"><span class="name_c1">non-ccdm-webhooks</span></div>
+    </nav>
+  </div>
+  <div class="page_y1" id="page"><div class="chat_u1" id="chat">
+    <div class="subtitleContainer_q7">
+      <section class="title_q7"><div class="upperContainer_yb2">
+        <div class="children_yb2" id="title"><div class="titleWrapper_yb2"><h2 id="chan-title">reply-reader-demo</h2></div></div>
+        <div class="toolbar_yb2"><div class="search_bw3">Search Acme Workspace</div></div>
+      </div></section>
+    </div>
+    <div class="content_h1">
+      <div class="chatCol_c1">
+        <main class="chatContent_j1" id="main">
+          <div class="messagesWrapper_m1">
+            <div class="scroller_m1" id="main-scroller">
+              <ol class="scrollerInner_m1" id="msg-list"></ol>
+            </div>
+          </div>
+        </main>
+        <form class="form_f1" id="main-form">
+          <div class="channelTextArea_f1" id="main-cta">
+            <div class="autocomplete_f1" id="autocomplete-popup" role="listbox">
+              <div>/compact — Summarize conversation context</div>
+              <div>/config — Change model, effort or account</div>
+              <div>/pause — Pause agent session</div>
+            </div>
+            <div class="attachedBars_f1" id="reply-bar" style="display:none">Replying to billing-api-claude</div>
+            <div class="scrollableContainer_f1"><div class="box_b1" id="main-box" role="textbox" contenteditable="true" aria-label="Message #reply-reader-demo"></div></div>
+          </div>
+          <div class="typing_f1" id="typing-bar"></div>
+        </form>
+      </div>
+      <div class="cp-root" id="cp-pane">
+        <div class="cp-pane" data-cp-id="204">
+          <div class="cp-head"><span>Side pane · reply-reader-demo</span></div>
+          <div class="cp-body">
+            <main class="chatContent_pane" id="pane-main">
+              <div class="scroller_pane" id="pane-scroller">
+                <ol class="scrollerInner_m1" id="pane-msg-list"></ol>
+              </div>
+              <form class="form_f1" id="pane-form">
+                <div class="channelTextArea_f1"><div class="box_b1" id="pane-box" role="textbox" contenteditable="true" aria-label="Message side pane"></div></div>
+              </form>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div></div>
+</div></div></div></div></div>
+<div id="dom-bloat"></div>
+<div id="settings-host"><h3>ReplyReader settings</h3><div id="settings-body"></div></div>
+<div id="toasts"></div>
+<div id="caption"></div><div id="cursor"></div>
+<script>
+  const RR = window.__RR || {};
+
+  // Track listeners added to #main-scroller (verify 0 scroll listeners, 1 click listener)
+  window.__scrollerListeners = [];
+  const mainScrollerEl = document.getElementById("main-scroller");
+  const realAddEL = mainScrollerEl.addEventListener.bind(mainScrollerEl);
+  const realRemEL = mainScrollerEl.removeEventListener.bind(mainScrollerEl);
+  mainScrollerEl.addEventListener = (type, fn, opts) => {
+    window.__scrollerListeners.push({type, fn});
+    return realAddEL(type, fn, opts);
+  };
+  mainScrollerEl.removeEventListener = (type, fn, opts) => {
+    window.__scrollerListeners = window.__scrollerListeners.filter(x => !(x.type === type && x.fn === fn));
+    return realRemEL(type, fn, opts);
+  };
+
+  // Controllable document.hidden
+  let docHidden = !!RR.hidden;
+  Object.defineProperty(document, "hidden", {configurable: true, get: () => docHidden});
+  window.__setHidden = v => {
+    docHidden = !!v;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+
+  // Interval bookkeeping
+  window.__activeIntervals = new Set();
+  const realSI = window.setInterval.bind(window), realCI = window.clearInterval.bind(window);
+  window.setInterval = (fn, ms) => { const id = realSI(fn, ms); window.__activeIntervals.add(id); return id; };
+  window.clearInterval = id => { window.__activeIntervals.delete(id); realCI(id); };
+
+  // Fake Flux stores (immutable collection objects per channel, matching real Discord ChannelMessages)
+  class Store {
+    constructor() { this.l = new Set(); }
+    addChangeListener(f) { this.l.add(f); }
+    removeChangeListener(f) { this.l.delete(f); }
+    emit() { for (const f of Array.from(this.l)) f(); }
+  }
+
+  const OWNER_ID = "owner-1";
+  const channels = {
+    "999":  {id: "999",  type: 0,  guild_id: "100", name: "general"},
+    "1001": {id: "1001", type: 0,  guild_id: "100", name: "billing-api"},
+    "204":  {id: "204",  type: 11, guild_id: "100", name: "reply-reader-demo", parent_id: "1001"},
+    "205":  {id: "205",  type: 11, guild_id: "100", name: "split-reply-case", parent_id: "1001"},
+    "206":  {id: "206",  type: 0,  guild_id: "100", name: "non-ccdm-webhooks"},
+  };
+  let selected = String(RR.selected || "204");
+  const messagesByChannel = JSON.parse(JSON.stringify(RR.messagesByChannel || {}));
+  const metaByChannel = JSON.parse(JSON.stringify(RR.metaByChannel || {}));
+  const collections = {};
+  const unmountedIds = new Set((RR.unmountedIds || []).map(String));
+
+  function rebuildCollection(cid) {
+    const k = String(cid);
+    const arr = messagesByChannel[k];
+    if (!arr) { delete collections[k]; return; }
+    const meta = metaByChannel[k] || {};
+    collections[k] = {
+      _array: arr,
+      toArray: () => arr.slice(),
+      hasMoreAfter: !!meta.hasMoreAfter,
+      jumpTargetId: meta.jumpTargetId || null,
+    };
+  }
+  for (const k of Object.keys(messagesByChannel)) rebuildCollection(k);
+
+  const MessageStore = Object.assign(new Store(), {
+    getMessages: cid => collections[String(cid)] || null,
+  });
+  const SelectedChannelStore = Object.assign(new Store(), {getChannelId: () => selected});
+  const SelectedGuildStore = Object.assign(new Store(), {getGuildId: () => "100"});
+  const UserStore = Object.assign(new Store(), {
+    getCurrentUser: () => ({id: OWNER_ID, username: "owner"}),
+    getUser: () => null,
+  });
+  const ChannelStore = Object.assign(new Store(), {
+    getChannel: id => channels[String(id)] || null,
+    getDMFromUserId: () => null,
+  });
+  const GuildStore = Object.assign(new Store(), {getGuild: () => ({id: "100", name: "Acme Workspace"})});
+  const ReadStateStore = Object.assign(new Store(), {hasUnread: () => false, getMentionCount: () => 0});
+  const stores = {MessageStore, SelectedChannelStore, SelectedGuildStore, UserStore, ChannelStore, GuildStore, ReadStateStore};
+  window.__listenerCount = () => Object.values(stores).reduce((n, s) => n + s.l.size, 0);
+
+  function avatarDataUri(bg, label) {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" rx="20" fill="' + bg + '"/><text x="20" y="25" text-anchor="middle" fill="#fff" font-family="Helvetica,Arial,sans-serif" font-size="14" font-weight="700">' + label + '</text></svg>';
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  }
+
+  function buildMessageEl(cid, msg) {
+    const li = document.createElement("li");
+    li.id = "chat-messages-" + cid + "-" + msg.id;
+    li.className = "messageListItem_m1";
+    const isOwner = !msg.webhookId && msg.author && String(msg.author.id) === OWNER_ID;
+    const isAgent = Boolean(msg.webhookId) && (msg.author && /^.+-(claude|codex|gemini)( · \d+%)?$/i.test(msg.author.username || ""));
+    const cls = "message_m1 cozyMessage_m1" + (isOwner ? " owner" : !isAgent ? " guest" : " agent");
+    const box = document.createElement("div");
+    box.className = cls;
+    const contents = document.createElement("div");
+    contents.className = "contents_m1";
+
+    const uname = (msg.author && (msg.author.username || msg.author.globalName)) || "user";
+    const av = document.createElement("img");
+    av.className = "avatar_m1";
+    av.alt = uname;
+    av.src = avatarDataUri(isOwner ? "#4a78c2" : isAgent ? "#2a9d8f" : "#8a5eb8", isOwner ? "D" : isAgent ? "AI" : uname.slice(0, 1).toUpperCase());
+
+    const hdr = document.createElement("h3");
+    hdr.className = "header_m1";
+    const nameEl = document.createElement("span");
+    nameEl.className = "username_m1";
+    nameEl.textContent = uname;
+    hdr.appendChild(nameEl);
+    if (msg.webhookId) {
+      const tag = document.createElement("span");
+      tag.className = "botTag_m1";
+      tag.textContent = "APP";
+      hdr.appendChild(tag);
+    }
+    const tsEl = document.createElement("span");
+    tsEl.className = "timestamp_m1";
+    const d = new Date(msg.timestamp);
+    tsEl.textContent = isNaN(d.getTime()) ? "" : d.toISOString().slice(11, 19);
+    hdr.appendChild(tsEl);
+
+    const contentEl = document.createElement("div");
+    contentEl.className = "markup_m1 messageContent_m1";
+    contentEl.id = "message-content-" + msg.id;
+
+    const parts = String(msg.content || "").split(/(```[\s\S]*?```)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("```") && part.endsWith("```")) {
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = part.replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "");
+        pre.appendChild(code);
+        contentEl.appendChild(pre);
+      } else {
+        contentEl.appendChild(document.createTextNode(part));
+      }
+    }
+    if (msg.editedTimestamp) {
+      const ed = document.createElement("span");
+      ed.className = "edited_m1";
+      ed.textContent = "(edited)";
+      contentEl.appendChild(ed);
+    }
+
+    contents.append(av, hdr);
+    if (msg._subheader) {
+      const sub = document.createElement("div");
+      sub.className = "subheader_m1";
+      sub.textContent = msg._subheader;
+      contents.appendChild(sub);
+    }
+    contents.appendChild(contentEl);
+    box.appendChild(contents);
+
+    if (Array.isArray(msg.reactions) && msg.reactions.length) {
+      const rWrap = document.createElement("div");
+      rWrap.className = "reactions_m1";
+      for (const r of msg.reactions) {
+        const chip = document.createElement("span");
+        chip.className = "reaction_m1" + (r.me ? " me" : "");
+        chip.textContent = (r.emoji ? r.emoji.name : "") + " " + (r.count || 1);
+        rWrap.appendChild(chip);
+      }
+      box.appendChild(rWrap);
+    }
+    li.appendChild(box);
+    return li;
+  }
+
+  function renderChannelDom(cid) {
+    const list = document.getElementById("msg-list");
+    list.textContent = "";
+    const msgs = messagesByChannel[String(cid)] || [];
+    for (const m of msgs) {
+      if (unmountedIds.has(String(m.id))) continue;
+      list.appendChild(buildMessageEl(cid, m));
+    }
+    const ch = channels[String(cid)] || {name: "channel-" + cid};
+    const titleEl = document.getElementById("chan-title");
+    if (titleEl) titleEl.textContent = ch.name;
+    const box = document.getElementById("main-box");
+    if (box) box.setAttribute("aria-label", "Message #" + ch.name);
+    for (const item of document.querySelectorAll(".chanlist_z2 .ch-item")) {
+      item.classList.toggle("active", item.getAttribute("data-list-item-id") === "channels___" + cid);
+    }
+  }
+
+  function renderPaneDom(cid) {
+    const list = document.getElementById("pane-msg-list");
+    if (!list) return;
+    list.textContent = "";
+    const msgs = messagesByChannel[String(cid)] || [];
+    for (const m of msgs) list.appendChild(buildMessageEl(cid, m));
+  }
+
+  renderChannelDom(selected);
+  if (RR.pane) {
+    document.getElementById("cp-pane").classList.add("on");
+    renderPaneDom(RR.paneChannel || selected);
+  }
+  if (RR.sidebarHidden) document.getElementById("fake-sidebar").style.display = "none";
+
+  // Helpers exposed to Playwright tests
+  window.__selectChannel = id => {
+    selected = String(id);
+    renderChannelDom(selected);
+    SelectedChannelStore.emit();
+  };
+  window.__setChannelMessages = (cid, msgs, emit = true) => {
+    messagesByChannel[String(cid)] = JSON.parse(JSON.stringify(msgs));
+    rebuildCollection(cid);
+    if (String(cid) === selected) renderChannelDom(selected);
+    if (emit) MessageStore.emit();
+  };
+  window.__pushMessage = (cid, msg, emit = true) => {
+    const k = String(cid);
+    const wasBottom = k === selected && (mainScrollerEl.scrollHeight - mainScrollerEl.scrollTop - mainScrollerEl.clientHeight <= 16);
+    messagesByChannel[k] = messagesByChannel[k] || [];
+    messagesByChannel[k].push(JSON.parse(JSON.stringify(msg)));
+    rebuildCollection(k);
+    if (k === selected) {
+      renderChannelDom(selected);
+      if (wasBottom) mainScrollerEl.scrollTop = mainScrollerEl.scrollHeight;
+    }
+    if (emit) MessageStore.emit();
+  };
+  window.__editMessage = (cid, mid, patch, emit = true) => {
+    const arr = messagesByChannel[String(cid)] || [];
+    const target = arr.find(m => String(m.id) === String(mid));
+    if (!target) return false;
+    Object.assign(target, JSON.parse(JSON.stringify(patch)));
+    rebuildCollection(cid);
+    if (String(cid) === selected) renderChannelDom(selected);
+    if (emit) MessageStore.emit();
+    return true;
+  };
+  window.__setCollectionMeta = (cid, meta, emit = true) => {
+    metaByChannel[String(cid)] = Object.assign({}, metaByChannel[String(cid)] || {}, meta);
+    rebuildCollection(cid);
+    if (emit) MessageStore.emit();
+  };
+  window.__mountVirtualMessage = mid => {
+    unmountedIds.delete(String(mid));
+    renderChannelDom(selected);
+  };
+  window.__emitMessageStore = () => MessageStore.emit();
+  window.__openInlineEditBox = (mid, text) => {
+    const li = document.querySelector("#main #chat-messages-" + selected + "-" + mid);
+    if (!li) return;
+    const old = li.querySelector(".inline-edit-box");
+    if (old) old.remove();
+    const ed = document.createElement("div");
+    ed.className = "inline-edit-box";
+    ed.setAttribute("role", "textbox");
+    ed.setAttribute("contenteditable", "true");
+    ed.textContent = text || "";
+    li.appendChild(ed);
+  };
+  window.__showAutocomplete = on => {
+    document.getElementById("autocomplete-popup").classList.toggle("on", !!on);
+  };
+
+  // Optional mock __ccdmAgentState
+  if (RR.agentState) {
+    const map = new Map();
+    const convs = RR.agentState.conversations || [];
+    for (const c of convs) map.set(String(c.channel_id), c);
+    const subs = new Set();
+    window.__agentStateSubs = subs;
+    window.__ccdmAgentState = {
+      get: id => map.get(String(id)) ? Object.assign({}, map.get(String(id))) : null,
+      all: () => convs.map(c => Object.assign({}, c)),
+      subscribe: fn => { subs.add(fn); return () => subs.delete(fn); },
+      generatedAt: RR.agentState.generated_at || "2026-12-02T10:00:00Z",
+    };
+  }
+
+  // Optional fake AgentsPanel .ap-cmdbar
+  window.__mountFakeCmdBar = () => {
+    const form = document.getElementById("main-form");
+    const cta = document.getElementById("main-cta");
+    if (form.querySelector(".ap-cmdbar")) return;
+    const bar = document.createElement("div");
+    bar.className = "ap-cmdbar";
+    bar.style.cssText = "height:30px;min-height:30px;max-height:30px;margin:0 0 6px 0;display:flex;align-items:center;gap:5px;padding:0 4px;box-sizing:border-box;font:500 11.5px/1 Helvetica,Arial,sans-serif;color:#dce3ea;";
+    for (const lbl of ["⋯", "update?", "next?", "tldr?", "git status", "compact", "/"]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = lbl;
+      b.style.cssText = "height:24px;padding:0 9px;border-radius:12px;border:1px solid rgba(255,255,255,0.12);background:rgba(16,22,29,0.92);color:#dce3ea;font:inherit;cursor:pointer;";
+      bar.appendChild(b);
+    }
+    form.insertBefore(bar, cta);
+  };
+  if (RR.fakeCmdBarBefore) window.__mountFakeCmdBar();
+  if (RR.startAtBottom) mainScrollerEl.scrollTop = mainScrollerEl.scrollHeight;
+
+  // Message box INSERT_TEXT emitter + send/jump spies
+  window.__inserts = [];
+  window.__sends = 0;
+  window.__sendMessageCalls = [];
+  window.__reactionCalls = [];
+  window.__jumpCalls = [];
+  window.__navCalls = [];
+  class Emitter {
+    constructor() { this.map = {}; }
+    on(type, fn) { (this.map[type] = this.map[type] || []).push(fn); }
+    listeners(type) { return (this.map[type] || []).slice(); }
+    emit(type, ...args) { for (const fn of this.listeners(type)) fn(...args); return true; }
+  }
+  function wireBox(main, box) {
+    const emitter = new Emitter();
+    emitter.on("INSERT_TEXT", ({plainText}) => {
+      window.__inserts.push({box: box.id, text: plainText});
+      const tn = document.createTextNode(plainText);
+      box.appendChild(tn);
+    });
+    emitter.on("TEXTAREA_FOCUS", () => box.focus());
+    const group = {emitter, subscribe() {}, unsubscribe() {}, bumpDispatchPriority() {}};
+    main["__reactFiber$harness"] = {stateNode: null, return: {stateNode: {dispatchGroupRef: {current: group}}, return: null}};
+    box.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) window.__sends++; });
+  }
+  wireBox(document.getElementById("main"), document.getElementById("main-box"));
+  wireBox(document.getElementById("pane-main"), document.getElementById("pane-box"));
+
+  const messageActionsMod = {
+    sendMessage: (...args) => { window.__sendMessageCalls.push(args); },
+    addReaction: (...args) => { window.__reactionCalls.push(args); },
+    jumpToMessage: (...args) => { window.__jumpCalls.push(args); },
+    fetchMessages: () => Promise.resolve(),
+  };
+  const routerMod = {
+    transitionTo: path => { window.__navCalls.push(path); },
+  };
+
+  // BdApi mock
+  const dataStore = JSON.parse(JSON.stringify(RR.store || {}));
+  window.__store = dataStore;
+  window.__toasts = [];
+  window.BdApi = {
+    Plugins: {folder: "/BD/plugins"},
+    Data: {
+      load: (p, k) => dataStore[p] && dataStore[p][k] !== undefined ? JSON.parse(JSON.stringify(dataStore[p][k])) : undefined,
+      save: (p, k, v) => { (dataStore[p] = dataStore[p] || {})[k] = JSON.parse(JSON.stringify(v)); },
+    },
+    DOM: {
+      addStyle: (id, css) => { let s = document.getElementById("bd-style-" + id); if (!s) { s = document.createElement("style"); s.id = "bd-style-" + id; document.head.appendChild(s); } s.textContent = css; },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    UI: {
+      showToast(text, opts) {
+        window.__toasts.push({text, type: (opts && opts.type) || "info"});
+        const box = document.getElementById("toasts");
+        const d = document.createElement("div");
+        d.textContent = text;
+        box.appendChild(d);
+        setTimeout(() => d.remove(), 2200);
+      },
+    },
+    Webpack: {
+      getStore: name => stores[name] || null,
+      getByKeys: (...keys) => {
+        if (keys.includes("sendMessage") || keys.includes("addReaction") || keys.includes("fetchMessages") || keys.includes("jumpToMessage")) return messageActionsMod;
+        if (keys.includes("transitionTo")) return routerMod;
+        return undefined;
+      },
+    },
+  };
+
+  window.__loadPlugin = src => {
+    const mod = {exports: {}};
+    new Function("module", "exports", "require", src)(mod, mod.exports, name => { throw new Error("unexpected require: " + name); });
+    return mod.exports;
+  };
+  window.__startReplyReader = () => {
+    const Cls = window.__loadPlugin(RR.src);
+    window.pluginCls = Cls;
+    window.plugin = new Cls();
+    window.plugin.start();
+    return window.plugin;
+  };
+  window.__openSettings = on => {
+    const host = document.getElementById("settings-host");
+    const body = document.getElementById("settings-body");
+    body.textContent = "";
+    if (on && window.plugin && typeof window.plugin.getSettingsPanel === "function") {
+      body.appendChild(window.plugin.getSettingsPanel());
+      host.classList.add("on");
+    } else {
+      host.classList.remove("on");
+    }
+  };
+
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (RR.cursor) {
+    const cur = document.getElementById("cursor");
+    document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true);
+    document.addEventListener("mousedown", () => cur.classList.add("down"), true);
+    document.addEventListener("mouseup", () => cur.classList.remove("down"), true);
+  }
+
+  if (RR.boot !== false) window.__startReplyReader();
+  if (RR.fakeCmdBarAfter) window.__mountFakeCmdBar();
+</script>
+</body></html>

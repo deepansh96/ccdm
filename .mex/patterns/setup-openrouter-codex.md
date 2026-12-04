@@ -9,7 +9,7 @@ edges:
     condition: when selecting the home on a registered project
   - target: context/discord-security.md
     condition: when handling credentials or testing Discord integration
-last_updated: 2026-11-30
+last_updated: 2026-12-04
 ---
 
 # Set Up OpenRouter For Codex
@@ -25,9 +25,7 @@ OpenRouter exposes an OpenAI-compatible Responses endpoint. Codex uses the
 2. Run the helper. Supply the key through the hidden prompt, environment, or
    stdin. Existing homes and checkout paths are refused.
    - macOS: `python3 scripts/setup-codex-openrouter.py --home <external-home>`.
-   - Windows: `python scripts/setup-codex-openrouter.py --home <external-home>`.
-     Windows uses Node instead of `/bin/cat` for provider auth, so Node must be
-     on `PATH` for a session that uses the home.
+   - Windows: `python scripts/setup-codex-openrouter.py --home <external-home>`. Windows has no `/bin/cat`, so the helper writes `node` as the auth command, with the `api-key` path as its last argument. Node must be on `PATH` for a session that uses the home.
 3. Test with the isolated home before assigning it to a project:
 
    ```bash
@@ -41,7 +39,8 @@ OpenRouter exposes an OpenAI-compatible Responses endpoint. Codex uses the
 5. Validate the current root/default selection and the alias with
    `scripts/resolve-codex-home.py`.
 6. Assign the alias to a project only when requested. Restart only that
-   project's session.
+   project's session with `scripts/ccdm stop-session <project>` and
+   `scripts/ccdm start-codex-session <project>`.
 7. Replace the key with `--rotate-key`, then restart only sessions using the
    home.
 
@@ -53,15 +52,23 @@ OpenRouter exposes an OpenAI-compatible Responses endpoint. Codex uses the
   environment variable for a running session, or command arguments.
 - Do not change the default Codex account or assign projects unless the owner
   asks.
-- OpenRouter usage is separate from the ChatGPT/Codex usage dashboard.
+- The usage poster reports the home in the `Others` section from its
+  `ccdm-openrouter.json` marker (`{"version": 1, "provider": "openrouter", ...}`)
+  and private `api-key`, fetching account-wide credits (`/api/v1/credits`) and
+  best-effort key spend (`/api/v1/key`) from `https://openrouter.ai` without
+  spawning Codex app-server; OpenRouter usage is separate from OpenAI/ChatGPT
+  Codex quota windows.
 
 ## Verify
 - [ ] No credential contents were printed or copied.
-- [ ] The generated home and files are private.
+- [ ] The generated home and files are private:
+  - macOS: `0700`/`0600`.
+  - Windows: the home's access list names only the current user (and SYSTEM) and inherits nothing; `--rotate-key` repairs it before writing the key.
 - [ ] One live Codex call through the new home succeeds.
 - [ ] The configured model is the intended rolling or concrete OpenRouter slug.
 - [ ] Existing defaults, other aliases, projects, and running sessions are
       unchanged.
+- [ ] Update relevant scaffold state and run `npx mex-agent check` after scaffold edits.
 
 ## Debug
 - `401` or authentication failure: rotate the key rather than editing the TOML.

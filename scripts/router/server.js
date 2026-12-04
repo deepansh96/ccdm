@@ -11,8 +11,10 @@ const net = require("node:net");
 const path = require("node:path");
 const { createIpcListener, publishPipe, serverProof, unpublishPipe } = require("../platform/ipc.js");
 const { ensurePrivateDir } = require("../platform/privacy.js");
+const { envMs } = require("./deadlines.js");
 const { withDeadline } = require("./discord-rest.js");
 const { createAgentMessages } = require("./agent-messages/index.js");
+const { createPeerChannel } = require("./peer-channel/index.js");
 const { threadRoute } = require("./inbound.js");
 const { OpError, ScopeViolation } = require("./ops/errors.js");
 const { OPERATIONS } = require("./ops/index.js");
@@ -36,8 +38,7 @@ const DEFAULT_HELLO_READY_WAIT_MS = 60000;
 const CHANNEL_GONE = new Set([403, 404]);
 
 function helloReadyWaitMs(env = process.env) {
-  const value = Number(env.CCDM_ROUTER_HELLO_READY_WAIT_MS);
-  return env.CCDM_ROUTER_HELLO_READY_WAIT_MS && Number.isFinite(value) && value >= 0 ? value : DEFAULT_HELLO_READY_WAIT_MS;
+  return envMs("CCDM_ROUTER_HELLO_READY_WAIT_MS", DEFAULT_HELLO_READY_WAIT_MS, { env, allowZero: true });
 }
 
 function send(socket, frame) {
@@ -130,10 +131,12 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   // This start's secret on Windows; POSIX has no server proof.
   let proofSecret = null;
 
+  const peerChannel = createPeerChannel({ context, getTable, log });
   const agentMessages = createAgentMessages({
     stateDir,
     context,
     getTable,
+    peerChannel,
     log,
     findListener(conversation) {
       if (conversation.thread_id) {
@@ -432,7 +435,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       // Discord calls stop once the client's own timeout has passed.
       const result = await withDeadline(frame.deadline_at, () => operation.run({ ...context, session, sessions: listSessions,
         supervisor: () => supervisorSession && { connectedAt: supervisorSession.connectedAt },
-        threadRequests: threadRequestsContext, revokeThread, agentMessages,
+        threadRequests: threadRequestsContext, revokeThread, agentMessages, peerChannel,
         violations: () => [...violations], table: getTable(), gateway, registry }, args));
       respond({ ok: true, result });
     } catch (error) {
@@ -541,6 +544,18 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       send(observerSession.socket, { type: "event", ...event });
       return true;
     },
+    handlePeerMessage(message) {
+      return peerChannel.handleMessage(message);
+    },
+    handlePeerReaction(reaction, user) {
+      return peerChannel.handleReaction(reaction, user);
+    },
+    catchUpPeerChannel(trigger) {
+      return peerChannel.catchUp(trigger);
+    },
+    onPeerStartupReady() {
+      agentMessages.onPeerStartupReady();
+    },
     // A reloaded registry can move a connected project's channel or webhook,
     // or deregister the project, which revokes its connections. A moved
     // channel (or changed type) is pushed to each of the project's
@@ -573,9 +588,14 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
           send(connection.socket, { type: "event", event: "scope_changed", scope });
         }
       }
+      agentMessages.onRoutesRefreshed();
+      if (getTable().peerChannelId && !peerChannel.hasClockSample()) {
+        peerChannel.syncClock();
+      }
     },
     close() {
       keysWatcher?.close();
+      peerChannel.close();
       agentMessages.close();
       for (const connection of [...sessions.values(), ...opConnections, ...threadSessions.values(), ...threadOps]) {
         connection.socket.destroy();
