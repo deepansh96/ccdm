@@ -3784,7 +3784,7 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
       },
     });
     assert.equal(dryRun.exitCode, 0, dryRun.stderr || dryRun.stdout);
-    assert.match(dryRun.stdout, /## Others\n\*\*deepseek\*\* \(API\)/);
+    assert.match(dryRun.stdout, /## Others\r?\n\*\*deepseek\*\* \(API\)/);
     assert.match(dryRun.stdout, /\*\*openrouter\*\* \(API\)/);
     assert.doesNotMatch(dryRun.stdout + dryRun.stderr, /sk-or-v1-fixture-openrouter-key/);
   } finally {
