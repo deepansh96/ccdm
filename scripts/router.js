@@ -12,9 +12,11 @@
 //   scripts/router.js probe <project>         post a connection notice through the project's webhook
 //   scripts/router.js migrate-root-config     copy root channels and users from root access.json
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
+const { stateRoot } = require("./platform/paths.js");
+const { onShutdown, processAlive } = require("./platform/process.js");
+const { serviceInstalled } = require("./platform/services.js");
 const { createAttachmentCache } = require("./router/attachments.js");
 const { RouterClient } = require("./router/client.js");
 const { discordRequest } = require("./router/discord-rest.js");
@@ -32,7 +34,6 @@ const { deleteWebhook, ensureWebhook } = require("./router/webhooks.js");
 const OFFLINE_EMOJI = "💤";
 // Thread bits granted at the guild rather than in a project channel: optional.
 const GUILD_THREAD_PERMISSIONS = ["ViewAuditLog"];
-const THREAD_SUPERVISOR_PLIST = path.join("Library", "LaunchAgents", "com.ccdm.thread-supervisor.plist");
 
 // How long `router status` waits for the status op.
 const STATUS_TIMEOUT_MS = 30000;
@@ -89,7 +90,7 @@ async function serve() {
       GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent],
     partials: [Partials.Message, Partials.Reaction, Partials.User],
   });
-  const ready = new Promise(resolve => client.once("ready", resolve));
+  const ready = new Promise(resolve => client.once("clientReady", resolve));
   discord.client = client;
 
   const markOffline = (channelId, messageId) => discordRequest("PUT",
@@ -114,10 +115,15 @@ async function serve() {
   }
 
   client.on("messageCreate", async message => {
+    const channelId = String(message.channelId ?? message.channel?.id);
+    if (table.peerChannelId && channelId === table.peerChannelId) {
+      server.handlePeerMessage(message);
+      return;
+    }
     // System notices are not conversation activity, including for observers.
     if (message.type !== 0 && message.type !== 19) return;
     try {
-      const thread = await threadRoute(table, String(message.channelId ?? message.channel?.id), message.channel, client);
+      const thread = await threadRoute(table, channelId, message.channel, client);
       const observed = observedMessage(table, message, thread);
       if (observed) server.deliverObserver(observed);
       if (thread) return await routeThreadMessage(message, thread);
@@ -141,6 +147,10 @@ async function serve() {
   client.on("messageReactionAdd", async (reaction, user) => {
     try {
       const channelId = String(reaction.message.channelId ?? reaction.message.channel?.id);
+      if (table.peerChannelId && channelId === table.peerChannelId) {
+        server.handlePeerReaction(reaction, user);
+        return;
+      }
       const thread = await threadRoute(table, channelId, reaction.message.channel, client);
       const routed = await classifyReaction(table, reaction, user, client.user?.id, thread);
       if (!routed) return;
@@ -184,9 +194,15 @@ async function serve() {
   client.on("threadDelete", thread => threadEvent("thread_delete", thread));
   // A resumed or re-established Gateway may have missed events; the first
   // shardReady is the initial connection, before the client is ready.
-  client.on("shardResume", () => server.deliverSupervisor({ event: "gateway_resumed" }));
+  client.on("shardResume", () => {
+    server.deliverSupervisor({ event: "gateway_resumed" });
+    server.catchUpPeerChannel("shard_resume").catch(error => log(`peer_catch_up_failed trigger=shard_resume error=${error.message}`));
+  });
   client.on("shardReady", () => {
-    if (gateway.state === "ready") server.deliverSupervisor({ event: "gateway_resumed" });
+    if (gateway.state === "ready") {
+      server.deliverSupervisor({ event: "gateway_resumed" });
+      server.catchUpPeerChannel("shard_ready").catch(error => log(`peer_catch_up_failed trigger=shard_ready error=${error.message}`));
+    }
   });
 
   const stop = () => {
@@ -195,15 +211,38 @@ async function serve() {
     client.destroy();
     process.exit(0);
   };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  // POSIX keeps exactly these two: launchd relaunches a Router that dies by any other signal.
+  onShutdown(stop, process.platform === "win32" ? {} : { signals: ["SIGTERM", "SIGINT"] });
 
   await client.login(token);
   await ready;
   bot.id = client.user.id;
   gateway.state = "ready";
   markGatewayReady();
+  if (table.peerChannelId) {
+    server.catchUpPeerChannel("startup").catch(error => log(`peer_catch_up_failed trigger=startup error=${error.message}`));
+  } else {
+    server.onPeerStartupReady();
+  }
   log(`router ready: ${table.projects.size} router project(s), socket ${socketPath()}`);
+}
+
+// What the service host last wrote; on Windows there is no launchctl to ask.
+function reportServiceState() {
+  let recorded;
+  try {
+    recorded = JSON.parse(fs.readFileSync(path.join(stateRoot(), "services", "router.state.json"), "utf8"));
+  } catch {
+    return;
+  }
+  const alive = processAlive(recorded.host_pid, recorded.host_started_at ?? null);
+  if (recorded.state !== "disabled" && !alive) {
+    console.error(`service: not running (last state ${recorded.state})`);
+    return;
+  }
+  const next = Date.parse(recorded.next_start_at ?? "");
+  const wait = Number.isNaN(next) ? "" : ` (next start in ${Math.max(0, Math.ceil((next - Date.now()) / 1000))}s)`;
+  console.error(`service: ${recorded.state}${wait}`);
 }
 
 async function status(json = false) {
@@ -217,6 +256,7 @@ async function status(json = false) {
     result = await client.request("status");
   } catch (error) {
     console.error(`router unreachable at ${socketPath()}: ${error.message}`);
+    if (process.platform === "win32") reportServiceState();
     process.exitCode = 1;
     return;
   } finally {
@@ -266,11 +306,56 @@ async function status(json = false) {
   for (const violation of result.scope_violations) {
     console.log(`  ${violation.at} project=${violation.project} op=${violation.op} target=${violation.target}`);
   }
+  if (result.agent_messages) {
+    const { ledger, open_requests: openRequests, recent_refusals: recentRefusals } = result.agent_messages;
+    console.log(ledger.ok ? "agent messages: ledger ok"
+      : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
+    console.log(`open agent requests: ${openRequests.length}`);
+    for (const req of openRequests) {
+      const peerState = req.peer_state ? ` peer_state=${req.peer_state}` : "";
+      console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}${peerState}`);
+    }
+    console.log(`recent agent refusals: ${recentRefusals.length}`);
+    for (const refusal of recentRefusals) {
+      console.log(`  ${refusal.at} from=${formatAgentConversation(refusal.from)} target=${refusal.target} code=${refusal.code}`);
+    }
+  }
+  if (result.peer) {
+    const peers = result.peer.peers ?? [];
+    if (result.peer.label || result.peer.legacy_label || result.peer.channel_id || peers.length) {
+      const label = result.peer.label ?? "none";
+      const channel = result.peer.channel_id ?? "none";
+      const catchUp = result.peer.last_catch_up_at ? ` last_catch_up=${result.peer.last_catch_up_at}` : "";
+      console.log(`peer: label=${label} channel=${channel} peers=${peers.length}${catchUp}`);
+      if (result.peer.legacy_label) {
+        console.log(`  legacy machine label ${JSON.stringify(result.peer.legacy_label)} is not a peer label; run scripts/ccdm peer label <label> before setting up a peer`);
+      }
+      for (const peer of peers) {
+        const ignored = peer.ignored ? " ignored (own bot)" : "";
+        console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      if (result.peer.channel_id && result.peer.channel_exists === false) {
+        console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
+      }
+      if (result.peer.channel_id && Array.isArray(result.peer.missing_permissions) && result.peer.missing_permissions.length) {
+        console.log(`warning: peer channel ${result.peer.channel_id} missing root permissions: ${result.peer.missing_permissions.join(", ")}`);
+      }
+      if (result.peer.channel_id && result.peer.everyone_can_view === true) {
+        console.log(`warning: peer channel ${result.peer.channel_id} is visible to @everyone`);
+      }
+    }
+  }
+}
+
+function formatAgentConversation(conversation) {
+  const suffix = conversation.thread_id ?? conversation.thread;
+  const base = suffix ? `${conversation.project}/${suffix}` : conversation.project;
+  return conversation.machine ? `${conversation.machine}:${base}` : base;
 }
 
 // Thread Conversations are enabled once the supervisor is installed, configured, or connected.
 function threadsEnabled(result) {
-  if (result.supervisor?.connected || fs.existsSync(path.join(os.homedir(), THREAD_SUPERVISOR_PLIST))) return true;
+  if (result.supervisor?.connected || serviceInstalled("thread-supervisor")) return true;
   try {
     return Object.hasOwn(JSON.parse(fs.readFileSync(registryPath(), "utf8")), "thread_session_caps");
   } catch {

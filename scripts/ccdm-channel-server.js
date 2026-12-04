@@ -16,8 +16,8 @@
 //   CCDM_THREAD_ID            set by start-thread-session.sh: this session serves that thread
 //   CCDM_THREAD_PROVIDER      the thread's provider (`claude`)
 //   CCDM_THREAD_BOOTSTRAP_FILE  the Thread Supervisor's bootstrap for this launch
-//   CCDM_THREAD_TMUX          this thread session's own tmux session
-//   CCDM_THREAD_ACTIVITY_FILE   this launch's activity.json: turn_running on each notification, paused, turn_replied
+//   CCDM_ACTIVITY_FILE          a channel launch's activity.json: turn_running, paused, turn_replied
+//   CCDM_THREAD_ACTIVITY_FILE   a thread launch's activity.json: turn_running on each notification, paused, turn_replied
 //
 // In thread mode the server says hello as the `thread` role, so its Session
 // Scope is the thread alone. It holds live events until the supervisor's
@@ -43,10 +43,9 @@
 // `context_pct`, or omit it when the file is missing or unreadable.
 //
 // Router `command` events run here, never as a Claude turn: /compact and
-// /clear are typed into this session's own tmux pane through
-// send-claude-command.sh, /pause queues inbound events until /unpause, and
-// /restart relaunches this project (never root) through stop-session.sh and
-// start-session.sh.
+// /clear are typed into this session's own terminal through
+// `ccdm send-claude-command`, /pause queues inbound events until /unpause, and
+// /restart relaunches this project (never root) through `ccdm restart-session`.
 //
 // Conversation Reminder events are recorded here through the reminder
 // adapter module (owner interactions, delivered replies, input requests, and
@@ -54,15 +53,34 @@
 // capability marker `<reminder state>/capabilities/<project>.json` proves this
 // live process only: it is written after the Router hello and removed when
 // this process exits or its Router session ends.
-const { execFile, spawn } = require("node:child_process");
-const { readFileSync, renameSync, rmSync, writeFileSync } = require("node:fs");
-const { chmod, mkdir, readFile, rm, stat, writeFile } = require("node:fs/promises");
+const { execFile } = require("node:child_process");
+const { readFileSync, rmSync, watch } = require("node:fs");
+const { readFile, rm, stat, writeFile } = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
+const { writeFileAtomic, writeFileAtomicSync } = require("./platform/atomic.js");
+const { hookCommand } = require("./platform/hooks.js");
+const { stateRoot } = require("./platform/paths.js");
+const { onShutdown, processStartTime } = require("./platform/process.js");
+const { ensurePrivateDir, isPrivateFile } = require("./platform/privacy.js");
+const { pythonInvocation } = require("./platform/tools.js");
+const { scheduleProjectRestart } = require("./lib/restart-helper.js");
+const sessionHost = require("./lib/session-host.js");
 const reminder = require("./conversation-reminder-adapter.js");
 const { RouterClient } = require("./router/client.js");
-const { markPaused, markReplied, markTurn } = require("./thread-activity.js");
+const {
+  AGENT_MESSAGE_TOOLS,
+  AGENT_MESSAGE_TRUST_NOTE,
+  agentMessageLabel,
+  createAgentDeliveryHandler,
+  formatAgentReplyResult,
+  formatAgentRequestResult,
+  formatAgentTargets,
+  isExpiredAgentRequest,
+  requestAgentIdempotent,
+} = require("./agent-messages-session.js");
+const { clearAgentStarted, markPaused, markReplied, markTurn, resetActivity } = require("./thread-activity.js");
 const { createEmergencyGateway } = require("./router/emergency.js");
 const modelInfo = require("./model-info.js");
 
@@ -84,34 +102,80 @@ const ROOT_INSTRUCTIONS = [
   "",
   "You are the CCDM root agent. Messages arrive from root channels and from bot mentions in registered project channels. fetch_messages, read_last_x_messages_in_channel, and export_message_range read any root or registered project channel; reply, react, and edit_message act there as the root bot.",
 ].join("\n");
+const AGENT_MESSAGE_INSTRUCTIONS = [
+  'Agent Messages arrive as <channel source="ccdm" sender="agent" agent_message="request|reply|notice" request_id="..." from_project="..." from_conversation="..." user="..." ts="..."> (with machine="..." when from or about a Peer Machine, and message_id when a record post exists).',
+  "Use list_agent_targets to see granted projects and live conversations, send_agent_request(target, text, timeout_minutes?) to send an Agent Request, and send_agent_reply(request_id, text) to answer one open Agent Request addressed to this conversation.",
+  AGENT_MESSAGE_TRUST_NOTE,
+].join(" ");
 
 const ROOT = process.env.CCDM_ROUTER_ROLE === "root";
 const THREAD_ID = ROOT ? "" : process.env.CCDM_THREAD_ID || "";
 const THREAD = Boolean(THREAD_ID);
+const ACTIVITY_FILE = ROOT ? "" : (process.env.CCDM_ACTIVITY_FILE || process.env.CCDM_THREAD_ACTIVITY_FILE || "");
 // A new launch starts unpaused, whatever the last one left in activity.json.
-if (THREAD) markPaused(process.env.CCDM_THREAD_ACTIVITY_FILE, false);
+// A channel launch also starts with no turn running; a thread launch leaves
+// turn_running unset until its bootstrap finishes so eviction treats it as busy.
+if (THREAD) {
+  markPaused(ACTIVITY_FILE, false);
+  clearAgentStarted(ACTIVITY_FILE);
+} else if (ACTIVITY_FILE) resetActivity(ACTIVITY_FILE);
 // Mirrors COMMANDS and THREAD_COMMANDS in scripts/router/inbound.js.
 const RELAYED_COMMANDS = THREAD ? "/pause, /unpause and /compact" : "/pause, /unpause, /compact, /clear and /restart";
-const RELAY_INSTRUCTIONS = `Discord relays only ${RELAYED_COMMANDS} as commands; any other slash command the owner sends arrives as a plain message and does not run. When the owner sends one, or asks you to run one (such as a skill only they may invoke), type it into your own tmux pane: tmux send-keys -t "$TMUX_PANE" -l '/<command>' && tmux send-keys -t "$TMUX_PANE" Enter. It runs when your current turn ends.`;
+// Claude's working directory is the project, so Windows names the checkout in full.
+// Git Bash runs the `ccdm` entry; PowerShell would need `ccdm.cmd`, which is why this names the tool.
+const TYPE_INTO_OWN_SESSION = process.platform === "win32"
+  ? `session with the Bash tool: "${ROOT_DIR.replace(/\\/g, "/")}/scripts/ccdm" session send "$CCDM_SESSION_NAME" --literal '/<command>' --enter`
+  : `tmux pane: tmux send-keys -t "$TMUX_PANE" -l '/<command>' && tmux send-keys -t "$TMUX_PANE" Enter`;
+const RELAY_INSTRUCTIONS = `Discord relays only ${RELAYED_COMMANDS} as commands; any other slash command the owner sends arrives as a plain message and does not run. When the owner sends one, or asks you to run one (such as a skill only they may invoke), type it into your own ${TYPE_INTO_OWN_SESSION}. It runs when your current turn ends.`;
 // A project's channel session and a thread session record reminder events;
 // only the channel session proves the project's capability.
 const REMINDERS = !ROOT;
 const CAPABILITY = REMINDERS && !THREAD;
 
 const REMINDER_PROJECT_ROOT = process.env.CCDM_REMINDER_PROJECT_ROOT || path.dirname(__dirname);
-const REMINDER_STATE_DIR = process.env.CCDM_REMINDER_STATE_DIR || path.join(os.homedir(), ".local", "state", "ccdm", "conversation-reminders");
+const REMINDER_STATE_DIR = process.env.CCDM_REMINDER_STATE_DIR || path.join(stateRoot(), "conversation-reminders");
 const REGISTRY_PATH = path.join(REMINDER_PROJECT_ROOT, "registry.json");
 const LAUNCH_ID = process.env.CCDM_CLAUDE_LAUNCH_ID || "";
 const capabilityPath = path.join(REMINDER_STATE_DIR, "capabilities", `${process.env.CCDM_CLAUDE_PROJECT || ""}.json`);
+// With the pid, names this process in its marker. Null on POSIX, where the pid alone does.
+const STARTED_AT = CAPABILITY ? processStartTime(process.pid) : null;
 
 // Owner messages this session may answer, by message ID.
 const interactions = new Map();
 // The last delivered input-needed reply, until the owner answers it.
 let inputNeededMarker = null;
+// A turn started by delivering an Agent Message records no Conversation
+// Reminder reply receipts until owner input joins it or the turn ends.
+let agentStartedTurn = false;
+let agentTurnBaselineEndAt = null;
+
+function readActivityRecord() {
+  if (!ACTIVITY_FILE) return null;
+  try {
+    const record = JSON.parse(readFileSync(ACTIVITY_FILE, "utf8"));
+    return record && typeof record === "object" ? record : null;
+  } catch (error) {
+    return error?.code === "ENOENT" ? {} : null;
+  }
+}
+
+function isAgentStartedTurn() {
+  if (!agentStartedTurn) return false;
+  if (!ACTIVITY_FILE) return true;
+  const record = readActivityRecord();
+  if (!record) return true;
+  if (record.turn_running === false || (record.last_turn_end_at ?? null) !== agentTurnBaselineEndAt) {
+    agentStartedTurn = false;
+    agentTurnBaselineEndAt = null;
+    return false;
+  }
+  return true;
+}
 
 function removeCapabilityMarker() {
   try {
-    if (JSON.parse(readFileSync(capabilityPath, "utf8")).pid === process.pid) rmSync(capabilityPath, { force: true });
+    const marker = JSON.parse(readFileSync(capabilityPath, "utf8"));
+    if (marker.pid === process.pid && (marker.started_at ?? null) === STARTED_AT) rmSync(capabilityPath, { force: true });
   } catch { /* Absent or replaced markers need no cleanup. */ }
 }
 
@@ -119,10 +183,10 @@ async function hasCommandHooks() {
   const file = process.env.CCDM_CLAUDE_HOOK_SETTINGS;
   if (!file) return false;
   try {
-    if ((await stat(file)).mode & 0o077) return false;
+    if (!isPrivateFile(file)) return false;
     const settings = JSON.parse(await readFile(file, "utf8"));
     if (settings.enabledPlugins?.["discord@claude-plugins-official"] !== false) return false;
-    const expected = `node '${path.join(REMINDER_PROJECT_ROOT, "scripts", "claude-reminder-hook.js")}'`;
+    const expected = hookCommand(path.join(REMINDER_PROJECT_ROOT, "scripts", "claude-reminder-hook.js"));
     return ["SessionStart", "Stop", "StopFailure", "SessionEnd"].every(event =>
       settings.hooks?.[event]?.some(group => group.hooks?.some(hook =>
         hook.type === "command" && hook.command === expected,
@@ -150,11 +214,8 @@ async function writeCapabilityMarker(granted) {
     await rm(capabilityPath, { force: true });
     return;
   }
-  const directory = path.dirname(capabilityPath);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  await chmod(directory, 0o700);
-  const tmp = `${capabilityPath}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify({
+  await ensurePrivateDir(path.dirname(capabilityPath));
+  await writeFileAtomic(capabilityPath, JSON.stringify({
     schema_version: 1,
     project: assignment.project,
     channel_id: assignment.channel_id,
@@ -165,8 +226,8 @@ async function writeCapabilityMarker(granted) {
     reply_tool_verified: true,
     launch_id: LAUNCH_ID,
     pid: process.pid,
-  }) + "\n", { mode: 0o600 });
-  renameSync(tmp, capabilityPath);
+    started_at: STARTED_AT,
+  }) + "\n");
 }
 
 // An owner message opens an interaction the reply tool can name (by
@@ -204,8 +265,9 @@ async function recordOwnerMessage(event, answeredAs = event.message_id) {
 
 // A delivered reply that names an owner interaction in this channel is a
 // Conversation Reminder receipt; the last part of an input-needed reply arms
-// the question.
-async function recordDeliveredReply(input, result) {
+// the question. Replies during an agent-started turn record no receipt.
+async function recordDeliveredReply(input, result, { agentTurn = isAgentStartedTurn() } = {}) {
+  if (agentTurn) return;
   const context = interactions.get(input.conversation_interaction_id);
   if (!context || input.chat_id !== (context.conversation_id || context.channel_id)) return;
   const ids = result.message_ids?.length ? result.message_ids : [result.message_id];
@@ -256,8 +318,7 @@ async function saveAttachment(attachment) {
   const name = attachment.name ?? attachment.id;
   const ext = (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : "bin").replace(/[^a-zA-Z0-9]/g, "") || "bin";
   const inbox = path.join(process.env.CCDM_ROUTER_STATE_DIR || "", "inbox", process.env.CCDM_CLAUDE_PROJECT || "");
-  await mkdir(inbox, { recursive: true, mode: 0o700 });
-  await chmod(inbox, 0o700);
+  await ensurePrivateDir(inbox);
   const file = path.join(inbox, `${Date.now()}-${attachment.id}.${ext}`);
   await writeFile(file, bytes, { mode: 0o600 });
   return file;
@@ -376,8 +437,8 @@ if (!ROOT && !THREAD) {
     description: "Hand a side task off to a new Thread Conversation under this channel, with its own agent session. Optionally override the provider, account, model, or effort, and pass first_message to start the thread's session with it at once. Returns the new thread's id.",
     properties: {
       name: { type: "string", description: "Thread name (1-100 characters)." },
-      provider: { type: "string", enum: ["claude", "codex"], description: "Thread provider. Defaults to the project's." },
-      account: { type: "string", description: "An account alias from the provider's claude_accounts or codex_accounts." },
+      provider: { type: "string", enum: ["claude", "codex", "gemini"], description: "Thread provider. Defaults to the project's." },
+      account: { type: "string", description: "An account alias from the provider's claude_accounts, codex_accounts or gemini_accounts." },
       model: { type: "string", description: "Model name for the thread's session." },
       effort: { type: "string", description: "Reasoning effort for the thread's session." },
       first_message: { type: "string", description: "The task: the thread's first message, which starts its session at once." },
@@ -385,6 +446,44 @@ if (!ROOT && !THREAD) {
     },
     required: ["name"],
     run: createThread,
+  };
+}
+
+if (!ROOT) {
+  TOOLS.send_agent_request = {
+    description: AGENT_MESSAGE_TOOLS.send_agent_request.description,
+    properties: AGENT_MESSAGE_TOOLS.send_agent_request.properties,
+    required: AGENT_MESSAGE_TOOLS.send_agent_request.required,
+    run: async (router, input) => {
+      const result = await requestAgentIdempotent(() => router, "agent_request", {
+        target: input.target,
+        text: input.text,
+        ...(input.timeout_minutes !== undefined ? { timeout_minutes: input.timeout_minutes } : {}),
+        context_pct: contextPct(),
+      });
+      return formatAgentRequestResult(result);
+    },
+  };
+  TOOLS.send_agent_reply = {
+    description: AGENT_MESSAGE_TOOLS.send_agent_reply.description,
+    properties: AGENT_MESSAGE_TOOLS.send_agent_reply.properties,
+    required: AGENT_MESSAGE_TOOLS.send_agent_reply.required,
+    run: async (router, input) => {
+      const result = await requestAgentIdempotent(() => router, "agent_reply", {
+        request_id: input.request_id,
+        text: input.text,
+        context_pct: contextPct(),
+      });
+      return formatAgentReplyResult(result);
+    },
+  };
+  TOOLS.list_agent_targets = {
+    description: AGENT_MESSAGE_TOOLS.list_agent_targets.description,
+    properties: AGENT_MESSAGE_TOOLS.list_agent_targets.properties,
+    required: AGENT_MESSAGE_TOOLS.list_agent_targets.required,
+    op: "agent_targets",
+    args: () => ({}),
+    format: formatAgentTargets,
   };
 }
 
@@ -409,9 +508,7 @@ function send(frame) {
 function reportReady(outcome) {
   const file = process.env.CCDM_CHANNEL_READY_FILE;
   if (!file) return;
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(outcome)}\n`, { mode: 0o600 });
-  renameSync(tmp, file);
+  writeFileAtomicSync(file, `${JSON.stringify(outcome)}\n`);
 }
 
 function attachmentMeta(attachments = []) {
@@ -429,6 +526,26 @@ function senderMeta(author) {
 }
 
 function notification(kind, event) {
+  if (kind === "agent_message") {
+    const party = event.from || event.target;
+    const chatId = event.post?.channel_id || (THREAD ? THREAD_ID : scope.channel_id);
+    const content = event.text || (event.kind === "notice" && event.outcome ? `Agent Request ${event.request_id} ${event.outcome}` : "");
+    return {
+      content,
+      meta: {
+        ...(chatId ? { chat_id: chatId } : {}),
+        sender: "agent",
+        agent_message: event.kind,
+        request_id: event.request_id,
+        ...(party?.project ? { from_project: party.project } : {}),
+        ...(party ? { from_conversation: party.thread_id || party.thread || "channel" } : {}),
+        ...(party?.machine ? { machine: party.machine } : {}),
+        user: agentMessageLabel(party),
+        ts: event.ts,
+        ...(event.post?.message_id ? { message_id: event.post.message_id } : {}),
+      },
+    };
+  }
   if (kind === "message") {
     return {
       content: event.content || (event.attachments?.length ? "(attachment)" : ""),
@@ -488,51 +605,58 @@ function bootstrapNotification(bootstrap) {
   };
 }
 
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, "'\\''")}'`;
+// This thread's own session. The suffix keeps a name inherited from elsewhere, such
+// as the project's session, from receiving the thread's command.
+function ownThreadSession() {
+  const name = process.env.CCDM_SESSION_NAME;
+  return name?.endsWith(`-t-${THREAD_ID}`) ? name : undefined;
 }
 
-// A thread session types the command into its own pane, never the project's.
-function typeIntoOwnPane(command) {
-  const target = `=${process.env.CCDM_THREAD_TMUX}:`;
-  const tmux = args => new Promise((resolve, reject) => {
-    execFile("tmux", args, (error, stdout, stderr) => error ? reject(new Error(stderr.trim() || error.message)) : resolve(stdout));
-  });
-  if (!process.env.CCDM_THREAD_TMUX) return Promise.reject(new Error("this thread session has no tmux session"));
-  return tmux(["send-keys", "-t", target, "-l", `/${command}`]).then(() => tmux(["send-keys", "-t", target, "Enter"]));
+// A thread session types the command into its own session, never the project's.
+async function typeIntoOwnSession(command) {
+  const session = ownThreadSession();
+  if (!session) throw new Error(process.platform === "win32" ? "this thread session has no session name" : "this thread session has no tmux session");
+  await sessionHost.sendText(session, `/${command}`);
+  await sessionHost.sendKey(session, "Enter");
 }
 
 function relayClaudeCommand(project, command) {
-  if (THREAD) return typeIntoOwnPane(command);
+  if (THREAD) return typeIntoOwnSession(command);
   return new Promise((resolve, reject) => {
-    execFile(path.join(ROOT_DIR, "scripts", "send-claude-command.sh"), ["--project", project, command], (error, stdout, stderr) => {
+    execFile(...pythonInvocation([path.join(ROOT_DIR, "scripts", "ccdm.py"), "send-claude-command", "--project", project, command]), (error, stdout, stderr) => {
       if (error) reject(new Error(stderr.trim() || error.message));
       else resolve(stdout);
     });
   });
 }
 
-// Stopping the session kills this process tree, so the restart runs in a
-// backgrounded subshell that the launching shell leaves behind.
-function scheduleRestart(project) {
-  const logPath = path.join(os.tmpdir(), `ccdm-restart-${project.replace(/[^a-zA-Z0-9._-]/g, "_")}.log`);
-  const steps = [
-    `cd ${shellQuote(ROOT_DIR)}`,
-    `./scripts/stop-session.sh ${shellQuote(project)}`,
-    `./scripts/start-session.sh ${shellQuote(project)}`,
-  ].join(" && ");
-  const child = spawn("/bin/sh", ["-c", `(${steps}) >> ${shellQuote(logPath)} 2>&1 &`], { detached: true, env: process.env, stdio: "ignore" });
-  child.unref();
-  return logPath;
-}
-
 // Reminder events are recorded in arrival order, after any stranded outbox.
 let reminderEvents = REMINDERS ? reminder.drainOutbox() : Promise.resolve();
 if (CAPABILITY) process.on("exit", removeCapabilityMarker);
-for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => process.exit(0));
+onShutdown(() => process.exit(0));
+
+// `--ccdm-key-file` only lets stop paths find this server by its command line
+// on Windows. The key still comes from CCDM_ROUTER_KEY_FILE, so the two must agree.
+function keyFileFlagProblem() {
+  const at = process.argv.indexOf("--ccdm-key-file");
+  if (at === -1) return "";
+  const flag = process.argv[at + 1];
+  if (!flag) return "--ccdm-key-file needs a path";
+  const fromEnv = process.env.CCDM_ROUTER_KEY_FILE;
+  if (!fromEnv) return "";
+  const canonical = file => (process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file));
+  return canonical(flag) === canonical(fromEnv) ? ""
+    : `--ccdm-key-file ${flag} and CCDM_ROUTER_KEY_FILE ${fromEnv} name different files`;
+}
 
 function main() {
   const project = process.env.CCDM_CLAUDE_PROJECT;
+  const flagProblem = keyFileFlagProblem();
+  if (flagProblem) {
+    reportReady({ ok: false, error: flagProblem });
+    process.stderr.write(`ccdm channel: ${flagProblem}\n`);
+    process.exit(1);
+  }
   let key;
   try {
     key = readFileSync(process.env.CCDM_ROUTER_KEY_FILE, "utf8").trim();
@@ -548,6 +672,7 @@ function main() {
   }) : null;
   const router = new RouterClient({ project, key, role: ROOT ? "root" : THREAD ? "thread" : "project",
     ...(THREAD ? { threadId: THREAD_ID, provider: process.env.CCDM_THREAD_PROVIDER || "claude" } : {}),
+    ...(!ROOT ? { capabilities: ["agent_messages"] } : {}),
     ...(fallback ? { beforeHello: () => fallback.release() } : {}) });
   fallback?.watch(router);
   const request = fallback ? fallback.request(router) : (op, args) => router.request(op, args);
@@ -564,8 +689,21 @@ function main() {
   let initialized = false;
   const queued = [];
   // Each delivered notification starts a Claude turn; the Stop and StopFailure hooks end it.
+  // Agent Messages flag an agent-started turn in activity.json; owner (or thread driver)
+  // input joining the turn clears the flag so that turn's end settles normally.
   const deliverNotification = params => {
-    if (THREAD) markTurn(process.env.CCDM_THREAD_ACTIVITY_FILE, true);
+    const sender = params?.meta?.sender;
+    const isAgent = sender === "agent";
+    const isOwner = sender === "owner";
+    const isGuestMessage = sender === "guest" && !params?.meta?.reaction;
+    if (isOwner) {
+      agentStartedTurn = false;
+      agentTurnBaselineEndAt = null;
+    }
+    if (ACTIVITY_FILE) {
+      const agentStarted = isAgent ? true : (isOwner || isGuestMessage || !sender) ? false : undefined;
+      markTurn(ACTIVITY_FILE, true, "completed", agentStarted === undefined ? {} : { agentStarted });
+    }
     send({ method: "notifications/claude/channel", params });
   };
   const channelNotify = params => {
@@ -582,6 +720,75 @@ function main() {
   const pausedEvents = [];
   // A thread session holds live events until its bootstrap is delivered.
   let held = THREAD ? [] : null;
+  // Agent Messages never steer a running turn: they wait in FIFO order for
+  // initialization, thread bootstrap, /unpause, and an idle turn-activity record,
+  // delivering one per turn end and dropping requests that expire while held.
+  const pendingAgentMessages = [];
+  let idleWatcher = null;
+  let idleTimer = null;
+  const isTurnRunning = () => {
+    if (!ACTIVITY_FILE) return false;
+    const record = readActivityRecord();
+    return record === null ? true : record.turn_running === true;
+  };
+  const pruneExpiredAgentRequests = () => {
+    const now = Date.now();
+    for (let i = pendingAgentMessages.length - 1; i >= 0; i -= 1) {
+      if (isExpiredAgentRequest(pendingAgentMessages[i], now)) pendingAgentMessages.splice(i, 1);
+    }
+  };
+  const stopIdleWatch = () => {
+    if (idleWatcher) {
+      try { idleWatcher.close(); } catch { /* Already closed. */ }
+      idleWatcher = null;
+    }
+    if (idleTimer) {
+      clearInterval(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const ensureIdleWatch = () => {
+    if (idleTimer) return;
+    if (ACTIVITY_FILE) {
+      try {
+        idleWatcher = watch(path.dirname(ACTIVITY_FILE), () => tryDeliverAgentMessage());
+        idleWatcher.on("error", () => {
+          if (idleWatcher) {
+            try { idleWatcher.close(); } catch { /* Ignore. */ }
+            idleWatcher = null;
+          }
+        });
+      } catch {
+        idleWatcher = null;
+      }
+    }
+    idleTimer = setInterval(() => tryDeliverAgentMessage(), 50);
+  };
+  const tryDeliverAgentMessage = () => {
+    for (;;) {
+      pruneExpiredAgentRequests();
+      if (pendingAgentMessages.length === 0 || !initialized || held || paused) {
+        stopIdleWatch();
+        return;
+      }
+      if (isTurnRunning()) {
+        ensureIdleWatch();
+        return;
+      }
+      const next = pendingAgentMessages.shift();
+      agentTurnBaselineEndAt = readActivityRecord()?.last_turn_end_at ?? null;
+      agentStartedTurn = true;
+      deliverNotification(notification("agent_message", next));
+      if (pendingAgentMessages.length === 0) {
+        stopIdleWatch();
+        return;
+      }
+      if (ACTIVITY_FILE) {
+        ensureIdleWatch();
+        return;
+      }
+    }
+  };
   const deliver = kind => event => {
     if (held) held.push([kind, event]);
     else if (paused) pausedEvents.push([kind, event]);
@@ -608,6 +815,7 @@ function main() {
       const pending = held.filter(([kind, event]) => !(kind === "message" && included.has(event.message_id)));
       held = null;
       for (const [kind, event] of pending) deliver(kind)(event);
+      tryDeliverAgentMessage();
     });
   }
   router.on("message", event => {
@@ -618,6 +826,15 @@ function main() {
     deliver("message")(event);
   });
   router.on("reaction", deliver("reaction"));
+  router.on("agent_message", createAgentDeliveryHandler({
+    shouldIgnore: () => ROOT,
+    ack: deliveryId => router.request("agent_message_ack", { delivery_id: deliveryId }),
+    deliver: event => {
+      pendingAgentMessages.push(event);
+      tryDeliverAgentMessage();
+    },
+    onError: message => process.stderr.write(`ccdm channel: ${message}\n`),
+  }));
 
   // Commands run one at a time, in arrival order, and acknowledge like the
   // Codex bridge: a reaction on the command, then a short reply.
@@ -626,14 +843,16 @@ function main() {
   const COMMANDS = {
     pause: async event => {
       paused = true;
-      if (THREAD) markPaused(process.env.CCDM_THREAD_ACTIVITY_FILE, true);
+      stopIdleWatch();
+      if (ACTIVITY_FILE) markPaused(ACTIVITY_FILE, true);
       await react(event, "⏸️");
       await say(event, "Session paused. New messages will be queued.");
     },
     unpause: async event => {
       paused = false;
-      if (THREAD) markPaused(process.env.CCDM_THREAD_ACTIVITY_FILE, false);
+      if (ACTIVITY_FILE) markPaused(ACTIVITY_FILE, false);
       for (const [kind, queuedEvent] of pausedEvents.splice(0)) notify(kind, queuedEvent);
+      tryDeliverAgentMessage();
       await react(event, "▶️");
       await say(event, "Session unpaused.");
     },
@@ -642,8 +861,13 @@ function main() {
     restart: async event => {
       await react(event, "🔄");
       await say(event, "Restarting session — fresh session coming up.");
-      const logPath = scheduleRestart(project);
-      process.stderr.write(`ccdm channel: restart scheduled for '${project}'; log: ${logPath}\n`);
+      try {
+        // Stopping the session ends this process, so the helper runs outside it.
+        const logPath = await scheduleProjectRestart(project);
+        process.stderr.write(`ccdm channel: restart scheduled for '${project}'; log: ${logPath}\n`);
+      } catch (error) {
+        await say(event, `**Error:** Failed to restart — ${error.message}`);
+      }
     },
   };
   async function relayAcknowledged(event, name) {
@@ -711,13 +935,14 @@ function main() {
       if (tool.run) {
         text = await tool.run(router, input);
       } else {
+        const agentTurn = isAgentStartedTurn();
         const result = await request(tool.op, tool.args(input));
-        // The thread's turn has replied, recorded in its activity file.
-        if (THREAD && tool.op === "reply") markReplied(process.env.CCDM_THREAD_ACTIVITY_FILE);
+        // Record that the turn has replied in this launch's activity file.
+        if (ACTIVITY_FILE && tool.op === "reply") markReplied(ACTIVITY_FILE);
         // Record the receipt before Claude sees the result, so the Stop hook
         // that follows the turn finds it.
         await reminderEvents;
-        await tool.delivered?.(input, result).catch(error => {
+        await tool.delivered?.(input, result, { agentTurn }).catch(error => {
           process.stderr.write(`ccdm channel: receipt recording failed: ${error.message}\n`);
         });
         text = tool.format(result);
@@ -743,12 +968,13 @@ function main() {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {}, experimental: { "claude/channel": {} } },
         serverInfo: { name: "ccdm", version: "1.0.0" },
-        instructions: ROOT ? ROOT_INSTRUCTIONS : `${INSTRUCTIONS}\n\n${RELAY_INSTRUCTIONS}`,
+        instructions: ROOT ? ROOT_INSTRUCTIONS : `${INSTRUCTIONS}\n\n${AGENT_MESSAGE_INSTRUCTIONS}\n\n${RELAY_INSTRUCTIONS}`,
       } });
     }
     if (method === "notifications/initialized") {
       initialized = true;
       for (const params of queued.splice(0)) deliverNotification(params);
+      tryDeliverAgentMessage();
       return;
     }
     if (method === "tools/list") {
@@ -763,6 +989,7 @@ function main() {
   });
   // Claude closes stdin when the session ends: leave the Router with it.
   lines.on("close", () => {
+    stopIdleWatch();
     router.close();
     process.exit(0);
   });

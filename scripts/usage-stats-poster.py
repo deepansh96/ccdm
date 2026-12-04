@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Post a text-only Claude, Codex and Antigravity Usage Report to one Discord channel."""
+"""Post a text-only Claude, Codex, Antigravity and Others Usage Report to one Discord channel."""
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import http.client
 import json
@@ -11,12 +10,14 @@ import math
 import os
 import re
 import stat
+import queue
 import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import sqlite3
 from decimal import Decimal, InvalidOperation
@@ -28,11 +29,27 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from ccdmlib.platform import credentials as claude_credentials  # noqa: E402
+from ccdmlib.platform import exe, filelock, paths, proc  # noqa: E402
+from ccdmlib.platform.private_fs import ensure_private_dir, fix_hint, is_private  # noqa: E402
+
+WIN32 = sys.platform == "win32"
+# Windows runs on the same accounts as the Mac, which stays the only poster.
+COLLECT_ONLY_PLATFORM = WIN32
+COLLECT_ONLY_MESSAGE = "Windows collects usage only; run with --collect-only"
 ROOT_DIR = SCRIPT_DIR.parent
 DEFAULT_CONFIG_PATH = ROOT_DIR / ".usage-stats-poster.json"
 REGISTRY_PATH = ROOT_DIR / "registry.json"
-PLAIN_CLAUDE_SERVICE = "Claude Code-credentials"
-DEFAULT_HISTORY_DB_PATH = Path.home() / "Library" / "Application Support" / "CCDM" / "usage-stats" / "history.sqlite3"
+PLAIN_CLAUDE_SERVICE = claude_credentials.PLAIN_KEYCHAIN_SERVICE
+DEFAULT_HISTORY_DB_PATH = (
+    paths.state_root() / "usage-stats" / "history.sqlite3"
+    if WIN32
+    else Path.home() / "Library" / "Application Support" / "CCDM" / "usage-stats" / "history.sqlite3"
+)
 HISTORY_RETENTION_DAYS = 365
 HISTORY_WARNING_BYTES = 5 * 1024 * 1024 * 1024
 HISTORY_WARNING_INTERVAL = timedelta(hours=24)
@@ -63,6 +80,20 @@ DEEPSEEK_AMOUNT_PATTERN = re.compile(r"^\d{1,24}(?:\.\d{1,8})?$")
 # balance row in any other currency is treated as malformed rather than shown.
 DEEPSEEK_CURRENCIES = ("CNY", "USD")
 DEEPSEEK_KEY_PATTERN = re.compile(r"^sk-[A-Za-z0-9_-]+$")
+OPENROUTER_MARKER_NAME = "ccdm-openrouter.json"
+OPENROUTER_KEY_NAME = "api-key"
+OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai"
+OPENROUTER_CREDITS_ENDPOINT = "/api/v1/credits"
+OPENROUTER_KEY_ENDPOINT = "/api/v1/key"
+OPENROUTER_MARKER_MAX_BYTES = 4 * 1024
+OPENROUTER_KEY_MAX_BYTES = 4 * 1024
+OPENROUTER_RESPONSE_MAX_BYTES = 64 * 1024
+OPENROUTER_MAX_USD = 1e12
+OPENROUTER_KEY_PATTERN = re.compile(r"^sk-or-v1-[A-Za-z0-9_-]+$")
+OPENROUTER_FOOTER = "*Balance: whole account · Key spend: this API key*"
+OPENROUTER_BALANCE_ONLY_FOOTER = "*Balance: whole account*"
+OTHERS_FIELD_NAME = "Others"
+OTHERS_SOURCES = frozenset({"deepseek", "openrouter"})
 HISTORY_SCHEMA_VERSION = 1
 CLAUDE_PRICES = {
     "claude-haiku-4-5": (1.0, 5.0),
@@ -258,30 +289,22 @@ def get_claude_api_stats(config_dir, label, now=None, estimate=None):
     ])
 
 
-def _read_oauth_credential(service):
-    try:
-        result = subprocess.run(
-            ["security", "find-generic-password", "-s", service, "-w"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    try:
-        credential = json.loads(result.stdout.strip())
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(credential, dict):
-        return None
-    oauth = credential.get("claudeAiOauth")
-    if not isinstance(oauth, dict):
-        return None
-    if not isinstance(oauth.get("accessToken"), str) or not oauth["accessToken"]:
-        return None
-    return oauth
+CREDENTIAL_PROBLEMS = "credential-file-problems"
+CREDENTIAL_NOTICES = "credential-file-notices"
+
+
+def _read_oauth_credential(service, cache=None):
+    if not isinstance(service, claude_credentials.CredentialFile):
+        return claude_credentials.read_keychain_item(service)
+    cache = {} if cache is None else cache
+    result = claude_credentials.read_credentials_file(service.config_dir)
+    cache.setdefault(CREDENTIAL_PROBLEMS, {})[service] = result.reason
+    noticed = cache.setdefault(CREDENTIAL_NOTICES, set())
+    for line in (*result.refusals, *result.warnings):
+        if line not in noticed:
+            noticed.add(line)
+            print(f"Warning: {line}", file=sys.stderr)
+    return result.oauth
 
 
 def _request_json(base_url, endpoint, headers, label):
@@ -304,7 +327,7 @@ def _request_json(base_url, endpoint, headers, label):
 def claude_oauth_account(config_json_path):
     """Return the ``oauthAccount`` Claude Code stored for a home, if any."""
     try:
-        data = json.loads(Path(config_json_path).read_text())
+        data = json.loads(Path(config_json_path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
@@ -347,33 +370,49 @@ def _read_oauth_credentials(services, cache=None):
     cache = {} if cache is None else cache
     for service in services:
         if service not in cache:
-            cache[service] = _read_oauth_credential(service)
+            cache[service] = _read_oauth_credential(service, cache)
     credentials = [cache[service] for service in services if cache[service]]
     return sorted(credentials, key=_oauth_expiry, reverse=True)
 
 
 def claude_home_services(config_dir):
-    """Keychain services that can hold one Claude home's login, hashed first.
-
-    Claude Code keeps a home's OAuth credential in ``Claude Code-credentials``
-    when ``CLAUDE_CONFIG_DIR`` is unset, and in
-    ``Claude Code-credentials-<first 8 hex of sha256(dir path)>`` when the
-    variable is set explicitly. Remote logins always set the variable, even
-    for ``~/.claude``, while default sessions do not, so ``~/.claude`` can
-    have a live credential in either item.
-    """
-    hashed = f"{PLAIN_CLAUDE_SERVICE}-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:8]
-    if config_dir == Path.home() / ".claude":
-        return [hashed, PLAIN_CLAUDE_SERVICE]
-    return [hashed]
+    """Where one Claude home's login can be: Keychain items, hashed first, or its file."""
+    if claude_credentials.uses_keychain():
+        return claude_credentials.keychain_services(config_dir)
+    return [claude_credentials.credential_file(config_dir)]
 
 
-def discover_claude_accounts():
+def _claude_account_aliases(registry):
+    """Map each ``claude_accounts`` home (resolved) to its first alias."""
+    accounts = registry.get("claude_accounts") if isinstance(registry, dict) else None
+    aliases = {}
+    if not isinstance(accounts, dict):
+        return aliases
+    for alias, raw_home in accounts.items():
+        if not isinstance(alias, str) or not alias.strip() or not isinstance(raw_home, str) or not raw_home.strip():
+            continue
+        try:
+            home = Path(raw_home).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        aliases.setdefault(home, alias)
+    return aliases
+
+
+def _claude_home_label(aliases, config_dir, fallback):
+    try:
+        return aliases.get(config_dir.resolve(), fallback)
+    except (OSError, RuntimeError, ValueError):
+        return fallback
+
+
+def discover_claude_accounts(registry=None):
     """Return each Claude login as ``(services, label, dir_hint, email)``.
 
-    The first entry is always the default ``~/.claude`` home, labelled
-    ``claude-p``; every other OAuth home ``~/.claude-<name>`` is labelled
-    ``claude-<name>``. ``services`` lists every Keychain item that can hold
+    The first entry is always the default ``~/.claude`` home; every other
+    OAuth home ``~/.claude-<name>`` follows. Each is labelled by the
+    registry's ``claude_accounts`` alias for that home, else ``claude`` for
+    the default home and ``claude-<name>`` for the others. ``services`` lists every Keychain item that can hold
     that home's login, and ``email`` is the account the home is logged in to
     (``None`` when unknown); callers read them with ``_read_oauth_credentials``
     and keep only a credential whose profile matches ``email``.
@@ -383,8 +422,10 @@ def discover_claude_accounts():
     candidate for every home whose account is known and never trusted blindly.
     """
     home = Path.home()
+    aliases = _claude_account_aliases(registry)
     default_email = claude_account_email(claude_oauth_account(home / ".claude" / ".claude.json"))
-    accounts = [(claude_home_services(home / ".claude"), "claude-p", "~/.claude", default_email)]
+    default_label = _claude_home_label(aliases, home / ".claude", "claude")
+    accounts = [(claude_home_services(home / ".claude"), default_label, "~/.claude", default_email)]
     try:
         config_dirs = sorted(home.glob(".claude-*"))
     except (OSError, RuntimeError, ValueError):
@@ -401,9 +442,10 @@ def discover_claude_accounts():
             continue
         email = claude_account_email(oauth_account)
         services = claude_home_services(config_dir)
-        if email:
+        if email and claude_credentials.uses_keychain():
             services.append(PLAIN_CLAUDE_SERVICE)
-        accounts.append((services, config_dir.name.lstrip("."), f"~/{config_dir.name}", email))
+        label = _claude_home_label(aliases, config_dir, config_dir.name.lstrip("."))
+        accounts.append((services, label, f"~/{config_dir.name}", email))
     return accounts
 
 
@@ -521,7 +563,9 @@ def parse_config(raw):
     if not isinstance(raw, dict):
         raise PosterError("poster config must contain a JSON object")
     channel_id = raw.get("discord_channel_id", raw.get("channel_id"))
-    if not isinstance(channel_id, str) or not channel_id.strip():
+    if COLLECT_ONLY_PLATFORM:
+        channel_id = None
+    elif not isinstance(channel_id, str) or not channel_id.strip():
         raise PosterError("poster config requires discord_channel_id")
 
     api_accounts = raw.get("claude_api_accounts", [])
@@ -552,6 +596,11 @@ def parse_config(raw):
     deepseek_base_url = _parse_loopback_base_url(deepseek_base_url, "deepseek_base_url") or DEEPSEEK_DEFAULT_BASE_URL
     deepseek_balance_references = _parse_deepseek_balance_references(raw.get("deepseek_balance_references"))
 
+    openrouter_base_url = raw.get("openrouter_base_url")
+    if openrouter_base_url is None:
+        openrouter_base_url = os.environ.get("CCDM_OPENROUTER_BASE_URL")
+    openrouter_base_url = _parse_loopback_base_url(openrouter_base_url, "openrouter_base_url") or OPENROUTER_DEFAULT_BASE_URL
+
     history_value = raw.get(
         "history_db_path",
         raw.get("history_path", raw.get("usage_history_path", raw.get("usage_history_db"))),
@@ -577,6 +626,7 @@ def parse_config(raw):
         or "https://discord.com",
         "deepseek_base_url": deepseek_base_url,
         "deepseek_balance_references": deepseek_balance_references,
+        "openrouter_base_url": openrouter_base_url,
         "claude_api_accounts": normalized_accounts,
         "history_db_path": history_db_path,
     }
@@ -584,7 +634,7 @@ def parse_config(raw):
 
 def load_config(path):
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise PosterError(f"poster config not found: {path.name}") from None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -592,15 +642,20 @@ def load_config(path):
     return parse_config(raw)
 
 
-def load_registry_data(path, require_token=True):
+def load_registry(path):
     try:
-        registry = json.loads(path.read_text())
+        registry = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise PosterError("registry.json not found next to the repository") from None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise PosterError("unable to read valid registry.json") from None
     if not isinstance(registry, dict):
         raise PosterError("unable to read valid registry.json")
+    return registry
+
+
+def load_registry_data(path, require_token=True):
+    registry = load_registry(path)
     if not require_token:
         return registry, None
     state_dir = Path(os.environ.get("ROOT_DISCORD_STATE_DIR") or "~/.claude/channels/discord").expanduser()
@@ -1016,18 +1071,62 @@ def format_codex_rate_limits(rate_limits, label, reset_credits=None, source_ts=N
     return "\n".join(lines)
 
 
+CODEX_REQUEST_TIMEOUT_SECONDS = 10
+
+
+def _start_line_reader(stream):
+    """A pipe cannot be polled on Windows, so a daemon thread reads it into a queue.
+
+    Returns ``read_line(deadline)``: one line, or ``None`` at EOF or at the deadline.
+    """
+    lines = queue.Queue()
+
+    def pump():
+        try:
+            for line in iter(stream.readline, b""):
+                lines.put(line.rstrip(b"\r\n"))
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def read_line(deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return lines.get(timeout=remaining)
+        except queue.Empty:
+            return None
+
+    return read_line
+
+
 def read_codex_rate_limits(codex_home):
     """Read one Codex Home's live rate limits through the local app-server boundary."""
     environment = os.environ.copy()
     environment.pop("ROOT_CODEX_HOME", None)
     environment["CODEX_HOME"] = str(codex_home)
+    command = ["codex", "app-server", "--stdio"]
+    launch_options = {}
+    if WIN32:
+        # A bare name or a .cmd cannot start here, so the resolver names the program.
+        try:
+            resolved = exe.codex()
+        except exe.ToolNotFound:
+            return None
+        command = [resolved["command"], *resolved["args"], "app-server", "--stdio"]
+        environment.update(resolved["env"])
+        launch_options["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         process = subprocess.Popen(
-            ["codex", "app-server", "--stdio"],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=environment,
+            **launch_options,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1037,6 +1136,13 @@ def read_codex_rate_limits(codex_home):
             process.stdin.close()
         except (OSError, ValueError):
             pass
+        if WIN32:
+            # Codex is a tree on Windows (a launcher and its children), so all of it stops.
+            with contextlib.suppress(OSError):
+                proc.kill_tree(process.pid)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=2)
+            return
         try:
             process.terminate()
             process.wait(timeout=2)
@@ -1050,12 +1156,13 @@ def read_codex_rate_limits(codex_home):
     stdout_buffer = bytearray()
     try:
         stdout_fd = process.stdout.fileno()
-        os.set_blocking(stdout_fd, False)
+        if not WIN32:
+            os.set_blocking(stdout_fd, False)
     except (AttributeError, OSError, ValueError):
         terminate_process()
         return None
 
-    def read_line(deadline):
+    def read_posix_line(deadline):
         while True:
             try:
                 line_end = stdout_buffer.index(b"\n")
@@ -1089,6 +1196,8 @@ def read_codex_rate_limits(codex_home):
                 return line
             stdout_buffer.extend(chunk)
 
+    read_line = _start_line_reader(process.stdout) if WIN32 else read_posix_line
+
     def request(request_id, method, params=None):
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
@@ -1098,7 +1207,7 @@ def read_codex_rate_limits(codex_home):
             process.stdin.flush()
         except (BrokenPipeError, OSError, ValueError):
             return None
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + CODEX_REQUEST_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             line = read_line(deadline)
             if line is None:
@@ -1206,6 +1315,8 @@ def get_codex_home_stats(codex_home, label):
         # A DeepSeek-backed root Codex session still runs through the Codex
         # app-server; only this rate-limit query is skipped.
         return _deepseek_home_report(codex_home, label)
+    if is_openrouter_home(codex_home):
+        return _openrouter_home_report(codex_home, label)
     live = read_codex_rate_limits(codex_home)
     if isinstance(live, dict):
         return format_codex_rate_limits(live, label)
@@ -1288,6 +1399,12 @@ def claude_code_executable():
     grants only to a recent Claude Code client, so without this binary the
     poster keeps the plain usage request and shows no reset count.
     """
+    if WIN32:
+        # Windows has no versions/<version> link; the version comes from the program.
+        try:
+            return Path(exe.claude()["command"])
+        except exe.ToolNotFound:
+            return None
     candidates = [Path.home() / ".local" / "bin" / "claude"]
     found = shutil.which("claude")
     if found:
@@ -1300,6 +1417,30 @@ def claude_code_executable():
         if CLAUDE_CODE_VERSION_RE.match(resolved.name):
             return resolved
     return None
+
+
+def _windows_subprocess_options():
+    """No console window, and output decoded as UTF-8 instead of the ANSI code page."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW, "encoding": "utf-8", "errors": "replace"} if WIN32 else {}
+
+
+def claude_code_client_version(executable):
+    """The client version of a Claude Code binary, or ``None`` when it cannot be told."""
+    if not WIN32:
+        return executable.name
+    try:
+        result = subprocess.run(
+            [str(executable), "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            **_windows_subprocess_options(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = (result.stdout or "").split()
+    return words[0] if result.returncode == 0 and words and CLAUDE_CODE_VERSION_RE.match(words[0]) else None
 
 
 def refresh_claude_login(executable, config_dir):
@@ -1328,6 +1469,7 @@ def refresh_claude_login(executable, config_dir):
                 capture_output=True,
                 text=True,
                 timeout=CLAUDE_REFRESH_TIMEOUT_SECONDS,
+                **_windows_subprocess_options(),
             )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1586,6 +1728,14 @@ def _collect_claude_oauth_metric(
 
     if credentials and _oauth_expired(credentials[0]):
         refresh()
+    problems = cache.get(CREDENTIAL_PROBLEMS, {})
+    problem = next((problems[service] for service in services if problems.get(service)), None)
+    if not credentials and problem:
+        # Read but unusable: a refused or unparsable file, not a home with no login.
+        metric["status"] = "unavailable"
+        metric["reason"] = problem
+        metric["text"] = f"**{label}**\n*{problem}*"
+        return metric
     if not credentials:
         metric["status"] = "unavailable"
         metric["reason"] = "Could not get OAuth token"
@@ -1685,19 +1835,21 @@ def _collect_claude_oauth_metric(
     return metric
 
 
-def collect_claude_metrics(config):
+def collect_claude_metrics(config, registry=None):
     """Return structured current Claude metrics for history and rendering."""
     metrics = []
     cache = {}
     executable = claude_code_executable()
-    client_version = executable.name if executable else None
+    client_version = claude_code_client_version(executable) if executable else None
     refresher = (lambda config_dir: refresh_claude_login(executable, config_dir)) if executable else None
-    for index, (services, label, dir_hint, email) in enumerate(discover_claude_accounts()):
+    for index, (services, label, dir_hint, email) in enumerate(discover_claude_accounts(registry)):
         metric = _collect_claude_oauth_metric(
             config["anthropic_base_url"], services, label, dir_hint, email, cache, client_version, refresher
         )
         if index > 0 and metric.get("missing_oauth"):
             metric["text"] = None
+        if not claude_credentials.uses_keychain() and metric.get("status") == "unavailable" and not metric.get("missing_oauth"):
+            print(f"Warning: Claude limits skipped for {label}: {metric['reason']}", file=sys.stderr)
         metrics.append(metric)
     for account in config["claude_api_accounts"]:
         # API-key transcript accounts have no comparable percentage limit. Keep
@@ -1808,6 +1960,13 @@ def _metric_from_codex_rate_limits(rate_limits, label, source="live", source_ts=
     return metric
 
 
+def _windows_file_is_private(path):
+    try:
+        return is_private(path)
+    except (OSError, ValueError):
+        return False
+
+
 def _read_bounded_regular_text(path, limit, *, private=False):
     """Read a bounded regular, non-symlink file, or return ``None``.
 
@@ -1819,8 +1978,10 @@ def _read_bounded_regular_text(path, limit, *, private=False):
     or world readable.
     """
     flags = os.O_RDONLY
-    for name in ("O_NONBLOCK", "O_CLOEXEC", "O_NOFOLLOW"):
+    for name in ("O_NONBLOCK", "O_CLOEXEC", "O_NOFOLLOW", "O_BINARY"):
         flags |= getattr(os, name, 0)
+    if private and WIN32 and not _windows_file_is_private(path):
+        return None
     try:
         descriptor = os.open(path, flags)
     except OSError:
@@ -1829,7 +1990,7 @@ def _read_bounded_regular_text(path, limit, *, private=False):
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             return None
-        if private:
+        if private and not WIN32:
             if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
                 return None
             get_owner = getattr(os, "geteuid", None)
@@ -2060,13 +2221,13 @@ def fetch_deepseek_balance(key, base_url, opener=None, timeout=10):
     except HTTPError as error:
         # The response body may echo credentials; only the status is surfaced.
         raise PosterHTTPError("DeepSeek balance", error.code) from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError, http.client.HTTPException):
         raise PosterError("DeepSeek balance request failed; check the endpoint and try again") from None
     if len(raw) > DEEPSEEK_RESPONSE_MAX_BYTES:
         raise PosterError("DeepSeek balance response was too large")
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError, RecursionError):
         raise PosterError("DeepSeek balance response was malformed") from None
     return parse_deepseek_balance(payload)
 
@@ -2297,6 +2458,7 @@ def collect_deepseek_metrics(config, registry, now=None, usage_module=_DEEPSEEK_
             "text": "\n".join([f"**{label}** (API)"] + text_lines),
             "status": "available" if balance.get("status") == "available" else "unavailable",
             "reason": None if balance.get("status") == "available" else balance.get("reason"),
+            "balance": balance,
         })
     return metrics
 
@@ -2318,23 +2480,319 @@ def _deepseek_home_report(home, label, now=None, usage_module=_DEEPSEEK_USAGE_UN
     return "\n".join([f"**{label}** (API)"] + text_lines)
 
 
+def is_openrouter_home(home):
+    """Return True only for a home carrying the CCDM OpenRouter setup marker."""
+    if not isinstance(home, Path):
+        return False
+    try:
+        if not home.is_dir():
+            return False
+    except OSError:
+        return False
+    text = _read_bounded_regular_text(home / OPENROUTER_MARKER_NAME, OPENROUTER_MARKER_MAX_BYTES)
+    if text is None:
+        return False
+    try:
+        marker = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(marker, dict)
+        and type(marker.get("version")) is int
+        and marker.get("version") == 1
+        and marker.get("provider") == "openrouter"
+    )
+
+
+def read_openrouter_key(home):
+    """Return a validated private API key from an OpenRouter home, else ``None``."""
+    if not isinstance(home, Path):
+        return None
+    text = _read_bounded_regular_text(home / OPENROUTER_KEY_NAME, OPENROUTER_KEY_MAX_BYTES, private=True)
+    if text is None:
+        return None
+    key = text.strip()
+    if not OPENROUTER_KEY_PATTERN.fullmatch(key):
+        return None
+    return key
+
+
+def _openrouter_account_groups(accounts):
+    """Group configured OpenRouter homes by their private key digest (memory-only)."""
+    groups = []
+    by_digest = {}
+    for account in accounts:
+        home = account.get("home")
+        label = _safe_label(account.get("label"), "OpenRouter")
+        if is_deepseek_home(home) or not is_openrouter_home(home):
+            continue
+        key = read_openrouter_key(home)
+        if key is None:
+            groups.append({
+                "label": label,
+                "aliases": [label],
+                "homes": [home],
+                "key": None,
+                "digest": None,
+            })
+            continue
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        group = by_digest.get(digest)
+        if group is None:
+            group = {"label": label, "aliases": [label], "homes": [home], "key": key, "digest": digest}
+            by_digest[digest] = group
+            groups.append(group)
+            continue
+        group["homes"].append(home)
+        if label not in group["aliases"]:
+            group["aliases"].append(label)
+
+    for group in groups:
+        aliases = sorted(group["aliases"])
+        if not aliases:
+            group["label"] = "OpenRouter"
+        elif len(aliases) == 1:
+            group["label"] = aliases[0]
+        elif len(aliases) <= 3:
+            group["label"] = " + ".join(aliases) + " (shared key)"
+        else:
+            group["label"] = f"{aliases[0]} +{len(aliases) - 1} more (shared key)"
+    return groups
+
+
+def _openrouter_request_origin(base_url):
+    """Allow only the fixed official OpenRouter origin or a literal loopback test origin."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise PosterError("OpenRouter endpoint was not a supported origin")
+    candidate = base_url.strip().rstrip("/")
+    if candidate == OPENROUTER_DEFAULT_BASE_URL:
+        return OPENROUTER_DEFAULT_BASE_URL
+    loopback = _parse_loopback_base_url(candidate, "openrouter_base_url")
+    if loopback is None:
+        raise PosterError("OpenRouter endpoint was not a supported origin")
+    return loopback
+
+
+def _openrouter_non_negative_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0 or number > OPENROUTER_MAX_USD:
+        return None
+    return 0.0 if number == 0 else number
+
+
+def parse_openrouter_credits(payload):
+    """Return sanitized OpenRouter credits data or raise ``PosterError``."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise PosterError("OpenRouter credits response was malformed")
+    total_credits = _openrouter_non_negative_number(data.get("total_credits"))
+    total_usage = _openrouter_non_negative_number(data.get("total_usage"))
+    if total_credits is None or total_usage is None:
+        raise PosterError("OpenRouter credits response was malformed")
+    remaining = max(0.0, total_credits - total_usage)
+    overdrawn = max(0.0, total_usage - total_credits)
+    return {
+        "total_credits": total_credits,
+        "total_usage": total_usage,
+        "remaining": 0.0 if remaining == 0 else remaining,
+        "overdrawn": 0.0 if overdrawn == 0 else overdrawn,
+    }
+
+
+def parse_openrouter_key_info(payload):
+    """Return sanitized OpenRouter key spend data, or ``None`` when malformed."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    spend = {}
+    for field in ("usage", "usage_daily", "usage_weekly", "usage_monthly"):
+        value = _openrouter_non_negative_number(data.get(field))
+        if value is not None:
+            spend[field] = value
+    return spend or None
+
+
+def _openrouter_get_json(origin, endpoint, key, label, opener=None, timeout=10):
+    request = Request(
+        f"{origin}{endpoint}",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": "ccdm-usage-stats-poster/1.0",
+        },
+        method="GET",
+    )
+    client = opener or _deepseek_opener()
+    try:
+        with client.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            if not 200 <= status < 300:
+                raise PosterHTTPError(label, status)
+            raw = response.read(OPENROUTER_RESPONSE_MAX_BYTES + 1)
+    except HTTPError as error:
+        raise PosterHTTPError(label, error.code) from None
+    except (URLError, TimeoutError, OSError, http.client.HTTPException):
+        raise PosterError(f"{label} request failed; check the endpoint and try again") from None
+    if len(raw) > OPENROUTER_RESPONSE_MAX_BYTES:
+        raise PosterError(f"{label} response was too large")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError, RecursionError):
+        raise PosterError(f"{label} response was malformed") from None
+
+
+def _openrouter_credits_error_reason(error):
+    if isinstance(error, PosterHTTPError):
+        return f"OpenRouter balance unavailable (HTTP {error.status})"
+    return "OpenRouter balance unavailable"
+
+
+def fetch_openrouter_balance(key, base_url, opener=None, timeout=10):
+    """Fetch OpenRouter account credits and best-effort key spend."""
+    origin = _openrouter_request_origin(base_url)
+    credits_data = None
+    credits_error = None
+    try:
+        credits_data = parse_openrouter_credits(
+            _openrouter_get_json(origin, OPENROUTER_CREDITS_ENDPOINT, key, "OpenRouter credits", opener=opener, timeout=timeout)
+        )
+    except PosterError as error:
+        credits_error = error
+    key_info = None
+    try:
+        key_info = parse_openrouter_key_info(
+            _openrouter_get_json(origin, OPENROUTER_KEY_ENDPOINT, key, "OpenRouter key", opener=opener, timeout=timeout)
+        )
+    except PosterError:
+        key_info = None
+    if credits_data is not None:
+        return {**credits_data, "key_info": key_info}
+    if key_info is not None:
+        return {
+            "status": "unavailable",
+            "reason": _openrouter_credits_error_reason(credits_error),
+            "key_info": key_info,
+        }
+    raise credits_error
+
+
+def _openrouter_balance_state(key, base_url, fetcher):
+    if key is None:
+        return {"status": "unavailable", "reason": "OpenRouter API key unavailable"}
+    try:
+        fetched = fetcher(key, base_url)
+    except PosterHTTPError as error:
+        return {"status": "unavailable", "reason": f"OpenRouter balance unavailable (HTTP {error.status})"}
+    except PosterError:
+        return {"status": "unavailable", "reason": "OpenRouter balance unavailable"}
+    if isinstance(fetched, dict) and fetched.get("status") == "unavailable":
+        return fetched
+    return {"status": "available", **fetched}
+
+
+def _fmt_usd(amount):
+    return f"${amount:.2f}"
+
+
+def _openrouter_display(balance):
+    """Return (note_lines, text_lines) for one OpenRouter key group."""
+    text_lines = []
+    has_key_spend = False
+    if isinstance(balance, dict) and balance.get("status") == "available":
+        total = balance["total_credits"]
+        remaining = balance["remaining"]
+        overdrawn = balance.get("overdrawn", 0.0)
+        overdrawn_suffix = f" (overdrawn {_fmt_usd(overdrawn)})" if overdrawn > 0 else ""
+        if total > 0:
+            used_pct = max(0.0, min(100.0, (1.0 - remaining / total) * 100.0))
+            used_int = int(round(used_pct))
+            left_int = 100 - used_int
+            filled = int(round(used_pct / 100.0 * 15))
+            bar = f"`[{'#' * filled}{'.' * (15 - filled)}]`"
+            text_lines.append(
+                f"Balance: {bar} **{used_int}% used · {left_int}% left**"
+                f" · {_fmt_usd(remaining)} of {_fmt_usd(total)}{overdrawn_suffix}"
+            )
+        else:
+            text_lines.append(f"Balance: **{_fmt_usd(remaining)}**{overdrawn_suffix}")
+    else:
+        reason = _safe_label(balance.get("reason") if isinstance(balance, dict) else None, "not reported")
+        text_lines.append(f"Balance: *unavailable ({reason})*")
+    key_info = balance.get("key_info") if isinstance(balance, dict) and isinstance(balance.get("key_info"), dict) else {}
+    spend_parts = []
+    if "usage_daily" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_daily'])} today")
+    if "usage_weekly" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_weekly'])} 7d")
+    if "usage_monthly" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage_monthly'])} month")
+    if not spend_parts and "usage" in key_info:
+        spend_parts.append(f"{_fmt_usd(key_info['usage'])} total")
+    if spend_parts:
+        has_key_spend = True
+        text_lines.append("Key spend: " + " · ".join(spend_parts))
+    text_lines.append(OPENROUTER_FOOTER if has_key_spend else OPENROUTER_BALANCE_ONLY_FOOTER)
+    return list(text_lines), list(text_lines)
+
+
+def collect_openrouter_metrics(config, registry, balance_fetcher=None):
+    """Return display-only OpenRouter balance notes without quota/history cards."""
+    config = config if isinstance(config, dict) else {}
+    base_url = config.get("openrouter_base_url") or OPENROUTER_DEFAULT_BASE_URL
+    fetcher = balance_fetcher or fetch_openrouter_balance
+    metrics = []
+    for group in _openrouter_account_groups(discover_codex_accounts(registry)):
+        label = group["label"]
+        balance = _openrouter_balance_state(group.get("key"), base_url, fetcher)
+        note_lines, text_lines = _openrouter_display(balance)
+        metrics.append({
+            "provider": "openrouter",
+            "account": label,
+            "limits": [],
+            "source": "openrouter",
+            "dashboard_note": {"title": f"{label} · API", "lines": note_lines},
+            "text": "\n".join([f"**{label}** (API)"] + text_lines),
+            "status": "available" if balance.get("status") == "available" else "unavailable",
+            "reason": None if balance.get("status") == "available" else balance.get("reason"),
+            "balance": balance,
+        })
+    return metrics
+
+
+def _openrouter_home_report(home, label, balance_fetcher=None, base_url=None):
+    fetcher = balance_fetcher or fetch_openrouter_balance
+    safe_label = _safe_label(label, "OpenRouter")
+    balance = _openrouter_balance_state(read_openrouter_key(home), base_url or OPENROUTER_DEFAULT_BASE_URL, fetcher)
+    _, text_lines = _openrouter_display(balance)
+    return "\n".join([f"**{safe_label}** (API)"] + text_lines)
+
+
 def collect_codex_metrics(
-    registry, config=None, now=None, deepseek_usage=_DEEPSEEK_USAGE_UNSET, deepseek_balance=None, credit_history=None
+    registry,
+    config=None,
+    now=None,
+    deepseek_usage=_DEEPSEEK_USAGE_UNSET,
+    deepseek_balance=None,
+    openrouter_balance=None,
+    credit_history=None,
 ):
     """Return structured current Codex metrics without retaining source paths.
 
-    DeepSeek homes bypass the subscription rate-limit request: their live
-    balance comes from the DeepSeek HTTP API and their local totals from the
-    sibling collector, so no Codex rate-limit websocket/stdio call is made for
-    them.  A DeepSeek-backed root Codex session still runs through the Codex
-    app-server; only this rate-limit query is skipped.
+    DeepSeek and OpenRouter homes bypass the subscription rate-limit request:
+    their live balances come from their own HTTP APIs and render under the
+    separate ``Others`` section of the Usage Report.
     """
     metrics = []
     credit_now = now or _utc_now()
     for account in discover_codex_accounts(registry):
         home = account["home"]
         label = account["label"]
-        if is_deepseek_home(home):
+        if is_deepseek_home(home) or is_openrouter_home(home):
             continue
         if home is None or not home.is_dir() or not os.access(home, os.R_OK | os.X_OK):
             metrics.append({
@@ -2369,12 +2827,20 @@ def collect_codex_metrics(
                 "status": "unavailable", "reason": "No recent usage data",
             }], "text": "\n".join(text),
         })
-    return metrics + collect_deepseek_metrics(
-        config,
-        registry,
-        now=now,
-        usage_module=deepseek_usage,
-        balance_fetcher=deepseek_balance,
+    return (
+        metrics
+        + collect_deepseek_metrics(
+            config,
+            registry,
+            now=now,
+            usage_module=deepseek_usage,
+            balance_fetcher=deepseek_balance,
+        )
+        + collect_openrouter_metrics(
+            config,
+            registry,
+            balance_fetcher=openrouter_balance,
+        )
     )
 
 
@@ -2384,6 +2850,11 @@ def collect_codex_metrics(
 # conversation behind.  Its JSON form carries one group per model family
 # (Gemini, Claude + GPT, the separate Argon cap), each with 5-hour and/or
 # weekly buckets of ``remaining_fraction`` and a UTC ``reset_time``.
+#
+# Each home in registry ``gemini_accounts`` is a separate agy sign-in (agy
+# keeps it under ``$HOME/.gemini``), so each is asked with that home as HOME
+# and gets its own blocks, headed by its alias.  The user's own home is the
+# alias that names it, else ``agy``.
 AGY_BIN_ENV = "CCDM_AGY_BIN"
 AGY_TIMEOUT_ENV = "CCDM_AGY_TIMEOUT_SECONDS"
 AGY_DEFAULT_TIMEOUT_SECONDS = 30
@@ -2406,7 +2877,8 @@ def _agy_binary():
     """Return ``(binary, expected)`` for the Antigravity CLI.
 
     ``CCDM_AGY_BIN`` wins when set; otherwise ``agy`` on PATH, then the
-    installer's ``~/.local/bin/agy`` (LaunchAgents do not add it to PATH).
+    installer's ``~/.local/bin/agy`` (LaunchAgents do not add it to PATH), or
+    ``%LOCALAPPDATA%\\agy\\bin\\agy.exe`` on Windows.
     ``expected`` is true when agy was configured or its data directory exists,
     so a machine that never used agy shows no section at all, while a missing
     binary on a machine that did use it renders an unavailable line.
@@ -2417,7 +2889,10 @@ def _agy_binary():
     found = shutil.which("agy")
     if found:
         return Path(found), True
-    default = Path.home() / ".local" / "bin" / "agy"
+    if WIN32:
+        default = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "agy" / "bin" / "agy.exe"
+    else:
+        default = Path.home() / ".local" / "bin" / "agy"
     if default.is_file():
         return default, True
     return None, (Path.home() / ".gemini" / "antigravity-cli").is_dir()
@@ -2446,14 +2921,70 @@ def _read_agy_output(handle):
     return handle.read(AGY_OUTPUT_MAX_BYTES).decode("utf-8", "replace")
 
 
-def read_agy_usage(binary, timeout=None):
+def _agy_spawn_options():
+    if WIN32:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def _kill_agy_tree(process):
+    """agy and everything it started: its process group, or on Windows its process tree."""
+    if WIN32:
+        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        with contextlib.suppress(OSError):
+            process.kill()
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def discover_agy_accounts(registry):
+    """Return ``[(alias, home)]``: the user's own agy (home ``None``) first,
+    then each other home in ``gemini_accounts``, in registry order (macOS and
+    Linux only)."""
+    named = registry.get("gemini_accounts") if isinstance(registry, dict) else None
+    real = os.path.normpath(str(Path.home()))
+    main, others, seen = None, [], {real}
+    for alias, raw in (named.items() if isinstance(named, dict) else ()):
+        name = _agy_name(alias)
+        if not name or not isinstance(raw, str) or not raw.strip():
+            continue
+        home = os.path.normpath(os.path.expanduser(raw.strip()))
+        if home == real:
+            main = main or name
+        elif home not in seen:
+            seen.add(home)
+            others.append((name, Path(home)))
+    # agy on Windows does not take its account from HOME, so other homes are
+    # not separate accounts there; Gemini accounts are refused on Windows.
+    if WIN32:
+        others = []
+    accounts = [(main or AGY_ACCOUNT, None), *others]
+    # Two aliases that clean to one name (agy_work, agywork) stay apart in
+    # the report and in history.
+    names, unique = set(), []
+    for name, home in accounts:
+        label, n = name, 2
+        while label in names:
+            label, n = f"{name} {n}", n + 1
+        names.add(label)
+        unique.append((label, home))
+    return unique
+
+
+def read_agy_usage(binary, timeout=None, home=None):
     """Run ``agy -p /usage`` once and return ``(payload, None)`` or ``(None, reason)``.
 
     agy runs with the repository as its workspace (never the home folder),
     stdin closed, its log sent to /dev/null (no log file per run), and a
-    strict wall-clock limit; on timeout its whole process group is killed.
+    strict wall-clock limit; on timeout its whole process group (on Windows,
+    its process tree) is killed.
     Output goes to temporary files so a lingering grandchild holding a pipe
-    cannot stall the poster.
+    cannot stall the poster.  ``home``, a Gemini account's home, is agy's HOME.
     """
     timeout = timeout or _agy_timeout()
     print_timeout = max(1, int(timeout) - 5)
@@ -2461,13 +2992,13 @@ def read_agy_usage(binary, timeout=None):
         str(binary), "-p", "/usage", "--output-format", "json",
         "--print-timeout", f"{print_timeout}s", "--log-file", os.devnull,
     ]
-    env = {**os.environ, "NO_COLOR": "1"}
+    env = {**os.environ, "NO_COLOR": "1", **({"HOME": str(home)} if home else {})}
     try:
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             try:
                 process = subprocess.Popen(
                     args, cwd=ROOT_DIR, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                    env=env, start_new_session=True,
+                    env=env, **_agy_spawn_options(),
                 )
             except FileNotFoundError:
                 return None, "agy not found"
@@ -2476,8 +3007,7 @@ def read_agy_usage(binary, timeout=None):
             try:
                 code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                _kill_agy_tree(process)
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     process.wait(timeout=5)
                 return None, "timed out"
@@ -2542,41 +3072,55 @@ def parse_agy_usage(payload):
     return result or None
 
 
-def _agy_unavailable_metric(reason):
+def _agy_unavailable_metric(reason, account=AGY_ACCOUNT):
     return {
-        "provider": AGY_PROVIDER, "account": AGY_ACCOUNT, "limits": [],
+        "provider": AGY_PROVIDER, "account": account, "limits": [],
         "status": "unavailable", "reason": reason,
-        "text": f"**{AGY_ACCOUNT}**\n*Usage unavailable: {reason}*",
+        "text": f"**{account}**\n*Usage unavailable: {reason}*",
     }
 
 
 _AGY_UNSET = object()
 
 
-def collect_agy_metrics(now=None, binary=_AGY_UNSET):
-    """Return Antigravity quota metrics, one per model group; never raises.
+def collect_agy_metrics(now=None, binary=_AGY_UNSET, registry=None):
+    """Return Antigravity quota metrics, one per account and model group; never raises.
 
-    A machine without agy (no binary, no data directory, no override) yields
-    no metrics, so the report has no Antigravity field.  Every failure after
-    that is one short unavailable block.
+    A machine without agy (no binary, no data directory, no override, no
+    other account) yields no metrics, so the report has no Antigravity field.
+    Every failure after that is one short unavailable block per account.
     """
     now = now or _utc_now()
+    try:
+        accounts = discover_agy_accounts(registry)
+    except Exception:  # noqa: BLE001 - a bad registry entry must not hide the user's own agy
+        accounts = [(AGY_ACCOUNT, None)]
     if binary is _AGY_UNSET:
         binary, expected = _agy_binary()
         if binary is None:
-            return [_agy_unavailable_metric("agy not found")] if expected else []
+            return [_agy_unavailable_metric("agy not found", accounts[0][0])] if expected or len(accounts) > 1 else []
+    metrics = []
+    for account, home in accounts:
+        metrics += _collect_agy_account(now, binary, account, home, len(accounts) > 1)
+    return metrics
+
+
+def _collect_agy_account(now, binary, account, home, named):
+    """One account's metrics; ``named`` heads each group with the account's alias."""
+    if home is not None and not home.is_dir():
+        return [_agy_unavailable_metric("account home missing", account)]
     try:
-        payload, reason = read_agy_usage(binary)
+        payload, reason = read_agy_usage(binary, home=home)
         groups = parse_agy_usage(payload) if reason is None else None
     except Exception:  # noqa: BLE001 - agy must never break the rest of the report
         payload, reason, groups = None, "agy check failed", None
     if reason is None and groups is None:
         reason = "no quota data in agy output"
     if reason is not None:
-        return [_agy_unavailable_metric(reason)]
+        return [_agy_unavailable_metric(reason, account)]
     metrics = []
     for group in groups:
-        lines = [f"**{group['name']}**"]
+        lines = [f"**{account} · {group['name']}**" if named else f"**{group['name']}**"]
         limits = []
         for limit in group["limits"]:
             used = limit["used_percent"]
@@ -2595,7 +3139,7 @@ def collect_agy_metrics(now=None, binary=_AGY_UNSET):
                 "resets_at": limit["resets_at"],
             })
         metrics.append({
-            "provider": AGY_PROVIDER, "account": AGY_ACCOUNT, "group": group["name"],
+            "provider": AGY_PROVIDER, "account": account, "group": group["name"],
             "limits": limits, "text": "\n".join(lines),
         })
     return metrics
@@ -2646,18 +3190,29 @@ def _pack_field_values(blocks):
 
 
 def _usage_report_values(claude_metrics, codex_metrics):
-    """Build the bounded text field values used by manual and scheduled reports.
+    """Build the bounded text field values for Claude Code and pure Codex accounts.
 
-    Returns ``(claude_values, codex_values)``: lists of field values, one field
-    per list item, with ``codex_values`` ``None`` when there is no Codex text.
+    Third-party API providers (DeepSeek, OpenRouter) are split into the
+    separate ``Others`` section via ``_others_report_values``.
     """
     def blocks(metrics):
         return [metric["text"] for metric in metrics if isinstance(metric.get("text"), str) and metric["text"]]
 
-    return _pack_field_values(blocks(claude_metrics)) or [""], _pack_field_values(blocks(codex_metrics)) or None
+    pure_codex = [metric for metric in codex_metrics if metric.get("source") not in OTHERS_SOURCES]
+    return _pack_field_values(blocks(claude_metrics)) or [""], _pack_field_values(blocks(pure_codex)) or None
 
 
-def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
+def _others_report_values(codex_metrics):
+    """Return the Others field values (DeepSeek, OpenRouter), or ``None`` when empty."""
+    blocks = [
+        metric["text"]
+        for metric in codex_metrics or []
+        if metric.get("source") in OTHERS_SOURCES and isinstance(metric.get("text"), str) and metric["text"]
+    ]
+    return _pack_field_values(blocks) or None
+
+
+def _usage_report_embed(claude_value, codex_value=None, agy_value=None, others_value=None):
     """Return the original text-only Usage Report embed.
 
     Each value may be one string or a list of field values; a provider's
@@ -2674,7 +3229,12 @@ def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
         "footer": {"text": timestamp},
     }
     providers = []
-    for name, values in (("Claude Code", claude_value), ("Codex", codex_value), (AGY_FIELD_NAME, agy_value)):
+    for name, values in (
+        ("Claude Code", claude_value),
+        ("Codex", codex_value),
+        (AGY_FIELD_NAME, agy_value),
+        (OTHERS_FIELD_NAME, others_value),
+    ):
         if values is not None:
             providers.append([
                 {"name": name if index == 0 else f"{name} (cont.)", "value": value, "inline": True}
@@ -2698,9 +3258,9 @@ def _usage_report_embed(claude_value, codex_value=None, agy_value=None):
     return embed
 
 
-def post_to_discord(config, bot_token, claude_value, codex_value=None, agy_value=None):
+def post_to_discord(config, bot_token, claude_value, codex_value=None, agy_value=None, others_value=None):
     """Post the existing text-only Usage Report and return the Discord message id."""
-    embed = _usage_report_embed(claude_value, codex_value, agy_value)
+    embed = _usage_report_embed(claude_value, codex_value, agy_value, others_value)
     request = Request(
         f"{config['discord_base_url'].rstrip('/')}/api/v10/channels/{config['discord_channel_id']}/messages",
         data=json.dumps({"embeds": [embed]}).encode("utf-8"),
@@ -2769,10 +3329,59 @@ def _safe_label(value, fallback):
     return cleaned[:160] or fallback
 
 
+def _deepseek_history_card(metric):
+    """The balance card a Windows snapshot keeps for a later merged view.
+
+    The Mac leaves DeepSeek out of history (its note is display-only); Windows
+    only collects, so without this card its balance would never be recorded.
+    """
+    balance = metric.get("balance") if isinstance(metric.get("balance"), dict) else {}
+    available = balance.get("status") == "available"
+    card = {
+        "provider": "deepseek",
+        "account": _safe_label(metric.get("account"), "unknown"),
+        "window": "balance",
+        "available": available,
+        "status": "available" if available else "unavailable",
+    }
+    if available:
+        card["is_available"] = balance.get("is_available") is True
+        card["balances"] = [dict(entry) for entry in balance.get("entries", []) if isinstance(entry, dict)]
+    else:
+        card["reason"] = _safe_label(metric.get("reason"), "DeepSeek balance unavailable")[:200]
+    return card
+
+
+def _openrouter_history_card(metric):
+    """The OpenRouter balance card a Windows collect-only snapshot records."""
+    balance = metric.get("balance") if isinstance(metric.get("balance"), dict) else {}
+    available = balance.get("status") == "available"
+    card = {
+        "provider": "openrouter",
+        "account": _safe_label(metric.get("account"), "unknown"),
+        "window": "balance",
+        "available": available,
+        "status": "available" if available else "unavailable",
+    }
+    if available:
+        card["total_credits"] = round(float(balance.get("total_credits", 0.0)), 6)
+        card["total_usage"] = round(float(balance.get("total_usage", 0.0)), 6)
+        card["remaining"] = round(float(balance.get("remaining", 0.0)), 6)
+    else:
+        card["reason"] = _safe_label(metric.get("reason"), "OpenRouter balance unavailable")[:200]
+    return card
+
+
 def _safe_history_cards(metrics):
     cards = []
     for metric in metrics:
         if not isinstance(metric, dict):
+            continue
+        if COLLECT_ONLY_PLATFORM and metric.get("source") == "deepseek":
+            cards.append(_deepseek_history_card(metric))
+            continue
+        if COLLECT_ONLY_PLATFORM and metric.get("source") == "openrouter":
+            cards.append(_openrouter_history_card(metric))
             continue
         provider = _safe_label(metric.get("provider"), "usage").lower()
         account = _safe_label(metric.get("account"), "unknown")
@@ -2897,8 +3506,9 @@ class HistoryStore:
                 # An existing feature directory is never chmod'd: custom
                 # database paths may live below a shared parent.  Require it
                 # to already be private instead of mutating unrelated state.
-                if directory_info.st_mode & 0o077:
-                    raise PosterError("usage history directory must be private (mode 0700 or stricter)")
+                if not is_private(self.history_dir):
+                    hint = fix_hint(self.history_dir, "mode 0700 or stricter")
+                    raise PosterError(f"usage history directory must be private ({hint})")
             else:
                 self.history_dir.parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -2908,7 +3518,7 @@ class HistoryStore:
                 directory_info = _lstat(self.history_dir)
                 if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
                     raise PosterError("usage history directory must be a real directory")
-                os.chmod(self.history_dir, 0o700)
+                ensure_private_dir(self.history_dir)
 
             if self.db_path.exists():
                 _assert_regular_file(self.db_path, "usage history database")
@@ -3000,14 +3610,15 @@ class HistoryStore:
             try:
                 nofollow = getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-                os.fchmod(fd, 0o600)
+                if sys.platform != "win32":
+                    os.fchmod(fd, 0o600)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise PosterError("usage history lock must be a regular file")
             except OSError as error:
                 raise PosterError(f"unable to open usage history lock: {error}") from None
             try:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    filelock.lock(fd)
                     lock_acquired = True
                 except OSError as error:
                     raise PosterError(f"unable to acquire usage history lock: {error}") from None
@@ -3043,7 +3654,7 @@ class HistoryStore:
             finally:
                 if lock_acquired:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        filelock.unlock(fd)
                     except OSError as error:
                         raise PosterError(f"unable to release usage history lock: {error}") from None
         finally:
@@ -3339,6 +3950,9 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if COLLECT_ONLY_PLATFORM and not (args.collect_only or args.validate_config):
+        print(COLLECT_ONLY_MESSAGE, file=sys.stderr)
+        return 2
     try:
         config = load_config(args.config)
         if args.validate_config:
@@ -3348,16 +3962,23 @@ def main(argv=None):
             # Collection only: no bot token, no post, and history is only
             # read (best effort) for used credits, exactly like a manual post.
             registry, _ = load_registry_data(REGISTRY_PATH, require_token=False)
-            claude_metrics = collect_claude_metrics(config)
+            claude_metrics = collect_claude_metrics(config, registry)
             codex_metrics = collect_codex_metrics(
                 registry, config, credit_history=_codex_credit_history(config, _utc_now())
             )
             claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
-            embed = _usage_report_embed(claude_value, codex_value, _agy_report_values(collect_agy_metrics()))
+            others_value = _others_report_values(codex_metrics)
+            embed = _usage_report_embed(
+                claude_value,
+                codex_value,
+                _agy_report_values(collect_agy_metrics(registry=registry)),
+                others_value,
+            )
             print("\n\n".join(f"## {field['name']}\n{field['value']}" for field in embed["fields"]))
             print("\n(dry run: nothing was posted or recorded)")
             return 0
-        registry, bot_token = load_registry_data(REGISTRY_PATH)
+        # Windows never posts, so it never reads root's bot token.
+        registry, bot_token = load_registry_data(REGISTRY_PATH, require_token=not COLLECT_ONLY_PLATFORM)
         scheduled = (
             args.scheduled
             or args.post_now
@@ -3369,27 +3990,29 @@ def main(argv=None):
         # operation.  In particular, a broken or unwritable history path must
         # never prevent an operator from posting the existing JSON embed.
         if not scheduled:
-            claude_metrics = collect_claude_metrics(config)
+            claude_metrics = collect_claude_metrics(config, registry)
             # History is only read (best effort) for used credits; it is never
             # created, locked, or written here.
             codex_metrics = collect_codex_metrics(
                 registry, config, credit_history=_codex_credit_history(config, _utc_now())
             )
             claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
-            agy_value = _agy_report_values(collect_agy_metrics())
-            message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
+            agy_value = _agy_report_values(collect_agy_metrics(registry=registry))
+            others_value = _others_report_values(codex_metrics)
+            message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value, others_value)
             print(f"Posted (message ID: {message_id})")
             return 0
 
         now = _utc_now()
-        claude_metrics = collect_claude_metrics(config)
+        claude_metrics = collect_claude_metrics(config, registry)
         codex_metrics = collect_codex_metrics(
             registry, config, now=now, credit_history=_codex_credit_history(config, now)
         )
-        agy_metrics = collect_agy_metrics(now=now)
+        agy_metrics = collect_agy_metrics(now=now, registry=registry)
         metrics = claude_metrics + codex_metrics + agy_metrics
         claude_value, codex_value = _usage_report_values(claude_metrics, codex_metrics)
         agy_value = _agy_report_values(agy_metrics)
+        others_value = _others_report_values(codex_metrics)
         current_payload = {
             "schema_version": 1,
             "generated_at": _iso_utc(_floor_utc(now, 10)),
@@ -3416,7 +4039,7 @@ def main(argv=None):
                 # produced.  The retired renderer/upload helpers stay defined
                 # for API back-compat but are never invoked here.
                 try:
-                    message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value)
+                    message_id = post_to_discord(config, bot_token, claude_value, codex_value, agy_value, others_value)
                 except AmbiguousPostError:
                     # Prefer a possibly missed slot over a duplicate report:
                     # later runs in this slot must not post again.

@@ -3,13 +3,15 @@
 const { execFile } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs/promises");
-const os = require("node:os");
 const path = require("node:path");
 const { promisify } = require("node:util");
+const { stateRoot } = require("./platform/paths.js");
+
+const { pythonInvocation } = require("./platform/tools.js");
 
 const execFileAsync = promisify(execFile);
 const PROJECT_ROOT = process.env.CCDM_REMINDER_PROJECT_ROOT || path.resolve(__dirname, "..");
-const STATE_DIR = process.env.CCDM_REMINDER_STATE_DIR || path.join(os.homedir(), ".local", "state", "ccdm", "conversation-reminders");
+const STATE_DIR = process.env.CCDM_REMINDER_STATE_DIR || path.join(stateRoot(), "conversation-reminders");
 const OUTBOX_DIR = path.join(STATE_DIR, "outbox");
 const CONTEXT_FILE = process.env.CCDM_REMINDER_CONTEXT_FILE || "";
 const RECEIPTS_DIR = process.env.CCDM_REMINDER_RECEIPTS_DIR || "";
@@ -123,11 +125,10 @@ async function spoolEvent(event) {
 
 async function drainOutbox() {
   try {
-    const { stdout } = await execFileAsync(
-      process.env.CCDM_REMINDER_PYTHON || "python3",
+    const { stdout } = await execFileAsync(...pythonInvocation(
       [EVENT_RECEIVER, "drain", "--project-root", PROJECT_ROOT, "--state-dir", STATE_DIR],
       { encoding: "utf8", maxBuffer: 1024 * 1024 },
-    );
+    ));
     return JSON.parse(stdout);
   } catch {
     return { status: "retryable_failure" };
@@ -153,7 +154,8 @@ async function writeActiveContext(context) {
     ...(context.conversation_id ? { conversation_id: context.conversation_id } : {}),
     bot_id: context.bot_id,
     assignment_generation: context.assignment_generation,
-    provider: "codex",
+    // The bridge adapters: Codex, and Gemini through agy.
+    provider: context.provider === "gemini" ? "gemini" : "codex",
     provider_session_id: context.provider_session_id,
     provider_turn_id: context.provider_turn_id,
     interaction_id: context.interaction_id,
@@ -171,7 +173,7 @@ async function readActiveContext(targetChannelId) {
   try {
     const context = JSON.parse(await fs.readFile(CONTEXT_FILE, "utf8"));
     // A thread's replies go to the thread, its conversation.
-    if (context.schema_version !== 1 || context.provider !== "codex" ||
+    if (context.schema_version !== 1 || !["codex", "gemini"].includes(context.provider) ||
         (context.conversation_id || context.channel_id) !== targetChannelId) return null;
     for (const field of ["project", "owner_id", "channel_id", "bot_id", "assignment_generation", "provider_session_id", "provider_turn_id", "interaction_id"]) {
       if (typeof context[field] !== "string" || !context[field]) return null;

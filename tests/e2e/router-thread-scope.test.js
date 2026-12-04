@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { OWNER_ID, connectSession, connectThread, createRouterWorkspace, routerRegistry, routerWithWebhooks, runRouterCli,
   seedThreads, waitFor, writeProjectKey, writeThreadKey } from "./support/router.js";
+import { replaceFile } from "./support/platform.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
@@ -39,7 +40,7 @@ test("a thread hello is refused for a wrong key, wrong parent, private thread or
     privateThread: helloError(await connectThread(workspace, { threadId: "private-thread" })),
     unregistered: helloError(await connectThread(workspace, { project: "ghost", threadId: "demo-thread", key: "demo-thread-key" })),
     remote: helloError(await connectThread(workspace, { project: "far", threadId: "far-thread" })),
-    provider: helloError(await connectThread(workspace, { threadId: "demo-thread", key: "demo-thread-key", provider: "gemini" })),
+    provider: helloError(await connectThread(workspace, { threadId: "demo-thread", key: "demo-thread-key", provider: "llama" })),
   };
   assert.deepEqual(refusals, { wrongKey: "unauthorized", wrongParent: "not_a_project_thread",
     privateThread: "not_a_project_thread", unregistered: "unauthorized", remote: "not_a_project_thread",
@@ -209,8 +210,7 @@ async function editRegistry(workspace, router, edit) {
   edit(registry);
   const reloads = () => router.stdout.split("registry reloaded").length - 1;
   const before = reloads();
-  fs.writeFileSync(`${file}.edit`, `${JSON.stringify(registry, null, 2)}\n`);
-  fs.renameSync(`${file}.edit`, file);
+  replaceFile(file, `${JSON.stringify(registry, null, 2)}\n`);
   await waitFor(() => reloads() > before, () => `registry reload:\n${router.stdout}`);
 }
 

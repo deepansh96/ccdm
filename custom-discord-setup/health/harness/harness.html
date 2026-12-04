@@ -1,0 +1,100 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>HealthPanel harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  /* Same static dark background stand-in as the UsagePanel harness. */
+  body { background: #06090d; font-family: Helvetica, Arial, sans-serif; overflow: hidden; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.55), transparent 100%),
+      radial-gradient(closest-side at 30% 70%, rgba(88, 60, 170, 0.50), transparent 100%),
+      radial-gradient(closest-side at 62% 30%, rgba(30, 90, 190, 0.45), transparent 100%),
+      radial-gradient(closest-side at 70% 95%, rgba(190, 60, 120, 0.30), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.25); }
+  /* Fake Discord server sidebar + header with the real class-name shapes (hashed suffixes) and the probed rects:
+     sidebar x0 y33 w374, header x63 y33 w311 h49, Invite button x336 y41.1 32x32. The sidebar narrows below 935 px
+     window width (40vw), so a window resize also resizes the header, as dragging Discord's sidebar edge does. */
+  .sidebar_a5ad2 { position: fixed; left: 0; top: 33px; bottom: 0; width: min(374px, 40vw); background: rgba(20, 22, 27, 0.72); border-right: 1px solid rgba(255,255,255,0.05); }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 63px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 6px; top: 8.5px; height: 32px; width: 91px; display: flex; align-items: center; color: #dfe3e8; font: 600 15px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  #fake-chat { position: absolute; left: 400px; top: 24px; color: #4a5560; font-size: 13px; }
+  #caption { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 8px 16px; border-radius: 8px;
+    background: rgba(255,255,255,0.92); color: #111; font-size: 18px; font-weight: 600; display: none; z-index: 2147483600; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.85);
+    border: 2px solid #111; pointer-events: none; z-index: 2147483647; display: none; transition: transform 80ms; }
+  #cursor.down { transform: scale(0.7); background: #2a9d8f; }
+</style></head>
+<body>
+<div id="glow"></div>
+<div id="fake-chat">#general — fake Discord background for the HealthPanel harness</div>
+<div class="sidebar_a5ad2" id="fake-sidebar"><header class="header_bb2c1" id="fake-header"><div class="guildDropdown_c3f1a">My Server ▾</div><button class="inviteButton_d71e0" aria-label="Invite to Server">+</button></header></div>
+<div id="caption"></div><div id="cursor"></div>
+<script>
+  // Test inputs come from window.__HP (set by Playwright addInitScript): {files, now, state, usageState, cursor}
+  const HP = window.__HP || {files: {}, now: null, state: null};
+  if (HP.now) { const realNow = Date.now.bind(Date); let offset = HP.now - realNow(); Date.now = () => realNow() + offset; window.__advance = ms => { offset += ms; }; }
+  const store = {HealthPanel: {state: HP.state || undefined}, UsagePanel: {state: HP.usageState || undefined}};
+  window.__saves = 0;
+  window.__reads = 0;
+  window.__intervals = [];
+  const realSetInterval = window.setInterval.bind(window);
+  window.setInterval = (fn, ms) => { window.__intervals.push({fn, ms}); return realSetInterval(fn, ms); };
+  window.BdApi = {
+    Plugins: {folder: "/BD/plugins"},
+    Data: {
+      load: (plugin, key) => (store[plugin] && store[plugin][key] !== undefined) ? JSON.parse(JSON.stringify(store[plugin][key])) : undefined,
+      save: (plugin, key, value) => { (store[plugin] = store[plugin] || {})[key] = JSON.parse(JSON.stringify(value)); window.__saves++; },
+    },
+    DOM: {
+      addStyle: (id, css) => { const s = document.createElement("style"); s.id = "bd-style-" + id; s.textContent = css; document.head.appendChild(s); },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+  };
+  window.__store = store;
+  function join(...parts) {
+    const out = [];
+    for (const seg of parts.join("/").split("/")) { if (!seg || seg === ".") continue; if (seg === "..") out.pop(); else out.push(seg); }
+    return "/" + out.join("/");
+  }
+  window.require = name => {
+    if (name === "fs") return {readFileSync: p => {
+      if (p.endsWith("health.json")) window.__reads++;
+      if (Object.prototype.hasOwnProperty.call(HP.files, p)) return HP.files[p];
+      const e = new Error("ENOENT: no such file or directory, open '" + p + "'"); e.code = "ENOENT"; throw e;
+    }};
+    if (name === "path") return {join};
+    throw new Error("require(" + name + ") not stubbed");
+  };
+  window.module = {exports: {}};
+  // Fake header controls: fakeHeader(false) removes the header (DMs view), fakeHeader(true) puts it back;
+  // setSidebarWidth(px) resizes the sidebar (null = default). Init options {header: false, invite: false}.
+  (() => {
+    const header = document.getElementById("fake-header"), sidebar = document.getElementById("fake-sidebar"), invite = header.querySelector("[class*=inviteButton_]");
+    window.fakeHeader = show => { if (show && !header.isConnected) sidebar.appendChild(header); if (!show) header.remove(); };
+    window.setSidebarWidth = px => { sidebar.style.width = px ? px + "px" : ""; };
+    if (HP.invite === false) invite.remove();
+    if (HP.header === false) header.remove();
+  })();
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (HP.cursor) {
+    const cur = document.getElementById("cursor");
+    document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true);
+    document.addEventListener("mousedown", () => cur.classList.add("down"), true);
+    document.addEventListener("mouseup", () => cur.classList.remove("down"), true);
+  }
+</script>
+<script src="../HealthPanel.plugin.js"></script>
+<script>
+  window.plugin = new module.exports();
+  window.plugin.start();
+  // HP.usageSrc: the unmodified UsagePanel source, run in its own function scope the way BetterDiscord
+  // wraps each plugin (two plugins as plain <script> tags would clash on their top-level consts).
+  if (HP.usageSrc) {
+    const mod = {exports: {}};
+    new Function("module", "exports", "require", HP.usageSrc)(mod, mod.exports, window.require);
+    window.usage = new mod.exports();
+    window.usage.start();
+  }
+</script>
+</body></html>

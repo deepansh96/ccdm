@@ -29,7 +29,7 @@ An acknowledgment by the CCDM owner in an open **Project Conversation**, includi
 _Avoid_: read receipt, channel view
 
 **Closed Conversation**:
-A **Project Conversation** whose reminders the CCDM owner has ended with `/close`, independently of whether its coding agent is running. A **Thread Conversation** is also closed when the owner or root archives its thread, or the owner sends `/close` in it, which also stops its session; any other archive, including Discord's inactivity auto-archive, only stops the session. Only a new normal message from the owner reopens it; bot or guest activity does not.
+A **Project Conversation** whose reminders the CCDM owner has ended with `/close`, independently of whether its coding agent is running. A **Thread Conversation** is closed only when the owner sends `/close` in it or root closes it, which also archives its thread and stops its session; any other archive, including Discord's inactivity auto-archive and an archive made by hand, is reverted and leaves the conversation open. Only a new normal message from the owner reopens it; bot or guest activity does not.
 _Avoid_: stopped session, archived channel
 
 **End-to-End Test Suite**:
@@ -144,6 +144,34 @@ _Avoid_: bot isolation, channel permissions (when meaning router enforcement)
 The per-project name under which a project session's messages appear in Discord, distinct from the root bot's own name.
 _Avoid_: project bot, bot nickname
 
+**Agent Message**:
+A message one **Project Conversation**'s agent sends to another **Project Conversation**, on the same machine or on a **Peer Machine**, through the **Router**. It is either an **Agent Request** or an **Agent Reply**, and it is never an instruction from the CCDM owner.
+_Avoid_: relay, cross-channel message, DM
+
+**Agent Request**:
+The **Agent Message** that opens an exchange and asks the target **Project Conversation** for one answer.
+_Avoid_: owner instruction, command
+
+**Agent Reply**:
+The single **Agent Message** that answers an **Agent Request** and ends the exchange.
+_Avoid_: Conversation Reply, response
+
+**Agent Message Grant**:
+The CCDM owner's one-way permission for every **Project Conversation** of one project to send **Agent Requests** to every **Project Conversation** of a named project, which may be the same project or a project on a **Peer Machine**.
+_Avoid_: allowlist entry, link, channel permission
+
+**Agent Message Accept**:
+The CCDM owner's one-way permission, held on the receiving machine, for one named project on a **Peer Machine** to send **Agent Requests** to every **Project Conversation** of a named local project.
+_Avoid_: inbound grant, trust entry, allowlist entry
+
+**Peer Machine**:
+Another machine's complete CCDM stack in the same Discord server, known to this machine by a label and by its root bot's Discord identity.
+_Avoid_: remote project, remote machine, node, host
+
+**Peer Channel**:
+The private Discord channel through which the **Routers** of **Peer Machines** pass **Agent Messages** to each other. No session reads it.
+_Avoid_: relay channel, shared root channel, bridge
+
 **Bot Pool**:
 The legacy set of separate Discord bot applications, one assigned per project channel, that the **Router** replaces.
 _Avoid_: router, project identity
@@ -156,6 +184,18 @@ _Avoid_: router, project identity
 - A thread message reaches only its **Thread Conversation**, never the **Channel Conversation** or sibling threads.
 - A **Thread Conversation** posts under its project's **Project Identity**, named for the thread's own provider.
 - The **Thread Supervisor** reaches Discord only through the **Router**, like every session.
+- An **Agent Message** leaves **Session Scope** unchanged: neither side may read from or act in the other's **Project Conversation**.
+- An exchange is one **Agent Request** and at most one **Agent Reply**; an **Agent Reply** never opens another exchange.
+- Both a Channel Conversation and a Thread Conversation may send and receive **Agent Messages**; the **Root-Agent Conversation** does neither.
+- An **Agent Message** appears in the sending conversation under the sender's **Project Identity** and in the receiving conversation as a root-bot post that names the sender.
+- An **Agent Request** needs an **Agent Message Grant** from the sender's project to the target's project; an **Agent Reply** needs none, because the open **Agent Request** is its permission.
+- An **Agent Message Grant** is the only thing that lets an **Agent Request** through on one machine; no approval by the CCDM owner is asked per request.
+- An **Agent Request** to a project on a **Peer Machine** needs both an **Agent Message Grant** on the sending machine and an **Agent Message Accept** on the receiving machine; an **Agent Reply** still needs neither.
+- **Agent Messages** between **Peer Machines** travel only through the **Peer Channel**, and each **Router** acts only on what the other machine's root bot posted there.
+- **Session Scope** stops at the machine: no session reads the **Peer Channel**, and neither machine's bot gains access to the other machine's **Project Conversations**.
+- An **Agent Request** reaches only a **Project Conversation** whose session is live; it never starts a session and never reopens a **Closed Conversation**.
+- An **Agent Request** for a **Peer Machine** that is asleep or off waits for that machine until the request expires; once the machine is reachable, the live-session rule applies.
+- An **Agent Message** is never a **Conversation Reply** and never triggers a **Conversation Reminder**.
 - The **Bot Pool** exists only until every project has migrated to the **Router**.
 - The **End-to-End Test Suite** uses **Local Fakes** by default.
 - The **Live Smoke Suite** verifies a narrow subset of workflows against real external services.
@@ -233,3 +273,5 @@ _Avoid_: router, project identity
 - "Command" could mean an executable script or a natural-language Discord request handled by the root agent. Resolved: default E2E targets **Executable Surfaces**; conversational behavior is smoke-tested.
 - "Comprehensive" could imply covering every documented root-agent instruction immediately. Resolved: phase one comprehensively covers current **Executable Surfaces** and tracks **Instruction-Only Workflows** as future extraction work.
 - "Black-box" does not mean every external boundary can be fully faked without source hooks. Resolved: use **Process-Level Interception** where possible and document hardcoded-boundary limitations explicitly.
+- "Remote" could mean a project whose path is `remote:` (a VM session listed in this machine's registry) or the owner's other laptop. Resolved: the other laptop is a **Peer Machine** with its own registry and **Router**; a `remote:` project is not one and takes no part in **Agent Messages**.
+- "Relay" could mean an **Agent Message** itself or the channel that carries it between machines. Resolved: the channel is the **Peer Channel**, and "relay" names neither.

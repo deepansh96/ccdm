@@ -29,6 +29,8 @@
 //   onScopeChange(handler) handler(scope), scope = { project, channel_id, type }
 //     The Router moved this project's Session Scope (a registry channel move);
 //     only its authenticated connection can, and never in the root role.
+//   onAgentMessage(handler) handler(event), an Agent Message pushed by the Router
+//     (request, reply, or notice); never in the root role.
 //
 // Operations out:
 //   connect()                     -> Promise<{ userTag }> once the gateway is ready
@@ -41,15 +43,16 @@
 //   react(message, emoji)         -> Promise<void>, message from onMessage
 //   removeOwnReaction(message, emoji) -> Promise<void>
 //   attachmentUrl(message, attachment) -> Promise<string>, a URL to fetch it from
+//   ackAgentMessage(deliveryId)   -> Promise<object>, acknowledges an Agent Message delivery
 //   setContextPct(pct)            -> records the context percentage replies carry
 //   destroy()
 //
 // createRouterTransport: the local Router, reached with the launch key read
 // from its private file; it holds no Discord credential.
 
-const { renameSync, writeFileSync } = require("fs");
 const { readFile } = require("fs/promises");
 const path = require("path");
+const { writeFileAtomicSync } = require("./platform/atomic.js");
 const { RouterClient } = require("./router/client.js");
 const { createEmergencyGateway } = require("./router/emergency.js");
 
@@ -65,7 +68,7 @@ const { createEmergencyGateway } = require("./router/emergency.js");
 // In the `thread` role (with `threadId`) it serves one Codex Thread
 // Conversation, whose Session Scope the Router never moves.
 function createRouterTransport({ project, role = "project", keyFile, launchDir, registryPath, primaryChannelId,
-  threadId = null }) {
+  threadId = null, provider = "codex", capabilities = null }) {
   let router = null;
   // Router operations, or root's direct ones while its fallback is engaged.
   let request = null;
@@ -73,6 +76,7 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
   let messageHandler = null;
   let reactionHandler = null;
   let scopeHandler = null;
+  let agentMessageHandler = null;
   let contextPct;
 
   const root = role === "root";
@@ -130,6 +134,10 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
       scopeHandler = handler;
     },
 
+    onAgentMessage(handler) {
+      agentMessageHandler = handler;
+    },
+
     async connect() {
       const key = (await readFile(keyFile, "utf8")).trim();
       if (root) {
@@ -141,15 +149,18 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
         fallback.watch(router);
         request = fallback.request(router);
       } else if (role === "thread") {
-        router = new RouterClient({ project, key, role: "thread", threadId, provider: "codex" });
+        router = new RouterClient({ project, key, role: "thread", threadId, provider, capabilities });
         request = (op, args) => router.request(op, args);
       } else {
-        router = new RouterClient({ project, key, role: "project" });
+        router = new RouterClient({ project, key, role: "project", capabilities });
         request = (op, args) => router.request(op, args);
       }
       router.on("message", (event) => messageHandler?.(toMessage(event)));
       router.on("command", (event) => messageHandler?.(toMessage(event, `/${event.command}`)));
       router.on("reaction", (event) => reactionHandler?.(toReaction(event)));
+      if (!root) {
+        router.on("agent_message", (event) => agentMessageHandler?.(event));
+      }
       // The client validates the change (this project, a channel) before it
       // fires; root has no project scope to move.
       if (!root && role !== "thread") {
@@ -223,15 +234,17 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
       await request("react", { channel_id: message.channel.id, message_id: message.id, emoji, remove: true });
     },
 
+    async ackAgentMessage(deliveryId) {
+      return await router.request("agent_message_ack", { delivery_id: deliveryId });
+    },
+
     // The bridge's scoped MCP server reads the same percentage from the launch
     // directory, so its replies carry it too.
     setContextPct(pct) {
       contextPct = pct;
       const file = path.join(launchDir, "context.json");
-      const tmp = `${file}.${process.pid}.tmp`;
       try {
-        writeFileSync(tmp, `${JSON.stringify({ context_pct: pct })}\n`, { mode: 0o600 });
-        renameSync(tmp, file);
+        writeFileAtomicSync(file, `${JSON.stringify({ context_pct: pct })}\n`, { mode: 0o600 });
       } catch (err) {
         console.error(`Context percentage not recorded: ${err.message || err}`);
       }
