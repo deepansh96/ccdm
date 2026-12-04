@@ -3777,7 +3777,7 @@ test("poster places DeepSeek and OpenRouter in a separate Others section after A
     );
     assert.doesNotMatch(result.stdout + result.stderr + othersField.value, /sk-or-v1-fixture-openrouter-key/);
 
-    const dryRun = await runScript(workspace, POSTER, {
+    const dryRun = await runPoster(workspace, {
       args: ["--dry-run"],
       env: {
         CCDM_TEST_CODEX_STDIO_RESPONSES: responsesPath,
