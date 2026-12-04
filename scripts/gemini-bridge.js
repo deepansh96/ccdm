@@ -246,7 +246,10 @@ function createAcpConnection(child, { onNotification, onRequest }) {
           (error) => tryWrite({ jsonrpc: "2.0", id: message.id, error: { code: error.code || -32603, message: error.message || String(error) } }),
         );
       } else if (message.method) {
-        onNotification(message);
+        // Dispatch notifications on the microtask queue so they execute in
+        // strict FIFO wire order alongside Promise-settled responses arriving
+        // in the same stdout chunk (e.g. P1 error/refusal handoff -> P2 chunk).
+        queueMicrotask(() => onNotification(message));
       } else if (pending.has(message.id)) {
         const { resolve, reject, timer } = pending.get(message.id);
         pending.delete(message.id);
