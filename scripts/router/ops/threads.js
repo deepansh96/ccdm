@@ -10,6 +10,7 @@ const crypto = require("node:crypto");
 const { splitMessage } = require("../chunks.js");
 const { DEFAULT_TIMEOUT_MS } = require("../deadlines.js");
 const { DiscordError, currentDeadline, discordRequest } = require("../discord-rest.js");
+const { isAgentMessageRecord } = require("../agent-messages/record-format.js");
 const { threadRoute } = require("../inbound.js");
 const { OpError, ScopeViolation } = require("./errors.js");
 
@@ -24,7 +25,7 @@ const ARCHIVED_PAGES = 10;
 const SKIPPABLE_CHANNEL = new Set([403, 404]);
 const ARCHIVE_ACTION = 111;
 const DISCORD_EPOCH = 1420070400000n;
-const PROVIDERS = new Set(["claude", "codex"]);
+const PROVIDERS = new Set(["claude", "codex", "gemini"]);
 // Discord's refusal to act in an archived thread.
 const ARCHIVED_THREAD_CODE = 50083;
 
@@ -61,8 +62,14 @@ async function conversationTarget(ctx, channelId) {
 // As the supervisor's `thread_message` frames classify authors.
 function authorClass(ctx, message, route) {
   const id = String(message.author?.id ?? "");
-  if (message.webhook_id) return String(message.webhook_id) === route.webhook_id ? "project_webhook" : "other";
-  if (message.author?.bot) return id === String(ctx.bot?.id) ? "root_bot" : "other";
+  if (message.webhook_id) {
+    if (String(message.webhook_id) !== route.webhook_id) return "other";
+    return isAgentMessageRecord(message.content) ? "agent_message" : "project_webhook";
+  }
+  if (message.author?.bot) {
+    if (id !== String(ctx.bot?.id)) return "other";
+    return isAgentMessageRecord(message.content) ? "agent_message" : "root_bot";
+  }
   if (id === ctx.table.ownerId) return "owner";
   return (route.guests ?? []).includes(id) ? "guest" : "other";
 }
@@ -269,7 +276,7 @@ async function createThread(ctx, args) {
     throw new OpError("invalid_args", "name must be 1-100 characters");
   }
   if (args.provider !== undefined && !PROVIDERS.has(args.provider)) {
-    throw new OpError("invalid_args", "provider must be claude or codex");
+    throw new OpError("invalid_args", "provider must be claude, codex or gemini");
   }
   const { project, channel_id: channelId } = ctx.session.route;
   const overrides = Object.assign({}, ...["provider", "account", "model", "effort", "first_message"]

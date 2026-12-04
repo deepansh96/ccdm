@@ -7,6 +7,7 @@ import test from "node:test";
 import { injectDiscordMessage, injectDiscordReaction } from "./support/bridge.js";
 import { OWNER_ID, connectRoot, connectSession, connectThread, createRouterWorkspace, rawRouterSocket,
   routerEnv, routerRegistry, routerWithWebhooks, runRouterCli, seedThreads, waitFor, writeRootKey } from "./support/router.js";
+import { replaceFile } from "./support/platform.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
@@ -130,7 +131,7 @@ test("the Gateway shim exposes thread channels and emits thread and shard lifecy
     client.on('shardResume', () => events.push(['resume']));
     const done = new Promise(resolve => client.on('shardReady', () => { events.push(['ready']); resolve(); }));
     const keepAlive = setTimeout(() => { throw new Error('Missing Gateway events'); }, 2000);
-    const ready = new Promise(resolve => client.once('ready', resolve));
+    const ready = new Promise(resolve => client.once('clientReady', resolve));
     await client.login('root-bot-token');
     // As with discord.js, a thread channel resolves only once the gateway is ready.
     await ready;
@@ -310,8 +311,7 @@ async function setGuests(workspace, router, guests) {
   registry.projects.demo.guest_user_ids = guests;
   const reloads = () => router.stdout.split("registry reloaded").length - 1;
   const before = reloads();
-  fs.writeFileSync(`${file}.edit`, `${JSON.stringify(registry, null, 2)}\n`);
-  fs.renameSync(`${file}.edit`, file);
+  replaceFile(file, `${JSON.stringify(registry, null, 2)}\n`);
   await waitFor(() => reloads() > before, () => `registry reload:\n${router.stdout}`);
 }
 
@@ -494,6 +494,42 @@ test("bot, webhook and stranger thread messages reach only the supervisor, with 
   ]);
   assert.deepEqual(ids(sessions.thread.events), ["from-owner", "from-guest"]);
   assert.deepEqual(marks(sessions.workspace), []);
+});
+
+test("thread_message classifies root-bot and own-webhook records as agent_message, leaving other messages unchanged", async () => {
+  const sessions = await threadListeners();
+  const supervisor = await connectSupervisor(sessions.workspace);
+  const registry = JSON.parse(fs.readFileSync(path.join(sessions.workspace.repoDir, "registry.json"), "utf8"));
+  const webhookId = registry.projects.demo.webhook_id;
+  const recordText = "-# ⇄ Agent Request from **beta-claude** · req-0123456789ab\ncheck status";
+  const laterText = "Prefix mentioned later:\n-# ⇄ Agent Request from **beta-claude** · req-0123456789ab";
+  const inThread = (id, author, content, extra = {}) =>
+    inject(sessions.workspace, id, { channelId: "demo-thread", author, content, ...extra });
+
+  inThread("root-record", { id: "fixture-bot-user-id", bot: true }, recordText);
+  inThread("webhook-record", { id: webhookId, bot: true }, recordText, { webhookId });
+  inThread("root-later", { id: "fixture-bot-user-id", bot: true }, laterText);
+  inThread("webhook-later", { id: webhookId, bot: true }, laterText, { webhookId });
+  inThread("owner-prefix", { id: OWNER_ID, username: "Owner" }, recordText);
+  inThread("guest-prefix", { id: "guest-id", username: "Guest" }, recordText);
+  inThread("other-webhook-prefix", { id: "other-webhook", bot: true }, recordText, { webhookId: "other-webhook" });
+  inThread("other-bot-prefix", { id: "other-bot", bot: true }, recordText);
+
+  await threadFence(sessions);
+  await waitFor(() => supervisor.events.some(frame => frame.message_id?.endsWith("-thread-fence")), () => "supervisor fence");
+  assert.deepEqual(
+    supervised(supervisor, "thread_message").map(frame => [frame.message_id, frame.author_class, frame.delivered_to_session]),
+    [
+      ["root-record", "agent_message", false],
+      ["webhook-record", "agent_message", false],
+      ["root-later", "root_bot", false],
+      ["webhook-later", "project_webhook", false],
+      ["owner-prefix", "owner", true],
+      ["guest-prefix", "guest", true],
+      ["other-webhook-prefix", "other", false],
+      ["other-bot-prefix", "other", false],
+    ],
+  );
 });
 
 test("supervisor thread commands reach only the supervisor, and session commands do with no session", async () => {

@@ -13,6 +13,7 @@
 // the client has given up, queued or rate-limited work for that request fails
 // as `timeout` before its next send, so a caller's retry never duplicates it.
 const { AsyncLocalStorage } = require("node:async_hooks");
+const { envMs } = require("./deadlines.js");
 const { OpError } = require("./ops/errors.js");
 
 const API = "https://discord.com/api/v10";
@@ -28,13 +29,9 @@ class DiscordError extends Error {
 }
 
 function rateLimitSettings(env = process.env) {
-  const bound = (value, fallback) => {
-    const number = Number(value);
-    return value !== undefined && value !== "" && Number.isFinite(number) && number > 0 ? number : fallback;
-  };
   return {
-    maxWaitMs: bound(env.CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS, DEFAULT_RATE_LIMIT.maxWaitMs),
-    fallbackRetryMs: bound(env.CCDM_ROUTER_RATE_LIMIT_FALLBACK_MS, DEFAULT_RATE_LIMIT.fallbackRetryMs),
+    maxWaitMs: envMs("CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS", DEFAULT_RATE_LIMIT.maxWaitMs, { env }),
+    fallbackRetryMs: envMs("CCDM_ROUTER_RATE_LIMIT_FALLBACK_MS", DEFAULT_RATE_LIMIT.fallbackRetryMs, { env }),
   };
 }
 
@@ -60,6 +57,23 @@ const queues = new Map();
 let globalResetAt = 0;
 // The deadline (ms epoch) of the client request being served, if it sent one.
 const requestDeadline = new AsyncLocalStorage();
+// Observers notified with timing metadata from every Discord HTTP response.
+const responseObservers = new Set();
+
+function onDiscordResponse(observer) {
+  responseObservers.add(observer);
+  return () => {
+    responseObservers.delete(observer);
+  };
+}
+
+function notifyResponseObservers(sample) {
+  for (const observer of responseObservers) {
+    try {
+      observer(sample);
+    } catch { /* Observer failures never affect REST callers. */ }
+  }
+}
 
 // Runs `fn` with every Discord call it makes bounded by `deadline` (none if not a number).
 function withDeadline(deadline, fn) {
@@ -96,8 +110,10 @@ async function waitUntil(until, deadline, clientDeadline, route) {
   await sleep(wait);
 }
 
-async function send(method, url, headers, payload) {
+async function send(method, url, headers, payload, { isCreatedMessage = false } = {}) {
+  const beforeMs = Date.now();
   const res = await fetch(url.href, { method, headers, body: payload });
+  const afterMs = Date.now();
   const text = res.status === 204 ? "" : await res.text();
   let parsed = null;
   try {
@@ -105,16 +121,25 @@ async function send(method, url, headers, payload) {
   } catch {
     parsed = { message: text };
   }
+  const dateHeader = res.headers.get("date");
+  const createdTimestamp = isCreatedMessage && res.ok && typeof parsed?.timestamp === "string"
+    ? parsed.timestamp
+    : null;
+  notifyResponseObservers({
+    localMidMs: Math.round((beforeMs + afterMs) / 2),
+    dateHeader,
+    createdTimestamp,
+  });
   return { res, parsed };
 }
 
-async function sendWithinLimits(method, route, url, headers, payload, deadline, clientDeadline, settings) {
+async function sendWithinLimits(method, route, url, headers, payload, deadline, clientDeadline, settings, options) {
   const key = routeKey(method, route);
   for (;;) {
     await waitUntil(globalResetAt, deadline, clientDeadline, route);
     await waitUntil(bucketResets.get(bucketId(key, route)) ?? 0, deadline, clientDeadline, route);
     if (clientDeadline !== null && Date.now() >= clientDeadline) throw expired(route);
-    const { res, parsed } = await send(method, url, headers, payload);
+    const { res, parsed } = await send(method, url, headers, payload, options);
     const hash = res.headers.get("x-ratelimit-bucket");
     if (hash) bucketHashes.set(key, hash);
     const bucket = bucketId(key, route);
@@ -150,14 +175,19 @@ async function discordRequest(method, route, { token, body, query } = {}) {
   const multipart = body instanceof FormData;
   if (body !== undefined && !multipart) headers["Content-Type"] = "application/json";
   const payload = body === undefined || multipart ? body : JSON.stringify(body);
+  const isCreatedMessage = method === "POST"
+    && !(body && typeof body === "object" && !multipart && body.enforce_nonce)
+    && (/^\/channels\/[^/]+\/messages$/.test(route) || /^\/webhooks\/[^/]+\/[^/]+$/.test(route));
   // One request at a time per route, in arrival order.
   const key = routeKey(method, route);
   const previous = queues.get(key) ?? Promise.resolve();
-  const run = previous.then(() => sendWithinLimits(method, route, url, headers, payload, deadline, clientDeadline, settings));
+  const run = previous.then(() => sendWithinLimits(
+    method, route, url, headers, payload, deadline, clientDeadline, settings, { isCreatedMessage },
+  ));
   const tail = run.catch(() => {});
   queues.set(key, tail);
   tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
   return run;
 }
 
-module.exports = { DEFAULT_RATE_LIMIT, DiscordError, currentDeadline, discordRequest, rateLimitSettings, withDeadline };
+module.exports = { DEFAULT_RATE_LIMIT, DiscordError, currentDeadline, discordRequest, onDiscordResponse, rateLimitSettings, withDeadline };

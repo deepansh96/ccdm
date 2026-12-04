@@ -1,0 +1,3275 @@
+<!doctype html>
+<html class="platform-osx theme-dark images-dark density-compact font-size-16 has-webkit-scrollbar reduce-motion visual-refresh enlarge-target-size custom-theme-background" data-view="main">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Discord Desktop — Theme Preview Mock</title>
+<style>
+  /* ==========================================================================
+     BASELINE DISCORD DARK + VISUAL REFRESH + NITRO CUSTOM-THEME-BACKGROUND
+     Low-specificity defaults that injected BetterDiscord themes override.
+     Forced hover state: elements with [data-force-hover="true"] receive real
+     :hover via CDP CSS.forcePseudoState in render.js & checks.js, with
+     baseline fallback styles here for direct browser viewing.
+     ========================================================================== */
+  :root,
+  .theme-dark {
+    --header-primary: #f2f3f5;
+    --header-secondary: #b5bac1;
+    --text-normal: #dbdee1;
+    --text-default: #dbdee1;
+    --text-strong: #ffffff;
+    --text-subtle: #b5bac1;
+    --text-muted: #949ba4;
+    --text-link: #00a8fc;
+    --text-brand: #5865f2;
+    --channels-default: #949ba4;
+    --interactive-normal: #b5bac1;
+    --interactive-hover: #dbdee1;
+    --interactive-active: #ffffff;
+    --interactive-muted: #5c606a;
+    --interactive-text-default: #b5bac1;
+    --interactive-text-hover: #dbdee1;
+    --interactive-text-active: #ffffff;
+    --interactive-icon-default: #b5bac1;
+    --interactive-icon-hover: #dbdee1;
+    --interactive-icon-active: #ffffff;
+    --icon-strong: #ffffff;
+    --icon-default: #b5bac1;
+    --icon-subtle: #949ba4;
+    --icon-muted: #6d6f78;
+    --background-primary: #313338;
+    --background-secondary: #2b2d31;
+    --background-secondary-alt: #232428;
+    --background-tertiary: #1e1f22;
+    --background-floating: #111214;
+    --background-mod-subtle: rgba(255, 255, 255, 0.06);
+    --background-mod-normal: rgba(255, 255, 255, 0.09);
+    --background-mod-strong: rgba(255, 255, 255, 0.14);
+    --background-modifier-hover: rgba(78, 80, 88, 0.3);
+    --background-modifier-active: rgba(78, 80, 88, 0.48);
+    --background-modifier-selected: rgba(78, 80, 88, 0.6);
+    --background-modifier-accent: rgba(78, 80, 88, 0.48);
+    --background-mentioned: rgba(240, 178, 50, 0.1);
+    --background-code: #2b2d31;
+    --channeltextarea-background: #383a40;
+    --input-background: #1e1f22;
+    --input-background-default: #1e1f22;
+    --input-border-default: rgba(255, 255, 255, 0.1);
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --border-normal: rgba(255, 255, 255, 0.14);
+    --border-faint: rgba(255, 255, 255, 0.05);
+    --mention-foreground: #c9cdfb;
+    --mention-background: rgba(88, 101, 242, 0.3);
+    --status-positive: #23a55a;
+    --status-warning: #f0b232;
+    --status-danger: #f23f42;
+    --status-offline: #80848e;
+    --control-critical-primary-text-default: #ffffff;
+    --button-outline-brand-text: #ffffff;
+    --custom-app-top-bar-height: 32px;
+    --custom-app-panels-height: 64px;
+    --saturation-factor: 1;
+    --font-primary: "gg sans", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    --font-display: "gg sans", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    --font-code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  /* Simulates Discord Nitro custom-theme-background high-specificity tokens */
+  html.visual-refresh.theme-dark.custom-theme-background {
+    --channeltextarea-background: transparent;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1440px;
+    height: 900px;
+    overflow: hidden;
+    background: #1e1f22;
+    color: var(--text-default, #dbdee1);
+    font-family: var(--font-primary);
+    font-size: 14px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* App shell matching dom-skeleton.txt */
+  #app-mount {
+    width: 100vw;
+    height: 100vh;
+    position: relative;
+    background: oklab(0.2377 0.0099 -0.0252);
+    overflow: hidden;
+  }
+  .appAsidePanelWrapper_YRXZu0,
+  .notAppAsidePanel_YRXZu0,
+  .app_YRXZu0,
+  .app_QbT-Jy {
+    width: 100%;
+    height: 100%;
+    position: relative;
+  }
+  .app_QbT-Jy {
+    isolation: isolate;
+    position: relative;
+  }
+  :where(.app_QbT-Jy) { background: oklab(0.2377 0.0099 -0.0252); }
+  .bg_Fd0FEH {
+    position: absolute;
+    inset: 0;
+  }
+  :where(.bg_Fd0FEH) {
+    background-image: linear-gradient(rgba(0, 0, 0, 0.7), rgba(20, 10, 40, 0.9));
+  }
+  .layers_Fd0FEH {
+    position: relative;
+    z-index: 0;
+    width: 100%;
+    height: 100%;
+    color: var(--text-default, #dbdee1);
+  }
+  .layer_Fd0FEH.baseLayer_Fd0FEH {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .container_pog62O {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+  .base_pog62O {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Native macOS traffic lights stand-in */
+  .fake-mac-lights {
+    position: fixed;
+    left: 12px;
+    top: 10px;
+    display: flex;
+    gap: 8px;
+    z-index: 99999;
+    pointer-events: none;
+  }
+  .fake-mac-lights span { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .fake-mac-lights .r { background: #ff5f57; }
+  .fake-mac-lights .y { background: #febc2e; }
+  .fake-mac-lights .g { background: #28c840; }
+
+  /* Title bar (strictly 32 px high) */
+  .bar_3zSH5d {
+    flex: 0 0 32px;
+    height: 32px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    position: relative;
+    z-index: 20;
+    padding: 0 12px;
+  }
+  :where(.bar_3zSH5d) { background: #1e1f22; }
+  .mac-spacer { width: 64px; flex: none; }
+  .leading_3zSH5d {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+  .backForwardButtons_nS9Yqn { display: flex; gap: 4px; align-items: center; }
+  .button_nS9Yqn {
+    width: 24px;
+    height: 22px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 12px;
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .button_nS9Yqn.disabled_nS9Yqn { opacity: 0.45; }
+  .title_3zSH5d {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--header-primary, #f2f3f5);
+    white-space: nowrap;
+  }
+  .trailing_3zSH5d {
+    margin-left: auto;
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 12px;
+  }
+  .bar-icon-btn {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.05);
+    font-size: 12px;
+  }
+
+  /* Main content frame below title bar */
+  .content_pog62O {
+    flex: 1 1 auto;
+    display: flex;
+    width: 100%;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  /* Sidebar (guilds + channels/DMs + user panel) */
+  .sidebar_pog62O {
+    display: flex;
+    width: 312px;
+    flex: none;
+    position: relative;
+    min-height: 0;
+  }
+  :where(.sidebar_pog62O) { background: #2b2d31; }
+  html[data-view="panes"] .sidebar_pog62O { width: 292px; }
+
+  /* Guilds rail */
+  .wrapper_5dqHTG.guilds_pog62O {
+    width: 68px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 64px;
+  }
+  :where(.wrapper_5dqHTG.guilds_pog62O) { background: oklab(0.2377 0.0099 -0.0252); }
+  .tree_5dqHTG {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 0;
+    overflow: hidden;
+  }
+  :where(.tree_5dqHTG) { background: transparent; }
+  .scroller_5dqHTG {
+    flex: 1;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 0;
+    overflow-y: auto;
+  }
+  .unreadMentionsBar_5dqHTG {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 2px 8px;
+    border-radius: 10px;
+    background: #232428;
+    color: #ffffff;
+    margin-bottom: 2px;
+  }
+  .guildSeparator_3WHVfy {
+    width: 32px;
+    height: 2px;
+    border-radius: 1px;
+    background: rgba(255, 255, 255, 0.12);
+    flex: none;
+  }
+  .listItem_rwEpIL {
+    position: relative;
+    width: 68px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .wrapper__o8_Xq {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 8px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+  }
+  .item__o8_Xq {
+    display: block;
+    width: 4px;
+    border-radius: 0 4px 4px 0;
+    background: #ffffff;
+  }
+  .item__o8_Xq.pill-selected { height: 34px; }
+  .item__o8_Xq.pill-unread { height: 10px; }
+  .wrapper_JJ-hgR { position: relative; width: 44px; height: 44px; }
+  .childWrapper_JJ-hgR,
+  .circleIconButton_g8YUxD {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 13px;
+    color: #ffffff;
+    background: #313338;
+    position: relative;
+    overflow: hidden;
+  }
+  .wrapper_JJ-hgR.selected_JJ-hgR .childWrapper_JJ-hgR {
+    border-radius: 14px;
+    background: #5865f2;
+  }
+  .childWrapper_JJ-hgR svg { width: 24px; height: 24px; fill: currentColor; }
+  .lowerBadge_rwEpIL {
+    position: absolute;
+    right: 8px;
+    bottom: -2px;
+    z-index: 2;
+  }
+  .numberBadge_lMvXrQ {
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 9px;
+    background: #f23f42;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 0 0 2px #1e1f22;
+  }
+
+  /* Channel list & DM list sidebar */
+  .sidebarList_pog62O {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+    padding-bottom: 64px;
+  }
+  .container_H5ozaj {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  :where(.container_H5ozaj) {
+    background: #2b2d31;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.75), rgba(15, 15, 30, 0.85));
+  }
+  .container_XH4OpX { flex: none; }
+  .header_XH4OpX {
+    height: 49px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  :where(.header_XH4OpX) { background: transparent; }
+  .name_XH4OpX {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--header-primary, #f2f3f5);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .inviteButton_XH4OpX {
+    margin-left: auto;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--interactive-normal, #dbdee1);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .scroller_ysO7Gy {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 6px;
+  }
+  .content_tqapBM {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  /* Category header: li.containerDefault_yOdhm_ > div.wrapper_yOdhm_.clickable_yOdhm_ > div.mainContent_yOdhm_ > h3.name_yOdhm_ > div.overflow__WDjet */
+  .containerDefault_yOdhm_ { margin-top: 10px; list-style: none; }
+  .containerDefault_yOdhm_:first-child { margin-top: 2px; }
+  .wrapper_yOdhm_ { padding: 3px 6px; }
+  .mainContent_yOdhm_ { display: flex; align-items: center; }
+  .name_yOdhm_ {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-muted, #949ba4);
+  }
+
+  /* Real live-verified channel & thread row structure */
+  li.containerDefault_Wx6SnQ { list-style: none; position: relative; }
+  .wrapper_TNyK-N { position: relative; }
+  .link_TNyK-N {
+    position: relative;
+    z-index: 0;
+    display: flex;
+    align-items: center;
+    padding: 6px 8px;
+    border-radius: 6px;
+    color: var(--channels-default, #949ba4);
+    text-decoration: none;
+    font-weight: 500;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .link_TNyK-N::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+  }
+  .linkTop_TNyK-N {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    width: 100%;
+  }
+  .iconContainer_TNyK-N {
+    width: 18px;
+    height: 18px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: inherit;
+    font-size: 15px;
+  }
+  .icon_TNyK-N { color: inherit; line-height: 1; }
+  .name_TNyK-N {
+    min-width: 0;
+    flex: 1;
+    color: inherit;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .overflow__WDjet {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wrapper_TNyK-N.modeSelected_TNyK-N .link_TNyK-N {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-text-active, #ffffff);
+  }
+  .wrapper_TNyK-N.modeUnreadImportant_TNyK-N .link_TNyK-N,
+  .wrapper_TNyK-N.modeUnread_TNyK-N .link_TNyK-N {
+    color: var(--interactive-text-active, #ffffff);
+    font-weight: 600;
+  }
+  .unread_TNyK-N {
+    position: absolute;
+    left: -4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 4px;
+    height: 8px;
+    border-radius: 0 4px 4px 0;
+    background: #ffffff;
+  }
+  .wrapper_TNyK-N.modeMuted_TNyK-N .link_TNyK-N {
+    color: var(--interactive-muted, #5c606a);
+  }
+  .wrapper_TNyK-N:hover .link_TNyK-N,
+  .wrapper_TNyK-N[data-force-hover="true"] .link_TNyK-N {
+    background: var(--background-modifier-hover);
+    color: var(--interactive-text-hover, #dbdee1);
+  }
+  .voice-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-muted, #949ba4);
+    flex: none;
+  }
+
+  /* Thread list under a channel */
+  li.container_reDhww { list-style: none; position: relative; }
+  li.container_reDhww > ul {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 2px 20px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .spineBorder_reDhww {
+    position: absolute;
+    left: 14px;
+    top: 2px;
+    bottom: 10px;
+    width: 2px;
+    border-radius: 1px;
+    background: rgba(255, 255, 255, 0.18);
+  }
+  .wrapper_TNyK-N.typeThread_TNyK-N .link_TNyK-N {
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+  .sectionDivider_ysO7Gy {
+    height: 1px;
+    margin: 8px 6px;
+    background: var(--border-subtle);
+  }
+
+  /* User area at bottom of sidebar */
+  .panels_pog62O {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    height: 54px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    z-index: 15;
+  }
+  :where(.panels_pog62O) {
+    background: #232428;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.65), rgba(20, 20, 30, 0.85));
+  }
+  .container_g6VwXp {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 8px;
+    background: transparent;
+    border-radius: 8px;
+    padding: 4px;
+  }
+  .accountPopoutButtonWrapper_g6VwXp {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+    padding: 2px 4px;
+    border-radius: 6px;
+  }
+  .avatar_g6VwXp {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    flex: none;
+    position: relative;
+  }
+  .status-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 2px solid #232428;
+  }
+  .nameTag_g6VwXp { flex: 1; min-width: 0; }
+  .title_1hp6hz {
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--header-primary, #f2f3f5);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .subtext_yc3axZ {
+    font-size: 11px;
+    color: var(--text-muted, #949ba4);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .buttons_g6VwXp { display: flex; gap: 2px; flex: none; }
+  .panels_pog62O .button_9OQtot {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--interactive-normal, #b5bac1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  /* Main page & chat */
+  .page_pog62O {
+    flex: 1 1 auto;
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+  }
+  .chat_z_gUBg {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  :where(.chat_z_gUBg) {
+    background: #313338;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.8), rgba(15, 15, 30, 0.9));
+  }
+  .subtitleContainer_z_gUBg { height: 49px; flex: none; }
+  .title_z_gUBg.themed_ybUK7Z {
+    height: 49px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  :where(.title_z_gUBg.themed_ybUK7Z) {
+    background: #313338;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.85), rgba(15, 15, 30, 0.9));
+  }
+  .children_ybUK7Z {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+  .title_ybUK7Z {
+    font-weight: 700;
+    font-size: 15px;
+    color: var(--header-primary, #f2f3f5);
+    margin: 0;
+    white-space: nowrap;
+    flex: none;
+  }
+  .header-divider {
+    width: 1px;
+    height: 18px;
+    background: var(--border-normal);
+    flex: none;
+  }
+  .topic_ybUK7Z {
+    font-size: 12.5px;
+    color: var(--text-muted, #949ba4);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .toolbar_ybUK7Z {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 12.5px;
+    flex: none;
+  }
+  .toolbar-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: inherit;
+    font-size: 14px;
+  }
+  .searchBar_i16Ad0 {
+    width: 152px;
+    height: 26px;
+    border-radius: 6px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+    background-image: linear-gradient(rgba(0, 0, 0, 0.8), rgba(10, 10, 20, 0.85));
+  }
+  html[data-view="panes"] .searchBar_i16Ad0 { width: 96px; }
+  html[data-view="panes"] .topic_ybUK7Z { display: none; }
+
+  .content_z_gUBg {
+    flex: 1 1 auto;
+    display: flex;
+    min-height: 0;
+    min-width: 0;
+  }
+  .chatContent_z_gUBg {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+  }
+  :where(.chatContent_z_gUBg) {
+    background: #313338;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.8), rgba(15, 15, 30, 0.9));
+  }
+  .newMessagesBar_j9Vvzj {
+    margin: 6px 14px 0;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    display: flex;
+    justify-content: space-between;
+    background: #5865f2;
+    color: #ffffff;
+    flex: none;
+  }
+  .messagesWrapper_8AE1Qq {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 16px 8px;
+  }
+  .scrollerInner_8AE1Qq {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Date & unread dividers */
+  .divider_SY_P2T {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-top: 1px solid var(--border-subtle);
+    margin: 6px 0 4px;
+    position: relative;
+    height: 1px;
+  }
+  .divider_SY_P2T .content_4TfzT5 {
+    position: relative;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted, #949ba4);
+    padding: 1px 8px;
+    border-radius: 4px;
+    background: #313338;
+  }
+  .divider_4TfzT5.isUnread_4TfzT5 {
+    border-top-color: #f23f42;
+  }
+  .unreadPill_4TfzT5 {
+    position: absolute;
+    right: 0;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #f23f42;
+    color: #ffffff;
+  }
+
+  /* Messages */
+  .messageListItem_SY_P2T { list-style: none; }
+  .message_SY_P2T {
+    display: flex;
+    gap: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    position: relative;
+    align-items: flex-start;
+  }
+  .message_SY_P2T.grouped-msg {
+    padding-top: 2px;
+    padding-bottom: 4px;
+    margin-top: -4px;
+  }
+  .grouped-gutter {
+    width: var(--avatar-size, 40px);
+    flex: none;
+    font-size: 10px;
+    color: var(--text-muted, #949ba4);
+    text-align: right;
+    padding-top: 2px;
+    opacity: 0.7;
+  }
+  .mentioned_SY_P2T {
+    background: var(--background-mentioned);
+  }
+  .mentioned_SY_P2T::before,
+  .replying_SY_P2T::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    border-radius: 2px;
+    background: #f0b232;
+  }
+  .avatar_2i8Bfm {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    flex: none;
+    background: linear-gradient(135deg, #2a9d8f, #264653);
+  }
+  .avatar_2i8Bfm.av-b { background: linear-gradient(135deg, #e76f51, #b5179e); }
+  .avatar_2i8Bfm.av-c { background: linear-gradient(135deg, #4361ee, #7209b7); }
+  .avatar_2i8Bfm.av-d { background: linear-gradient(135deg, #f4a261, #e76f51); }
+
+  .contents_2i8Bfm { flex: 1; min-width: 0; }
+  .msg-head {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    margin-bottom: 2px;
+  }
+  .username_2i8Bfm { font-weight: 600; font-size: 14px; color: var(--header-primary, #f2f3f5); }
+  .timestamp_2i8Bfm { font-size: 11px; color: var(--text-muted, #949ba4); }
+  .botTagRegular_feVUtO {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    background: #5865f2;
+    color: #ffffff;
+  }
+  .markup_ku1OHH {
+    line-height: 1.4;
+    color: var(--text-default, #dbdee1);
+    font-size: 13.5px;
+  }
+  .markup_ku1OHH a {
+    color: var(--text-link, #00a8fc);
+    text-decoration: none;
+  }
+  .markup_ku1OHH pre {
+    margin: 5px 0;
+    padding: 0;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .markup_ku1OHH code {
+    font-family: var(--font-code);
+    font-size: 12px;
+    background: var(--background-code, #2b2d31);
+    color: var(--text-default, #dbdee1);
+    border-radius: 4px;
+  }
+  .markup_ku1OHH pre code {
+    display: block;
+    padding: 7px 10px;
+    white-space: pre;
+  }
+  .markup_ku1OHH code.inline {
+    padding: 1px 5px;
+  }
+  .mention {
+    color: var(--mention-foreground, #c9cdfb);
+    background: var(--mention-background, rgba(88, 101, 242, 0.3));
+    border-radius: 4px;
+    padding: 0 4px;
+    font-weight: 500;
+  }
+
+  /* Reply header */
+  .message-with-reply { flex-direction: column; gap: 3px; }
+  .repliedMessage_2i8Bfm {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+    padding-left: 18px;
+    position: relative;
+  }
+  .repliedMessageClickableSpine_2i8Bfm {
+    position: absolute;
+    left: 2px;
+    top: 8px;
+    width: 14px;
+    height: 10px;
+    border-left: 2px solid var(--interactive-muted, #6d6f78);
+    border-top: 2px solid var(--interactive-muted, #6d6f78);
+    border-top-left-radius: 5px;
+  }
+  .reply-row-main { display: flex; gap: 12px; width: 100%; align-items: flex-start; }
+  .reply-author { font-weight: 600; color: var(--header-secondary, #b5bac1); }
+
+  /* Message hover toolbar */
+  .buttonContainer_2i8Bfm {
+    position: absolute;
+    right: 10px;
+    top: -12px;
+    z-index: 5;
+  }
+  .wrapper_Z0MHyc.popover_DpHsW6 {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    background: var(--background-floating, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+  .hoverButtonGroup_n2rO26 {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: 4px;
+  }
+  .msg-action-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--interactive-normal, #b5bac1);
+  }
+
+  /* Embeds, attachments, reactions */
+  .embedFull_XyW1ZT {
+    margin-top: 6px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--background-secondary, #2b2d31);
+    border-left: 4px solid #2a9d8f;
+    max-width: 440px;
+  }
+  .embed-title { font-weight: 700; font-size: 13px; color: var(--header-primary, #ffffff); margin-bottom: 2px; }
+  .embed-desc { font-size: 12.5px; color: var(--text-default, #dbdee1); }
+
+  .attachments-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 5px;
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+  .imageWrapper_Mock01 {
+    width: 170px;
+    height: 76px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #1d3557 0%, #457b9d 55%, #2a9d8f 100%);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 6px 8px;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .file_-9z-XO {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--background-secondary, #2b2d31);
+    border: 1px solid var(--border-subtle);
+    min-width: 210px;
+  }
+  .file-icon {
+    width: 28px;
+    height: 34px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--header-primary, #fff);
+  }
+  .file-name { font-size: 13px; font-weight: 600; color: var(--text-link, #00a8fc); }
+  .file-size { font-size: 11px; color: var(--text-muted, #949ba4); }
+
+  .reactions_MmKct8 { display: flex; gap: 6px; margin-top: 5px; }
+  .reaction_MmKct8 {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    background: var(--background-secondary, #2b2d31);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-default, #dbdee1);
+  }
+  .reaction_MmKct8.reactionMe_MmKct8 {
+    background: rgba(88, 101, 242, 0.25);
+    border-color: #5865f2;
+  }
+  .reactionCount_MmKct8 { font-weight: 600; color: var(--text-default, #dbdee1); }
+
+  /* System message */
+  .system-message {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 10px;
+    font-size: 12.5px;
+    color: var(--text-muted, #949ba4);
+  }
+  .system-message strong { color: var(--header-primary, #f2f3f5); }
+
+  /* Message box + typing indicator */
+  .form_z_gUBg {
+    padding: 0 14px 4px;
+    flex: none;
+  }
+  .channelBottomBarArea_z_gUBg { display: flex; flex-direction: column; }
+  .channelTextArea_z_gUBg.channelTextArea_2x8-Qn {
+    border-radius: 8px;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.65), rgba(15, 15, 30, 0.85));
+  }
+  .scrollableContainer_2x8-Qn.themedBackground_2x8-Qn {
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background-image: linear-gradient(rgba(0, 0, 0, 0.65), rgba(15, 15, 30, 0.85));
+  }
+  .attachWrapper_7TM4SO {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--interactive-normal, #b5bac1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    flex: none;
+  }
+  .textArea_2x8-Qn { flex: 1; min-width: 0; }
+  .placeholder_2x8-Qn {
+    font-size: 13.5px;
+    color: var(--text-muted, #949ba4);
+  }
+  .buttons_2x8-Qn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .input-action-btn {
+    border: none;
+    background: transparent;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 14px;
+    padding: 2px 4px;
+    cursor: pointer;
+  }
+  .typing_Mock01 {
+    height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px 0;
+    font-size: 11.5px;
+    color: var(--text-muted, #949ba4);
+  }
+  .typing-dots {
+    display: inline-flex;
+    gap: 2px;
+  }
+  .typing-dots i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--text-default, #dbdee1);
+    display: block;
+  }
+
+  /* Member list */
+  .container_86es0b {
+    width: 224px;
+    flex: none;
+    display: flex;
+    background: transparent;
+  }
+  .membersWrap_86es0b {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    background: transparent;
+  }
+  .members_86es0b {
+    flex: 1;
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-y: auto;
+  }
+  :where(.members_86es0b) { background: #2b2d31; }
+  .membersGroup_86es0b {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted, #949ba4);
+    padding: 8px 6px 4px;
+  }
+  .member_Iy0c7A {
+    position: relative;
+    border-radius: 6px;
+    background: transparent;
+  }
+  .member_Iy0c7A.offline-member { opacity: 0.55; }
+  .childContainer_J1Adu_ {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 5px 8px;
+    border-radius: 6px;
+  }
+  .mem-av {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #2a9d8f, #3f51b5);
+    flex: none;
+    position: relative;
+  }
+  .mem-av.m2 { background: linear-gradient(135deg, #f4a261, #e76f51); }
+  .mem-av.m3 { background: linear-gradient(135deg, #7209b7, #f72585); }
+  .mem-av.m4 { background: linear-gradient(135deg, #4a5568, #2d3748); }
+  .mem-av.m5 { background: linear-gradient(135deg, #52525b, #3f3f46); }
+  .nameContainer_Wo4EpK {
+    position: static;
+    min-width: 0;
+    flex: 1;
+  }
+  .mem-name {
+    font-size: 13.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :where(.childContainer_J1Adu_) { color: var(--interactive-text-default, #dbdee1); }
+  :where(.mem-name) { color: inherit; }
+  :where(.selected_J1Adu_ .childContainer_J1Adu_) {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-active, #ffffff);
+  }
+  .mem-activity {
+    font-size: 11px;
+    color: var(--text-muted, #949ba4);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ==========================================================================
+     PLUGIN STAND-INS (NEVER THEMED EXCEPT .cp-pane transparency)
+     ========================================================================== */
+  .cp-sidebar-toggle {
+    position: fixed;
+    left: 146px;
+    top: 5px;
+    width: 24px;
+    height: 22px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(20, 25, 31, 0.94);
+    color: #d6dde6;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 500;
+    padding: 0;
+  }
+  .pp-button {
+    position: fixed;
+    left: 175px;
+    top: 5px;
+    width: 24px;
+    height: 22px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(20, 25, 31, 0.94);
+    color: #d6dde6;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 500;
+    padding: 0;
+  }
+  /* Row of 5 small circular plugin buttons next to the server name */
+  .dc-dock {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 3px;
+    flex: none;
+    position: relative;
+    z-index: 25;
+  }
+  .dc-dock-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1px solid rgba(63, 207, 142, 0.65);
+    background: linear-gradient(180deg, rgba(19, 25, 31, 0.95), rgba(10, 13, 17, 0.95));
+    color: #8ee6be;
+    font-size: 9.5px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    flex: none;
+  }
+  .dc-dock-btn.dc-amber { border-color: rgba(243, 178, 62, 0.75); color: #f6c96e; }
+  .dc-dock-btn.dc-red { border-color: rgba(242, 86, 92, 0.75); color: #f58a8e; }
+  .dc-dock-btn.dc-blue { border-color: rgba(96, 165, 250, 0.75); color: #93c5fd; }
+
+  /* 3 pinned-channel chips in channel header */
+  .pc-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .pc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(18, 22, 28, 0.9);
+    color: #d8e0ea;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* Side pane (.cp-pane) to the right of chat */
+  .cp-pane {
+    width: 224px;
+    flex: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    background: #1e1f22;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .cp-pane-header {
+    height: 49px;
+    padding: 0 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--header-primary, #f2f3f5);
+    flex: none;
+  }
+  .cp-pane-badge {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-muted, #949ba4);
+  }
+  .cp-pane-msgs {
+    flex: 1;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: hidden;
+  }
+  .cp-mini-msg {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .cp-mini-author { font-size: 12px; font-weight: 600; color: var(--header-primary, #f2f3f5); margin-bottom: 2px; }
+  .cp-mini-text { font-size: 12px; color: var(--text-default, #dbdee1); }
+  .cp-pane-input {
+    margin: 8px 10px 12px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+  }
+
+  /* ==========================================================================
+     PANES VIEW: SEARCH RESULTS & THREAD SIDE PANEL
+     ========================================================================== */
+  .searchResultsWrap_QHVbp3 {
+    width: 228px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    background: #2b2d31;
+    border-left: 1px solid var(--border-subtle);
+  }
+  .searchHeader_DAJqRF {
+    padding: 10px 12px;
+    background: #232428;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .search-count { font-size: 12.5px; font-weight: 700; color: var(--header-primary, #f2f3f5); }
+  .search-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+  .searchFilter_Mock01,
+  .searchAnswer_Mock01 {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #5865f2;
+    color: #ffffff;
+  }
+  .search-results-list {
+    flex: 1;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+  .searchResult_N3Anbl {
+    padding: 9px 10px;
+    border-radius: 6px;
+    background: #313338;
+    border: 1px solid var(--border-subtle);
+  }
+  .sr-head { font-size: 12px; font-weight: 600; color: var(--header-primary, #f2f3f5); margin-bottom: 3px; }
+  .sr-body { font-size: 12px; color: var(--text-default, #dbdee1); }
+
+  .resizeHandle_FrbQJp {
+    width: 4px;
+    flex: none;
+    background: transparent;
+  }
+  .threadPaneContainer_Mock01.container_FrbQJp {
+    width: 228px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--border-subtle);
+  }
+  :where(.threadPaneContainer_Mock01.container_FrbQJp) { background: #313338; }
+  .thread-pane-header {
+    height: 49px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-weight: 700;
+    font-size: 13px;
+    color: var(--header-primary, #f2f3f5);
+  }
+  .thread-pane-msgs {
+    flex: 1;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .thread-msg {
+    font-size: 12.5px;
+    color: var(--text-default, #dbdee1);
+  }
+  .thread-msg strong { display: block; color: var(--header-primary, #f2f3f5); margin-bottom: 2px; }
+  .thread-pane-input {
+    margin: 8px 10px 12px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+  }
+
+  /* ==========================================================================
+     OVERLAYS (overlays-a & overlays-b)
+     ========================================================================== */
+  .layerContainer_VVADeK {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    pointer-events: none;
+    display: none;
+  }
+  .overlay-backdrop-dim {
+    position: absolute;
+    inset: 32px 0 0 0;
+    background: rgba(0, 0, 0, 0.25);
+  }
+  html[data-view="overlays-b"] .overlay-backdrop-dim {
+    background: rgba(0, 0, 0, 0.55);
+  }
+  .overlay-label {
+    position: absolute;
+    top: -20px;
+    left: 2px;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #e2e8f0;
+    background: rgba(10, 12, 16, 0.85);
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  /* User Popout */
+  .user-profile-popout {
+    position: absolute;
+    left: 72px;
+    top: 74px;
+    width: 300px;
+    border-radius: 10px;
+    overflow: hidden;
+    z-index: 2;
+    background: #111214;
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+  }
+  .user-popout-inner.inner_Mock01 {
+    position: relative;
+    z-index: 1;
+  }
+  .popout-banner {
+    height: 64px;
+    background: linear-gradient(120deg, #2a9d8f, #3b82f6);
+  }
+  .popout-avatar-wrap {
+    padding: 0 16px;
+    margin-top: -32px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+  .popout-avatar {
+    width: 68px;
+    height: 68px;
+    border-radius: 50%;
+    border: 5px solid #111214;
+    background: linear-gradient(135deg, #4361ee, #2a9d8f);
+    position: relative;
+  }
+  .popout-card-body {
+    padding: 10px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .popout-name { font-size: 17px; font-weight: 700; color: var(--header-primary, #ffffff); }
+  .popout-handle { font-size: 12.5px; color: var(--text-muted, #949ba4); margin-top: -6px; }
+  .popout-bio { font-size: 12.5px; color: var(--text-default, #dbdee1); }
+  .popout-roles { display: flex; gap: 6px; flex-wrap: wrap; }
+  .role-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-default, #dbdee1);
+  }
+  .role-dot { width: 8px; height: 8px; border-radius: 50%; background: #2a9d8f; }
+  .popout-msg-input {
+    padding: 7px 10px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+  }
+
+  /* Tooltip */
+  .tooltip_ZDdyhE {
+    position: absolute;
+    left: 416px;
+    top: 74px;
+    padding: 7px 12px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: #111214;
+    color: var(--text-strong, #ffffff);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+
+  /* Context Menu */
+  .menu_M3qk4j {
+    position: absolute;
+    left: 416px;
+    top: 136px;
+    width: 224px;
+    padding: 6px;
+    border-radius: 8px;
+    background: #111214;
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .item_M3qk4j {
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--interactive-normal, #dbdee1);
+  }
+  .item_M3qk4j .label_M3qk4j { color: inherit; }
+  :where(.item_M3qk4j.colorDefault_M3qk4j.focused_M3qk4j) {
+    background: #5865f2;
+    color: #ffffff;
+  }
+  :where(.item_M3qk4j.colorDanger_M3qk4j) { color: #f23f42; }
+  :where(.item_M3qk4j.colorDanger_M3qk4j.focused_M3qk4j) {
+    background: #f23f42;
+    color: #ffffff;
+  }
+  .menu-sep { height: 1px; background: var(--border-subtle); margin: 4px 6px; }
+
+  /* Select Dropdown Popout */
+  .popout_uFkqU2.selectDropdown_vWC4bk {
+    position: absolute;
+    left: 684px;
+    top: 74px;
+    width: 280px;
+    padding: 6px;
+    border-radius: 8px;
+    background: #111214;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .select-opt {
+    padding: 8px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    color: var(--text-default, #dbdee1);
+    display: flex;
+    justify-content: space-between;
+  }
+  .select-opt[aria-selected="true"] {
+    background: var(--background-modifier-selected);
+    color: var(--header-primary, #ffffff);
+    font-weight: 600;
+  }
+
+  /* Autocomplete Popup */
+  .autocomplete_CAMiwx {
+    position: absolute;
+    left: 684px;
+    top: 280px;
+    width: 440px;
+    padding: 8px;
+    border-radius: 8px;
+    background: #111214;
+    border: 1px solid var(--border-subtle);
+  }
+  .autocompleteInner_CAMiwx { display: flex; flex-direction: column; gap: 3px; }
+  .categoryHeader_CAMiwx {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted, #949ba4);
+    padding: 4px 8px;
+  }
+  .ac-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--text-default, #dbdee1);
+  }
+  .ac-row[aria-selected="true"] {
+    background: var(--background-modifier-selected);
+    color: var(--header-primary, #ffffff);
+  }
+  .ac-sub { font-size: 11.5px; color: var(--text-muted, #949ba4); }
+
+  /* Notice bar + Toast */
+  .notice_Q02kKo.notice_ZTKX02 {
+    position: absolute;
+    left: 416px;
+    top: 560px;
+    width: 708px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  :where(.notice_Q02kKo.notice_ZTKX02) {
+    background: #5865f2;
+    color: #ffffff;
+  }
+  .notice-btn.button_ZTKX02 {
+    padding: 4px 12px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    background: transparent;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .toast-pill.popout_j5xNzb {
+    position: absolute;
+    left: 72px;
+    top: 560px;
+    width: 300px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: #111214;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-default, #dbdee1);
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Overlays-B: Emoji Picker Shell */
+  .drawerSizingWrapper_58b0l2 {
+    position: absolute;
+    left: 64px;
+    top: 76px;
+    width: 410px;
+    height: 440px;
+  }
+  .contentWrapper_58b0l2 {
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    background: #2b2d31;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .emoji-nav {
+    display: flex;
+    gap: 6px;
+    padding: 10px 12px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .navButton_58b0l2 {
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--interactive-normal, #b5bac1);
+  }
+  .navButtonActive_58b0l2 {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-active, #ffffff);
+  }
+  .emojiPickerHasTabWrapper_-sZhZn { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .emojiPicker_-sZhZn { flex: 1; display: flex; flex-direction: column; padding: 10px 12px; gap: 8px; }
+  .emoji-search {
+    padding: 7px 10px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted, #949ba4);
+    font-size: 12.5px;
+  }
+  .emoji-cat-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-muted, #949ba4);
+  }
+  .emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 4px;
+  }
+  .emojiItem_6OcK5D {
+    height: 36px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+  }
+  .emojiItem_6OcK5D.emojiItemSelected_6OcK5D {
+    background: var(--background-modifier-selected);
+  }
+  .inspector_58b0l2 {
+    margin-top: auto;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-muted, #949ba4);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Overlays-B: Modal */
+  .root__KoJTP {
+    position: absolute;
+    left: 506px;
+    top: 76px;
+    width: 440px;
+    border-radius: 10px;
+    background: #313338;
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .header__KoJTP {
+    padding: 16px 18px 10px;
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--header-primary, #ffffff);
+  }
+  .content__KoJTP {
+    padding: 4px 18px 16px;
+    font-size: 13.5px;
+    color: var(--text-default, #dbdee1);
+    line-height: 1.45;
+  }
+  .footer__KoJTP {
+    padding: 12px 18px;
+    background: #2b2d31;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* Buttons (Discord button_F7qvhY & button_9OQtot families) */
+  .button_F7qvhY {
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  .primary_F7qvhY {
+    background: #5865f2;
+    color: #ffffff;
+  }
+  .secondary_F7qvhY {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: var(--text-strong, #ffffff);
+  }
+  .critical-primary_F7qvhY {
+    background: #da373c;
+    color: #ffffff;
+  }
+
+  /* Overlays-B: Pinned Messages Popout */
+  .messagesPopoutWrap_6bgemo {
+    position: absolute;
+    left: 506px;
+    top: 332px;
+    width: 440px;
+    border-radius: 10px;
+    background: #2b2d31;
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .header_6bgemo {
+    padding: 12px 16px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--header-primary, #ffffff);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .messageGroupWrapper_6bgemo {
+    padding: 12px 16px;
+    font-size: 13px;
+    color: var(--text-default, #dbdee1);
+  }
+
+  /* Overlays-B: Quick Switcher */
+  .quickswitcher_Mock01 {
+    position: absolute;
+    left: 978px;
+    top: 76px;
+    width: 400px;
+    padding: 14px;
+    border-radius: 10px;
+    background: #2b2d31;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .qs-input {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    color: var(--header-primary, #ffffff);
+    font-size: 14px;
+  }
+  .scroller_Mock01 {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .qs-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--text-default, #dbdee1);
+  }
+  .qs-item[aria-selected="true"] {
+    background: var(--background-modifier-selected);
+    color: var(--header-primary, #ffffff);
+    font-weight: 600;
+  }
+  .qs-hint {
+    font-size: 11.5px;
+    color: var(--text-muted, #949ba4);
+    padding-top: 4px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  /* ==========================================================================
+     SETTINGS PAGE VIEW (secondary layer above baseLayer)
+     ========================================================================== */
+  .settingsLayer.layer_Fd0FEH {
+    position: absolute;
+    inset: 32px 0 0 0;
+    z-index: 50;
+    display: none;
+  }
+  .standardSidebarView_jnk11m {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    background: transparent;
+  }
+  .sidebarRegion_jnk11m {
+    width: 280px;
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    background: transparent;
+  }
+  .sidebarRegionScroller_jnk11m {
+    width: 230px;
+    padding: 24px 12px;
+    overflow-y: auto;
+  }
+  :where(.sidebarRegionScroller_jnk11m) { background: #2b2d31; }
+  .side_6zZYhF {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .settings-nav-hdr {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-muted, #949ba4);
+    padding: 10px 10px 4px;
+  }
+  .side_6zZYhF .item_6zZYhF {
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  :where(.side_6zZYhF .item_6zZYhF) { color: var(--interactive-normal, #b5bac1); }
+  :where(.side_6zZYhF .item_6zZYhF.selected_6zZYhF) {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-active, #ffffff);
+    font-weight: 600;
+  }
+  .contentRegion_jnk11m {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    position: relative;
+  }
+  :where(.contentRegion_jnk11m) { background: #313338; }
+  .contentRegionScroller_jnk11m {
+    flex: 1;
+    padding: 26px 40px;
+    overflow-y: auto;
+    max-width: 820px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .settings-h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--header-primary, #ffffff);
+  }
+  .settings-h2 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--header-secondary, #b5bac1);
+  }
+  .cardPrimary_qCN-Ri {
+    padding: 16px;
+    border-radius: 8px;
+    background: #2b2d31;
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .setting-title { font-size: 14px; font-weight: 600; color: var(--header-primary, #f2f3f5); }
+  .setting-desc { font-size: 12.5px; color: var(--text-muted, #949ba4); margin-top: 2px; }
+
+  /* Switches ON / OFF */
+  .switch-track {
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    position: relative;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+  }
+  .switchIndicator_9AraPt {
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    background: #23a55a;
+  }
+  .switch-knob {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #ffffff;
+  }
+  .switchIndicator_9AraPt.switch-on { justify-content: flex-end; }
+  .switchIndicator_9AraPt.switch-off { justify-content: flex-start; }
+
+  /* Text Input */
+  .wrapper_UcGqzv {
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--input-border-default);
+    padding: 8px 12px;
+  }
+  .input_0PLWhS {
+    width: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-default, #dbdee1);
+    font-size: 13.5px;
+    font-family: inherit;
+  }
+
+  /* Select control */
+  .select_uFkqU2.lookFilled_uFkqU2.selectField_vWC4bk {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--input-border-default);
+    color: var(--text-default, #dbdee1);
+    font-size: 13.5px;
+  }
+
+  /* Slider */
+  .slider_p3RiOL {
+    position: relative;
+    height: 24px;
+    display: flex;
+    align-items: center;
+  }
+  .bar_p3RiOL {
+    width: 100%;
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+  }
+  .barFill_p3RiOL {
+    width: 68%;
+    height: 100%;
+    background: #5865f2;
+  }
+  .grabber_p3RiOL {
+    position: absolute;
+    left: 68%;
+    transform: translateX(-50%);
+    width: 14px;
+    height: 22px;
+    border-radius: 4px;
+    background: #ffffff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+  }
+
+  /* Radio group */
+  .radio-group { display: flex; flex-direction: column; gap: 8px; }
+  .radioGroupOption_oJuRbG {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-default, #dbdee1);
+    font-size: 13.5px;
+  }
+  .radioGroupOption_oJuRbG[data-selected="true"] {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: var(--border-normal);
+    color: var(--header-primary, #ffffff);
+    font-weight: 600;
+  }
+  .divider_hHhMrs {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 2px 0;
+  }
+  .settings-btn-row { display: flex; gap: 10px; align-items: center; }
+  .closeButton_QGyCSa {
+    position: absolute;
+    top: 24px;
+    right: 28px;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    border: 2px solid var(--interactive-normal, #b5bac1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  /* ==========================================================================
+     DM / FRIENDS VIEW
+     ========================================================================== */
+  .privateChannels_u88IQl {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: #2b2d31;
+    padding: 8px;
+    gap: 6px;
+  }
+  .searchBar_wVFOQW {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted, #949ba4);
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+  }
+  .privateChannelsHeaderContainer_Bce46W {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-muted, #949ba4);
+    padding: 8px 6px 2px;
+  }
+  .interactive_zln_tS {
+    position: relative;
+    z-index: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    color: var(--interactive-normal, #b5bac1);
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  .interactive_zln_tS.interactiveSelected_zln_tS {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-text-active, #ffffff);
+    font-weight: 600;
+  }
+  .dm-sub { font-size: 11px; color: var(--text-muted, #949ba4); }
+  .interactiveSelected_zln_tS .activityStatusText_zln_tS { color: inherit; opacity: 0.85; }
+
+  .container_zrUwGA {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+  }
+  .tabBar_zrUwGA.topPill_6zZYhF {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .topPill_6zZYhF .item_6zZYhF {
+    padding: 4px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  :where(.topPill_6zZYhF .item_6zZYhF) { color: var(--interactive-normal, #b5bac1); }
+  :where(.topPill_6zZYhF .item_6zZYhF.selected_6zZYhF) {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-active, #ffffff);
+  }
+  .addFriend_zrUwGA {
+    padding: 4px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  :where(.addFriend_zrUwGA) {
+    background: #23a55a;
+    color: #ffffff;
+  }
+  .tabBody_zrUwGA {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .peopleColumn_zrUwGA {
+    flex: 1;
+    padding: 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+  :where(.peopleColumn_zrUwGA) { background: #313338; }
+  .addFriendInputWrapper_jF-DiS {
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--input-background, #1e1f22);
+    border: 1px solid var(--border-subtle);
+  }
+  .input_jF-DiS {
+    width: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-default, #dbdee1);
+    font-size: 13px;
+  }
+  .friend-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .friend-left { display: flex; align-items: center; gap: 10px; }
+  .friend-name { font-size: 14px; font-weight: 600; color: var(--header-primary, #f2f3f5); }
+  .friend-status { font-size: 12px; color: var(--text-muted, #949ba4); }
+  .friend-actions { display: flex; gap: 8px; }
+  .actionButton_5GqXgh {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #2b2d31;
+    color: var(--interactive-normal, #b5bac1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+  }
+  .nowPlayingColumn_zrUwGA {
+    width: 300px;
+    flex: none;
+    border-left: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    background: transparent;
+  }
+  .container_GNEh_C { flex: 1; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  :where(.container_GNEh_C) { background: #2b2d31; }
+  .scroller_GNEh_C { display: flex; flex-direction: column; gap: 10px; }
+  .outer_ERB-Vv {
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+  }
+  :where(.outer_ERB-Vv) { background: #313338; }
+
+  /* ==========================================================================
+     VIEW VISIBILITY SWITCHING (?view=main|overlays-a|overlays-b|settings|dm|panes)
+     ========================================================================== */
+  html:not([data-view="dm"]) .view-dm-only { display: none !important; }
+  html:not([data-view="panes"]) .view-panes-only { display: none !important; }
+
+  html[data-view="dm"] .view-guild-only { display: none !important; }
+  html[data-view="panes"] .view-main-members { display: none !important; }
+
+  html[data-view="overlays-a"] #layer-overlays-a { display: block; }
+  html[data-view="overlays-b"] #layer-overlays-b { display: block; }
+
+  html[data-view="settings"] .settingsLayer { display: block; }
+  html[data-view="settings"] .baseLayer_Fd0FEH .content_pog62O { opacity: 0.15; }
+</style>
+<script>
+  (function () {
+    const p = new URLSearchParams(location.search);
+    const allowed = new Set(["main", "overlays-a", "overlays-b", "settings", "dm", "panes"]);
+    const view = allowed.has(p.get("view")) ? p.get("view") : "main";
+    document.documentElement.dataset.view = view;
+  })();
+</script>
+</head>
+<body>
+<!-- Native macOS window chrome stand-in -->
+<div class="fake-mac-lights" aria-hidden="true"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+<!-- Floating plugin title-bar stand-ins (never themed) -->
+<button class="cp-sidebar-toggle" data-plugin="cp-sidebar-toggle" title="Toggle sidebar" type="button">◧</button>
+<button class="pp-button" data-plugin="pp-button" title="Prompt pad" type="button">✎</button>
+
+<div id="app-mount" class="appMount_gEkNtR">
+  <div class="appAsidePanelWrapper_YRXZu0">
+    <div class="notAppAsidePanel_YRXZu0">
+      <div class="app_YRXZu0">
+        <div class="app_QbT-Jy">
+          <div class="bg_Fd0FEH theme-dark images-dark"></div>
+          <div class="layers_Fd0FEH layers_QbT-Jy">
+
+            <!-- ======================== BASE LAYER ======================== -->
+            <div class="layer_Fd0FEH baseLayer_Fd0FEH">
+              <div class="container_pog62O">
+                <div class="base_pog62O">
+
+                  <!-- 32 px Title Bar -->
+                  <div class="bar_3zSH5d theme-dark images-dark" data-check-bar="titlebar">
+                    <div class="mac-spacer" aria-hidden="true"></div>
+                    <div class="leading_3zSH5d">
+                      <div class="backForwardButtons_nS9Yqn">
+                        <div class="button_nS9Yqn back_nS9Yqn" role="button">←</div>
+                        <div class="button_nS9Yqn forward_nS9Yqn disabled_nS9Yqn" role="button">→</div>
+                      </div>
+                    </div>
+                    <div class="title_3zSH5d"><span data-check="titlebar-text">Vespera — #general</span></div>
+                    <div class="trailing_3zSH5d">
+                      <span class="bar-icon-btn">Inbox</span>
+                      <span class="bar-icon-btn">?</span>
+                    </div>
+                  </div>
+
+                  <!-- Main Content Frame -->
+                  <div class="content_pog62O">
+
+                    <!-- Left Sidebar: Guilds + Channels/DMs + User Area -->
+                    <div class="sidebar_pog62O theme-dark images-dark">
+
+                      <!-- Server List (Guilds Rail) -->
+                      <nav class="wrapper_5dqHTG guilds_pog62O theme-dark images-dark" aria-label="Servers">
+                        <div class="tree_5dqHTG" role="tree">
+                          <div class="scroller_5dqHTG">
+                            <div class="unreadMentionsBar_5dqHTG">NEW</div>
+                            <!-- Home button -->
+                            <div class="tutorialContainer_1IyMuq">
+                              <div class="listItem_rwEpIL">
+                                <div class="wrapper_JJ-hgR" data-list-item-id="guildsnav___home">
+                                  <div class="childWrapper_JJ-hgR">
+                                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L3 10.5h2.5V20h5v-5.5h3V20h5v-9.5H21L12 3z"/></svg>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                            <div class="guildSeparator_3WHVfy"></div>
+                            <!-- Selected Server -->
+                            <div class="listItem_rwEpIL">
+                              <div class="wrapper__o8_Xq"><span class="item__o8_Xq pill-selected"></span></div>
+                              <div class="wrapper_JJ-hgR selected_JJ-hgR"><div class="childWrapper_JJ-hgR">VS</div></div>
+                            </div>
+                            <!-- Unread Pill Server -->
+                            <div class="listItem_rwEpIL">
+                              <div class="wrapper__o8_Xq"><span class="item__o8_Xq pill-unread"></span></div>
+                              <div class="wrapper_JJ-hgR"><div class="childWrapper_JJ-hgR">KR</div></div>
+                            </div>
+                            <!-- Mention Badge Server -->
+                            <div class="listItem_rwEpIL">
+                              <div class="wrapper__o8_Xq"><span class="item__o8_Xq pill-unread"></span></div>
+                              <div class="wrapper_JJ-hgR"><div class="childWrapper_JJ-hgR">NW</div></div>
+                              <div class="lowerBadge_rwEpIL"><div class="numberBadge_lMvXrQ" data-check="mention-badge">3</div></div>
+                            </div>
+                            <!-- Idle Server -->
+                            <div class="listItem_rwEpIL">
+                              <div class="wrapper_JJ-hgR"><div class="childWrapper_JJ-hgR">QL</div></div>
+                            </div>
+                            <!-- Add Server Button -->
+                            <div class="listItem_rwEpIL">
+                              <div class="circleIconButton_g8YUxD">+</div>
+                            </div>
+                          </div>
+                        </div>
+                      </nav>
+
+                      <!-- Channel List (shown in guild views) -->
+                      <div class="sidebarList_pog62O sidebarListRounded_pog62O view-guild-only">
+                        <nav class="container_H5ozaj" aria-label="Channels">
+                          <div class="container_XH4OpX">
+                            <header class="header_XH4OpX">
+                              <h2 class="name_XH4OpX" data-check="server-name">Vespera</h2>
+                              <!-- Plugin stand-in: 5 small circular buttons next to server name -->
+                              <div class="dc-dock" data-plugin="dc-dock" aria-label="Plugin controls">
+                                <button class="dc-dock-btn" data-plugin="dc-btn-1" type="button" title="Look">✦</button>
+                                <button class="dc-dock-btn dc-amber" data-plugin="dc-btn-2" type="button" title="Usage">◔</button>
+                                <button class="dc-dock-btn dc-red" data-plugin="dc-btn-3" type="button" title="Mute">♫</button>
+                                <button class="dc-dock-btn dc-blue" data-plugin="dc-btn-4" type="button" title="Health">♥</button>
+                                <button class="dc-dock-btn" data-plugin="dc-btn-5" type="button" title="Sync">↻</button>
+                              </div>
+                              <div class="inviteButton_XH4OpX" role="button">+</div>
+                            </header>
+                          </div>
+
+                          <div class="scroller_ysO7Gy" id="channels">
+                            <ul class="content_tqapBM">
+                              <!-- Category Header -->
+                              <li class="containerDefault_yOdhm_">
+                                <div class="wrapper_yOdhm_ clickable_yOdhm_">
+                                  <div class="mainContent_yOdhm_">
+                                    <h3 class="name_yOdhm_"><div class="overflow__WDjet" data-check="cat-header">Text Channels</div></h3>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Selected Channel -->
+                              <li class="containerDefault_Wx6SnQ selected_Wx6SnQ">
+                                <div class="wrapper_TNyK-N modeSelected_TNyK-N">
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">#</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-selected">general</div></div>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Unread Channel -->
+                              <li class="containerDefault_Wx6SnQ">
+                                <div class="wrapper_TNyK-N modeUnread_TNyK-N modeUnreadImportant_TNyK-N">
+                                  <div class="unread_TNyK-N"></div>
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">#</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-unread">release-notes</div></div>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Read (normal/inactive) Channel -->
+                              <li class="containerDefault_Wx6SnQ">
+                                <div class="wrapper_TNyK-N">
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">#</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-read">design-system</div></div>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Thread Rows under design-system (read, unread, selected) -->
+                              <li class="container_reDhww">
+                                <ul role="group">
+                                  <div class="spineBorder_reDhww"></div>
+                                  <li class="containerDefault_Wx6SnQ" role="listitem">
+                                    <div class="wrapper_TNyK-N typeThread_TNyK-N">
+                                      <div class="link_TNyK-N" role="button">
+                                        <div class="linkTop_TNyK-N">
+                                          <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="thread-read">palette-contrast-audit</div></div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </li>
+                                  <li class="containerDefault_Wx6SnQ" role="listitem">
+                                    <div class="wrapper_TNyK-N typeThread_TNyK-N modeUnread_TNyK-N modeUnreadImportant_TNyK-N">
+                                      <div class="link_TNyK-N" role="button">
+                                        <div class="linkTop_TNyK-N">
+                                          <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="thread-unread">blur-perf-notes</div></div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </li>
+                                  <li class="containerDefault_Wx6SnQ selected_Wx6SnQ" role="listitem">
+                                    <div class="wrapper_TNyK-N typeThread_TNyK-N modeSelected_TNyK-N">
+                                      <div class="link_TNyK-N" role="button">
+                                        <div class="linkTop_TNyK-N">
+                                          <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="thread-selected">icon-grid-alignment</div></div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </li>
+                                </ul>
+                              </li>
+
+                              <!-- Hovered Channel (forced via data-force-hover="true" + CDP CSS.forcePseudoState) -->
+                              <li class="containerDefault_Wx6SnQ">
+                                <div class="wrapper_TNyK-N" data-force-hover="true">
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">#</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-hover">typography-lab</div></div>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Muted Channel -->
+                              <li class="containerDefault_Wx6SnQ">
+                                <div class="wrapper_TNyK-N modeMuted_TNyK-N">
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">#</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-muted">archive-logs</div></div>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <div class="sectionDivider_ysO7Gy"></div>
+
+                              <!-- Voice Category -->
+                              <li class="containerDefault_yOdhm_">
+                                <div class="wrapper_yOdhm_ clickable_yOdhm_">
+                                  <div class="mainContent_yOdhm_">
+                                    <h3 class="name_yOdhm_"><div class="overflow__WDjet">Voice Channels</div></h3>
+                                  </div>
+                                </div>
+                              </li>
+
+                              <!-- Voice Channel Row -->
+                              <li class="containerDefault_Wx6SnQ">
+                                <div class="wrapper_TNyK-N">
+                                  <div>
+                                    <a class="link_TNyK-N" href="#">
+                                      <div class="linkTop_TNyK-N">
+                                        <div class="iconContainer_TNyK-N"><span class="icon_TNyK-N">🔊</span></div>
+                                        <div class="name_TNyK-N"><div class="overflow__WDjet" data-check="ch-voice">Studio Lounge</div></div>
+                                        <span class="voice-badge">2/8</span>
+                                      </div>
+                                    </a>
+                                  </div>
+                                </div>
+                              </li>
+                            </ul>
+                          </div>
+                        </nav>
+                      </div>
+
+                      <!-- DM List (shown in dm view) -->
+                      <div class="sidebarList_pog62O sidebarListRounded_pog62O view-dm-only">
+                        <nav class="privateChannels_u88IQl" aria-label="Direct Messages">
+                          <div class="searchBar_wVFOQW">Find or start a conversation</div>
+                          <div class="interactive_zln_tS"><span>⚑</span><span>Friends</span></div>
+                          <div class="interactive_zln_tS"><span>✦</span><span>Requests</span></div>
+                          <div class="privateChannelsHeaderContainer_Bce46W">Direct Messages</div>
+                          <div class="interactive_zln_tS interactiveSelected_zln_tS">
+                            <div class="mem-av" style="width:28px;height:28px;"><span class="status-dot" style="background:var(--status-positive);"></span></div>
+                            <div>
+                              <div data-check="dm-selected">Demo User</div>
+                              <div class="dm-sub activityStatusText_zln_tS">Editing tokens.css</div>
+                            </div>
+                          </div>
+                          <div class="interactive_zln_tS">
+                            <div class="mem-av m2" style="width:28px;height:28px;"><span class="status-dot" style="background:var(--status-warning);"></span></div>
+                            <div>
+                              <div data-check="dm-normal">Kael Rowan</div>
+                              <div class="dm-sub">Idle</div>
+                            </div>
+                          </div>
+                          <div class="interactive_zln_tS">
+                            <div class="mem-av m3" style="width:28px;height:28px;"><span class="status-dot" style="background:var(--status-danger);"></span></div>
+                            <div>
+                              <div>Tessa Vane</div>
+                              <div class="dm-sub">In a review</div>
+                            </div>
+                          </div>
+                          <div class="interactive_zln_tS">
+                            <div class="mem-av m4" style="width:28px;height:28px;"><span class="status-dot" style="background:var(--status-offline);"></span></div>
+                            <div>
+                              <div>Orin Hale</div>
+                              <div class="dm-sub">Offline</div>
+                            </div>
+                          </div>
+                        </nav>
+                      </div>
+
+                      <!-- Bottom-Left User Area -->
+                      <section class="panels_pog62O" aria-label="User area">
+                        <div class="container_g6VwXp">
+                          <div class="accountPopoutButtonWrapper_g6VwXp">
+                            <div class="avatar_g6VwXp">
+                              <span class="status-dot" style="background: var(--status-positive);"></span>
+                            </div>
+                            <div class="nameTag_g6VwXp">
+                              <div class="title_1hp6hz" data-check="user-name">sora</div>
+                              <div class="subtext_yc3axZ" data-check="user-status">Online</div>
+                            </div>
+                          </div>
+                          <div class="buttons_g6VwXp">
+                            <button class="button_9OQtot" type="button" title="Mute">🎙</button>
+                            <button class="button_9OQtot" type="button" title="Deafen">🎧</button>
+                            <button class="button_9OQtot" type="button" title="Settings">⚙</button>
+                          </div>
+                        </div>
+                      </section>
+                    </div>
+
+                    <!-- ================= MAIN PAGE: GUILD CHAT ================= -->
+                    <div class="page_pog62O view-guild-only">
+                      <div class="chat_z_gUBg">
+                        <!-- Channel Header -->
+                        <div class="subtitleContainer_z_gUBg">
+                          <section class="title_z_gUBg theme-dark images-dark container_ybUK7Z themed_ybUK7Z">
+                            <div class="children_ybUK7Z">
+                              <h2 class="title_ybUK7Z" data-check="channel-title"># general</h2>
+                              <div class="header-divider"></div>
+                              <div class="topic_ybUK7Z" data-check="channel-topic">Layout notes, contrast checks &amp; weekly builds</div>
+                              <!-- Plugin stand-in: 3 pinned-channel chips -->
+                              <div class="pc-bar" data-plugin="pc-bar">
+                                <span class="pc-chip" data-plugin="pc-chip-1"># release-notes</span>
+                                <span class="pc-chip" data-plugin="pc-chip-2"># design-system</span>
+                                <span class="pc-chip" data-plugin="pc-chip-3"># triage</span>
+                              </div>
+                            </div>
+                            <div class="toolbar_ybUK7Z">
+                              <span class="toolbar-icon" title="Threads">🧵</span>
+                              <span class="toolbar-icon" title="Pins">📌</span>
+                              <span class="toolbar-icon" title="Members">👥</span>
+                              <div class="searchBar_i16Ad0"><span>Search</span><span>⌕</span></div>
+                            </div>
+                          </section>
+                        </div>
+
+                        <div class="content_z_gUBg">
+                          <!-- Main Chat Column -->
+                          <main class="chatContent_z_gUBg">
+                            <div class="newMessagesBar_j9Vvzj">
+                              <span data-check="new-msg-bar">4 new messages since 4:10 PM</span>
+                              <span>Mark as Read</span>
+                            </div>
+
+                            <div class="messagesWrapper_8AE1Qq">
+                              <ol class="scrollerInner_8AE1Qq" role="list">
+
+                                <!-- Date Divider -->
+                                <div class="divider_SY_P2T hasContent_SY_P2T divider_4TfzT5 hasContent_4TfzT5" role="separator">
+                                  <span class="content_4TfzT5" data-check="date-divider">December 2, 2026</span>
+                                </div>
+
+                                <!-- 1. Normal Message with inline code, link, code block, embed, reactions -->
+                                <li class="messageListItem_SY_P2T">
+                                  <div class="message_SY_P2T cozyMessage_SY_P2T groupStart_SY_P2T wrapper_2i8Bfm cozy_2i8Bfm" role="article">
+                                    <div class="avatar_2i8Bfm"></div>
+                                    <div class="contents_2i8Bfm">
+                                      <div class="msg-head">
+                                        <span class="username_2i8Bfm" data-check="msg-author">Maren</span>
+                                        <span class="botTagRegular_feVUtO" data-check="bot-tag">APP</span>
+                                        <span class="timestamp_2i8Bfm" data-check="msg-time">Today at 4:12 PM</span>
+                                      </div>
+                                      <div class="markup_ku1OHH">
+                                        <span data-check="msg-body">Updated the surface tokens using</span> <code class="inline" data-check="inline-code">--surface-alpha</code> and published <a href="#" data-check="msg-link">the contrast checklist</a>.
+                                        <pre><code class="hljs" data-check="code-block">.surface-panel { backdrop-filter: blur(8px); }</code></pre>
+                                      </div>
+                                      <div class="embedFull_XyW1ZT">
+                                        <div class="embed-title" data-check="embed-title">Vespera Token Reference</div>
+                                        <div class="embed-desc" data-check="embed-desc">Contrast targets, translucent surface elevation, and focus outlines across dark themes.</div>
+                                      </div>
+                                      <div class="reactions_MmKct8">
+                                        <span class="reaction_MmKct8 reactionMe_MmKct8"><span>✨</span><span class="reactionCount_MmKct8" data-check="reaction-me">5</span></span>
+                                        <span class="reaction_MmKct8"><span>🔥</span><span class="reactionCount_MmKct8" data-check="reaction-other">2</span></span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </li>
+
+                                <!-- 2. Grouped Follow-up Message with image placeholder + file attachment -->
+                                <li class="messageListItem_SY_P2T">
+                                  <div class="message_SY_P2T grouped-msg cozyMessage_SY_P2T wrapper_2i8Bfm cozy_2i8Bfm" role="article">
+                                    <div class="grouped-gutter">4:13</div>
+                                    <div class="contents_2i8Bfm">
+                                      <div class="markup_ku1OHH">Attaching the palette swatch preview and the exported token bundle:</div>
+                                      <div class="attachments-row">
+                                        <div class="imageWrapper_Mock01"><span>swatch-preview.png · 1440×900</span></div>
+                                        <div class="file_-9z-XO">
+                                          <div class="file-icon">JSON</div>
+                                          <div>
+                                            <div class="file-name" data-check="file-name">tokens-v4.json</div>
+                                            <div class="file-size">18.4 KB</div>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </li>
+
+                                <!-- 3. Reply Message with Message Hover Toolbar -->
+                                <li class="messageListItem_SY_P2T">
+                                  <div class="message_SY_P2T message-with-reply cozyMessage_SY_P2T groupStart_SY_P2T wrapper_2i8Bfm cozy_2i8Bfm" role="article" data-force-hover="true">
+                                    <!-- Message Hover Toolbar -->
+                                    <div class="buttonContainer_2i8Bfm">
+                                      <div class="wrapper_Z0MHyc popover_DpHsW6">
+                                        <div class="hoverButtonGroup_n2rO26">
+                                          <span class="msg-action-btn" title="Add Reaction">☺</span>
+                                          <span class="msg-action-btn" title="Reply">↩</span>
+                                          <span class="msg-action-btn" title="Create Thread">🧵</span>
+                                          <span class="msg-action-btn" title="More">⋯</span>
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div class="repliedMessage_2i8Bfm">
+                                      <div class="repliedMessageClickableSpine_2i8Bfm"></div>
+                                      <span class="reply-author">Maren</span>
+                                      <span data-check="reply-preview">Updated the surface tokens using --surface-alpha...</span>
+                                    </div>
+                                    <div class="reply-row-main">
+                                      <div class="avatar_2i8Bfm av-b"></div>
+                                      <div class="contents_2i8Bfm">
+                                        <div class="msg-head">
+                                          <span class="username_2i8Bfm">Kael</span>
+                                          <span class="timestamp_2i8Bfm">Today at 4:15 PM</span>
+                                        </div>
+                                        <div class="markup_ku1OHH">Looks crisp — verified the hover toolbar sits cleanly over the message header without clipping.</div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </li>
+
+                                <!-- 4. Mentioned Message -->
+                                <li class="messageListItem_SY_P2T">
+                                  <div class="message_SY_P2T mentioned_SY_P2T cozyMessage_SY_P2T groupStart_SY_P2T wrapper_2i8Bfm cozy_2i8Bfm" role="article">
+                                    <div class="avatar_2i8Bfm av-c"></div>
+                                    <div class="contents_2i8Bfm">
+                                      <div class="msg-head">
+                                        <span class="username_2i8Bfm">Tessa</span>
+                                        <span class="timestamp_2i8Bfm">Today at 4:17 PM</span>
+                                      </div>
+                                      <div class="markup_ku1OHH">
+                                        <span class="mention" data-check="mention-pill">@sora</span> <span data-check="mentioned-body">Please double-check the unread divider and muted channel contrast on bright wallpapers.</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </li>
+
+                                <!-- New Messages Divider -->
+                                <div class="divider_SY_P2T divider_4TfzT5 isUnread_4TfzT5" id="---new-messages-bar" role="separator">
+                                  <span class="content_4TfzT5">New Messages</span>
+                                  <span class="unreadPill_4TfzT5">NEW</span>
+                                </div>
+
+                                <!-- 5. System Message -->
+                                <li class="messageListItem_SY_P2T">
+                                  <div class="system-message" data-check="system-msg">
+                                    <span>📌</span>
+                                    <span><strong>Maren</strong> pinned a message to this channel. See all pinned messages.</span>
+                                  </div>
+                                </li>
+
+                              </ol>
+                            </div>
+
+                            <!-- Message Input Box + Typing Indicator -->
+                            <form class="form_z_gUBg formWithLoadedChatInput_z_gUBg">
+                              <div class="channelBottomBarArea_z_gUBg">
+                                <div class="channelTextArea_z_gUBg channelTextArea_2x8-Qn">
+                                  <div class="scrollableContainer_2x8-Qn themedBackground_2x8-Qn">
+                                    <div class="attachWrapper_7TM4SO">+</div>
+                                    <div class="textArea_2x8-Qn textAreaSlate_2x8-Qn">
+                                      <div class="placeholder_2x8-Qn" data-check="input-placeholder">Message #general</div>
+                                    </div>
+                                    <div class="buttons_2x8-Qn">
+                                      <button class="input-action-btn" type="button" aria-label="Send a gift">🎁</button>
+                                      <button class="input-action-btn" type="button" aria-label="Open GIF picker">GIF</button>
+                                      <button class="input-action-btn" type="button" aria-label="Open sticker picker">🏷</button>
+                                      <button class="input-action-btn" type="button" aria-label="Select emoji">☺</button>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="typing_Mock01">
+                                  <span class="typing-dots"><i></i><i></i><i></i></span>
+                                  <span data-check="typing-indicator"><strong>Kael</strong> and <strong>Tessa</strong> are typing...</span>
+                                </div>
+                              </div>
+                            </form>
+                          </main>
+
+                          <!-- Member List (main view) -->
+                          <div class="container_86es0b view-main-members">
+                            <div class="membersWrap_86es0b">
+                              <div class="members_86es0b">
+                                <div class="membersGroup_86es0b" data-check="member-role-hdr">Core Team — 3</div>
+
+                                <!-- Online + Selected -->
+                                <div class="member_Iy0c7A selected_J1Adu_">
+                                  <div class="childContainer_J1Adu_">
+                                    <div class="mem-av"><span class="status-dot status_PlwcO5" style="background-color: rgb(81, 151, 106);"></span></div>
+                                    <div class="nameContainer_Wo4EpK">
+                                      <div class="mem-name" data-check="member-selected">sora</div>
+                                      <div class="mem-activity">Reviewing themes</div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <!-- Idle -->
+                                <div class="member_Iy0c7A">
+                                  <div class="childContainer_J1Adu_">
+                                    <div class="mem-av m2"><span class="status-dot status_PlwcO5" style="background-color: rgb(233, 186, 100);"></span></div>
+                                    <div class="nameContainer_Wo4EpK">
+                                      <div class="mem-name" data-check="member-online">Maren</div>
+                                      <div class="mem-activity">Idle — 12m</div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <!-- DND -->
+                                <div class="member_Iy0c7A">
+                                  <div class="childContainer_J1Adu_">
+                                    <div class="mem-av m3"><span class="status-dot status_PlwcO5" style="background-color: rgb(198, 82, 86);"></span></div>
+                                    <div class="nameContainer_Wo4EpK">
+                                      <div class="mem-name">Tessa</div>
+                                      <div class="mem-activity">Do Not Disturb</div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div class="membersGroup_86es0b">Offline — 2</div>
+
+                                <!-- Offline 1 -->
+                                <div class="member_Iy0c7A offline-member">
+                                  <div class="childContainer_J1Adu_">
+                                    <div class="mem-av m4"><span class="status-dot status_PlwcO5" style="background-color: rgb(133, 134, 140);"></span></div>
+                                    <div class="nameContainer_Wo4EpK">
+                                      <div class="mem-name">Orin</div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <!-- Offline 2 -->
+                                <div class="member_Iy0c7A offline-member">
+                                  <div class="childContainer_J1Adu_">
+                                    <div class="mem-av m5"><span class="status-dot status_PlwcO5" style="background-color: rgb(133, 134, 140);"></span></div>
+                                    <div class="nameContainer_Wo4EpK">
+                                      <div class="mem-name">Lira</div>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          <!-- Search Results Side Panel (panes view) -->
+                          <aside class="searchResultsWrap_QHVbp3 view-panes-only" aria-label="Search Results">
+                            <div class="searchHeader_DAJqRF">
+                              <div class="search-count" data-check="search-header">14 Results</div>
+                              <div class="search-pills">
+                                <span class="searchFilter_Mock01">in:</span>
+                                <span class="searchAnswer_Mock01">general</span>
+                              </div>
+                            </div>
+                            <div class="search-results-list">
+                              <div class="searchResult_N3Anbl">
+                                <div class="sr-head">Maren · Today 4:12 PM</div>
+                                <div class="sr-body" data-check="search-result">Updated the surface tokens using --surface-alpha.</div>
+                              </div>
+                              <div class="searchResult_N3Anbl">
+                                <div class="sr-head">Tessa · Today 4:17 PM</div>
+                                <div class="sr-body">Double-check the unread divider and muted channel contrast.</div>
+                              </div>
+                            </div>
+                          </aside>
+
+                        </div>
+                      </div>
+
+                      <!-- Thread Side Panel (panes view: chat_ + resizeHandle_ + container_) -->
+                      <div class="resizeHandle_FrbQJp view-panes-only"></div>
+                      <section class="container_FrbQJp threadPaneContainer_Mock01 view-panes-only" aria-label="Thread">
+                        <div class="thread-pane-header">
+                          <span>🧵</span>
+                          <span data-check="thread-pane-title">palette-contrast-audit</span>
+                        </div>
+                        <div class="thread-pane-msgs">
+                          <div class="thread-msg">
+                            <strong>Maren</strong>
+                            <span data-check="thread-pane-msg">Testing foreground contrast over blurred backgrounds at 4.5:1.</span>
+                          </div>
+                          <div class="thread-msg">
+                            <strong>Kael</strong>
+                            <span>Selected channel pill and tooltip both pass comfortably.</span>
+                          </div>
+                        </div>
+                        <div class="thread-pane-input">Message thread...</div>
+                      </section>
+
+                      <!-- Plugin Stand-in: ChannelPanes Side Pane (.cp-pane) -->
+                      <aside class="cp-pane view-panes-only" data-plugin="cp-pane" aria-label="Secondary channel pane">
+                        <div class="cp-pane-header">
+                          <span># release-notes</span>
+                          <span class="cp-pane-badge">PANE</span>
+                        </div>
+                        <div class="cp-pane-msgs">
+                          <div class="cp-mini-msg">
+                            <div class="cp-mini-author">Lira</div>
+                            <div class="cp-mini-text">Build 2026.12.02 is packaged with updated spacing tokens.</div>
+                          </div>
+                          <div class="cp-mini-msg">
+                            <div class="cp-mini-author">Orin</div>
+                            <div class="cp-mini-text">Side pane stays clear over the wallpaper without hiding controls.</div>
+                          </div>
+                        </div>
+                        <div class="cp-pane-input">Message #release-notes</div>
+                      </aside>
+                    </div>
+
+                    <!-- ================= MAIN PAGE: DM / FRIENDS ================= -->
+                    <div class="page_pog62O view-dm-only">
+                      <div class="container_zrUwGA">
+                        <div class="subtitleContainer_z_gUBg">
+                          <section class="title_z_gUBg theme-dark images-dark container_ybUK7Z themed_ybUK7Z">
+                            <div class="children_ybUK7Z">
+                              <h2 class="title_ybUK7Z">⚑ Friends</h2>
+                              <div class="header-divider"></div>
+                              <div class="tabBar_zrUwGA topPill_6zZYhF" role="tablist">
+                                <div class="item_6zZYhF themed_6zZYhF selected_6zZYhF" role="tab" aria-selected="true" data-check="friends-tab-active">Online</div>
+                                <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">All</div>
+                                <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Pending</div>
+                                <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Blocked</div>
+                                <div class="addFriend_zrUwGA" role="tab" aria-selected="false">Add Friend</div>
+                              </div>
+                            </div>
+                          </section>
+                        </div>
+
+                        <div class="tabBody_zrUwGA">
+                          <div class="peopleColumn_zrUwGA">
+                            <div class="addFriendInputWrapper_jF-DiS">
+                              <input class="input_jF-DiS" type="text" value="" placeholder="Search online friends" readonly>
+                            </div>
+                            <div class="membersGroup_86es0b" style="padding-left:0;">Online — 3</div>
+
+                            <div class="friend-row">
+                              <div class="friend-left">
+                                <div class="mem-av"><span class="status-dot" style="background:var(--status-positive);"></span></div>
+                                <div>
+                                  <div class="friend-name" data-check="friend-name">Demo User</div>
+                                  <div class="friend-status">Online — Editing tokens.css</div>
+                                </div>
+                              </div>
+                              <div class="friend-actions">
+                                <div class="actionButton_5GqXgh">💬</div>
+                                <div class="actionButton_5GqXgh">⋮</div>
+                              </div>
+                            </div>
+
+                            <div class="friend-row">
+                              <div class="friend-left">
+                                <div class="mem-av m2"><span class="status-dot" style="background:var(--status-warning);"></span></div>
+                                <div>
+                                  <div class="friend-name">Kael Rowan</div>
+                                  <div class="friend-status">Idle</div>
+                                </div>
+                              </div>
+                              <div class="friend-actions">
+                                <div class="actionButton_5GqXgh">💬</div>
+                                <div class="actionButton_5GqXgh">⋮</div>
+                              </div>
+                            </div>
+
+                            <div class="friend-row">
+                              <div class="friend-left">
+                                <div class="mem-av m3"><span class="status-dot" style="background:var(--status-danger);"></span></div>
+                                <div>
+                                  <div class="friend-name">Tessa Vane</div>
+                                  <div class="friend-status">Do Not Disturb</div>
+                                </div>
+                              </div>
+                              <div class="friend-actions">
+                                <div class="actionButton_5GqXgh">💬</div>
+                                <div class="actionButton_5GqXgh">⋮</div>
+                              </div>
+                            </div>
+                          </div>
+
+                          <aside class="nowPlayingColumn_zrUwGA">
+                            <div class="container_GNEh_C">
+                              <h3 class="settings-h1" style="font-size:16px;">Active Now</h3>
+                              <div class="scroller_GNEh_C">
+                                <div class="outer_ERB-Vv">
+                                  <div class="friend-name">Demo User</div>
+                                  <div class="friend-status" style="margin-top:4px;">Editing palette tokens in Vespera</div>
+                                </div>
+                                <div class="outer_ERB-Vv">
+                                  <div class="friend-name">Studio Lounge</div>
+                                  <div class="friend-status" style="margin-top:4px;">2 members in voice</div>
+                                </div>
+                              </div>
+                            </div>
+                          </aside>
+                        </div>
+                      </div>
+                    </div>
+
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- ======================== SETTINGS LAYER ======================== -->
+            <div class="layer_Fd0FEH settingsLayer" aria-label="User Settings">
+              <div class="standardSidebarView_jnk11m">
+                <div class="sidebarRegion_jnk11m">
+                  <div class="sidebarRegionScroller_jnk11m">
+                    <nav class="side_6zZYhF" role="tablist">
+                      <div class="settings-nav-hdr">User Settings</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">My Account</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Profiles</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Privacy &amp; Safety</div>
+                      <div class="settings-nav-hdr">App Settings</div>
+                      <div class="item_6zZYhF themed_6zZYhF selected_6zZYhF" role="tab" aria-selected="true" data-check="settings-nav-selected">Appearance</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false" data-check="settings-nav-normal">Accessibility</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Voice &amp; Video</div>
+                      <div class="item_6zZYhF themed_6zZYhF" role="tab" aria-selected="false">Keybinds</div>
+                    </nav>
+                  </div>
+                </div>
+
+                <div class="contentRegion_jnk11m">
+                  <div class="contentRegionScroller_jnk11m">
+                    <h1 class="settings-h1" data-check="settings-heading">Appearance</h1>
+
+                    <!-- Switches ON and OFF -->
+                    <div class="cardPrimary_qCN-Ri">
+                      <div class="settings-h2">Display Toggles</div>
+                      <div class="setting-row">
+                        <div>
+                          <div class="setting-title" data-check="settings-label">Sync Compact Density</div>
+                          <div class="setting-desc" data-check="settings-desc">Keep channel rows and message headers tighter on smaller displays.</div>
+                        </div>
+                        <div class="switchIndicator_9AraPt switch-on" role="switch" aria-checked="true"><span class="switch-knob"></span></div>
+                      </div>
+                      <div class="divider_hHhMrs"></div>
+                      <div class="setting-row">
+                        <div>
+                          <div class="setting-title">Reduce Surface Blur</div>
+                          <div class="setting-desc">Disable backdrop blur on floating popouts for lower GPU usage.</div>
+                        </div>
+                        <div class="switchIndicator_9AraPt switch-off" style="background-color: rgba(0, 0, 0, 0.12);" role="switch" aria-checked="false"><span class="switch-knob"></span></div>
+                      </div>
+                    </div>
+
+                    <!-- Text input & Select -->
+                    <div class="cardPrimary_qCN-Ri">
+                      <div class="settings-h2">Profile &amp; Surface Options</div>
+                      <div>
+                        <div class="setting-title" style="margin-bottom:6px;">Custom Status Note</div>
+                        <div class="wrapper_UcGqzv">
+                          <input class="input_0PLWhS" type="text" value="Reviewing dark theme contrast" data-check="settings-input" readonly>
+                        </div>
+                      </div>
+                      <div>
+                        <div class="setting-title" style="margin-bottom:6px;">Timestamp Format</div>
+                        <div class="select_uFkqU2 lookFilled_uFkqU2 selectField_vWC4bk">
+                          <span>24-hour clock (16:15)</span>
+                          <span>▾</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Slider & Radio Group -->
+                    <div class="cardPrimary_qCN-Ri">
+                      <div class="settings-h2">Chat Font Scaling</div>
+                      <div class="slider_p3RiOL" role="slider" aria-valuenow="16">
+                        <div class="bar_p3RiOL"><div class="barFill_p3RiOL"></div></div>
+                        <div class="grabber_p3RiOL"></div>
+                      </div>
+                      <div class="divider_hHhMrs"></div>
+                      <div class="settings-h2">Message Grouping</div>
+                      <div class="radio-group" role="radiogroup">
+                        <div class="radioGroupOption_oJuRbG" data-selected="true" role="radio" aria-checked="true">
+                          <svg width="18" height="18" viewBox="0 0 24 24"><circle class="outerRadioBase_oJuRbG" cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle class="outerRadioFill_oJuRbG" cx="12" cy="12" r="4" fill="currentColor"/></svg>
+                          <span>Cozy — Modern spacing with avatars</span>
+                        </div>
+                        <div class="radioGroupOption_oJuRbG" role="radio" aria-checked="false">
+                          <svg width="18" height="18" viewBox="0 0 24 24"><circle class="outerRadioBase_oJuRbG" cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+                          <span>Compact — Dense IRC-style message lines</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Buttons -->
+                    <div class="settings-btn-row">
+                      <button class="button_F7qvhY primary_F7qvhY lookFilled_9OQtot colorBrand_9OQtot" type="button" data-check="settings-btn-primary">Save Changes</button>
+                      <button class="button_F7qvhY secondary_F7qvhY" type="button">Reset Defaults</button>
+                      <button class="button_F7qvhY critical-primary_F7qvhY lookFilled_9OQtot colorRed_9OQtot" type="button">Clear Cache</button>
+                    </div>
+                  </div>
+                  <div class="closeButton_QGyCSa" title="Close">✕</div>
+                </div>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ======================== OVERLAYS A ======================== -->
+    <div id="layer-overlays-a" class="layerContainer_VVADeK">
+      <div class="overlay-backdrop-dim"></div>
+
+      <!-- User Popout -->
+      <div class="user-profile-popout" role="dialog" aria-label="User Profile Popout">
+        <div class="user-popout-inner inner_Mock01">
+          <div class="popout-banner"></div>
+          <div class="popout-avatar-wrap">
+            <div class="popout-avatar"><span class="status-dot" style="width:14px;height:14px;background:var(--status-positive);"></span></div>
+          </div>
+          <div class="popout-card-body">
+            <div class="popout-name" data-check="popout-name">Demo User</div>
+            <div class="popout-handle">demo.user</div>
+            <div class="popout-bio" data-check="popout-bio">Interface architect working on contrast tokens and translucent shells.</div>
+            <div class="popout-roles">
+              <span class="role-chip"><i class="role-dot"></i>Design Systems</span>
+              <span class="role-chip"><i class="role-dot" style="background:#8b5cf6;"></i>Maintainer</span>
+            </div>
+            <div class="popout-msg-input">Message @Demo User</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tooltip -->
+      <div class="tooltip_ZDdyhE" role="tooltip" data-check="tooltip-text">Copy Channel Link (⌘C)</div>
+
+      <!-- Context Menu (with normal, hovered/focused, danger, focused-danger) -->
+      <div class="menu_M3qk4j" role="menu">
+        <div class="item_M3qk4j colorDefault_M3qk4j"><span class="label_M3qk4j" data-check="menu-item">Mark As Read</span></div>
+        <div class="item_M3qk4j colorDefault_M3qk4j focused_M3qk4j"><span class="label_M3qk4j" data-check="menu-focused">Pin To Header</span></div>
+        <div class="item_M3qk4j colorDefault_M3qk4j"><span class="label_M3qk4j">Mute Channel</span><span>▸</span></div>
+        <div class="menu-sep"></div>
+        <div class="item_M3qk4j colorDanger_M3qk4j"><span class="label_M3qk4j" data-check="menu-danger">Leave Server</span></div>
+        <div class="item_M3qk4j colorDanger_M3qk4j focused_M3qk4j"><span class="label_M3qk4j" data-check="menu-danger-focused">Delete Message</span></div>
+      </div>
+
+      <!-- Select Dropdown Popup -->
+      <div class="popout_uFkqU2 selectDropdown_vWC4bk" role="listbox" aria-label="Notification Level">
+        <div class="select-opt" role="option" aria-selected="true" data-check="select-selected"><span>Only @mentions</span><span>✓</span></div>
+        <div class="select-opt" role="option" aria-selected="false"><span>All Messages</span></div>
+        <div class="select-opt" role="option" aria-selected="false"><span>Nothing</span></div>
+      </div>
+
+      <!-- Autocomplete Popup -->
+      <div class="autocomplete_CAMiwx" role="listbox" aria-label="Autocomplete">
+        <div class="autocompleteInner_CAMiwx">
+          <div class="categoryHeader_CAMiwx">Text Channels</div>
+          <div class="ac-row" aria-selected="true"><span data-check="ac-selected"># design-system</span><span class="ac-sub">Text Channels</span></div>
+          <div class="ac-row" aria-selected="false"><span># release-notes</span><span class="ac-sub">Text Channels</span></div>
+          <div class="ac-row" aria-selected="false"><span># typography-lab</span><span class="ac-sub">Text Channels</span></div>
+        </div>
+      </div>
+
+      <!-- Toast + Notice Bar -->
+      <div class="toast-pill popout_j5xNzb"><span>✓</span><span data-check="toast-text">Copied message link to clipboard</span></div>
+      <div class="notice_Q02kKo notice_ZTKX02">
+        <span data-check="notice-text">Previewing dark-surface contrast mode for Vespera.</span>
+        <button class="notice-btn button_ZTKX02" type="button">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- ======================== OVERLAYS B ======================== -->
+    <div id="layer-overlays-b" class="layerContainer_VVADeK">
+      <div class="overlay-backdrop-dim"></div>
+
+      <!-- Emoji Picker Shell -->
+      <div class="drawerSizingWrapper_58b0l2">
+        <div class="contentWrapper_58b0l2">
+          <div class="emoji-nav">
+            <div class="navButton_58b0l2">GIFs</div>
+            <div class="navButton_58b0l2">Stickers</div>
+            <div class="navButton_58b0l2 navButtonActive_58b0l2" data-check="emoji-tab-active">Emoji</div>
+          </div>
+          <div class="emojiPickerHasTabWrapper_-sZhZn">
+            <div class="emojiPicker_-sZhZn">
+              <div class="emoji-search">Search emoji...</div>
+              <div class="emoji-cat-title">Frequently Used</div>
+              <div class="emoji-grid">
+                <div class="emojiItem_6OcK5D emojiItemSelected_6OcK5D">✨</div>
+                <div class="emojiItem_6OcK5D">🔥</div>
+                <div class="emojiItem_6OcK5D">🎯</div>
+                <div class="emojiItem_6OcK5D">🚀</div>
+                <div class="emojiItem_6OcK5D">💡</div>
+                <div class="emojiItem_6OcK5D">📌</div>
+                <div class="emojiItem_6OcK5D">🧩</div>
+                <div class="emojiItem_6OcK5D">🎨</div>
+                <div class="emojiItem_6OcK5D">✅</div>
+                <div class="emojiItem_6OcK5D">⚡</div>
+                <div class="emojiItem_6OcK5D">🔍</div>
+                <div class="emojiItem_6OcK5D">🛠️</div>
+                <div class="emojiItem_6OcK5D">📐</div>
+                <div class="emojiItem_6OcK5D">🌙</div>
+                <div class="emojiItem_6OcK5D">🧊</div>
+                <div class="emojiItem_6OcK5D">💬</div>
+              </div>
+              <div class="inspector_58b0l2"><span>✨</span><span>:sparkles:</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Modal with header/body/footer and Primary / Secondary / Danger buttons -->
+      <div class="root__KoJTP" role="dialog" aria-label="Archive Channel">
+        <div class="header__KoJTP" data-check="modal-title">Archive Channel</div>
+        <div class="content__KoJTP" data-check="modal-body">
+          Archiving <strong>#typography-lab</strong> freezes new messages while keeping history searchable for all server members.
+        </div>
+        <div class="footer__KoJTP">
+          <button class="button_F7qvhY secondary_F7qvhY" type="button" data-check="modal-btn-secondary">Cancel</button>
+          <button class="button_F7qvhY critical-primary_F7qvhY lookFilled_9OQtot colorRed_9OQtot" type="button" data-check="modal-btn-danger">Delete</button>
+          <button class="button_F7qvhY primary_F7qvhY lookFilled_9OQtot colorBrand_9OQtot" type="button" data-check="modal-btn-primary">Archive</button>
+        </div>
+      </div>
+
+      <!-- Pinned Messages Popout -->
+      <div class="messagesPopoutWrap_6bgemo" role="dialog" aria-label="Pinned Messages">
+        <div class="header_6bgemo">Pinned Messages</div>
+        <div class="messageGroupWrapper_6bgemo">
+          <strong>Maren</strong> · Today at 4:12 PM<br>
+          <span style="opacity:0.9;">Themes must pass text contrast checks over their wallpaper layers.</span>
+        </div>
+      </div>
+
+      <!-- Quick Switcher -->
+      <div class="quickswitcher_Mock01" role="dialog" aria-label="Quick Switcher">
+        <input class="qs-input" type="text" value="design" data-check="qs-input" readonly>
+        <div class="scroller_Mock01" role="listbox">
+          <div class="qs-item" aria-selected="true"><span data-check="qs-selected"># design-system</span><span class="ac-sub">Vespera</span></div>
+          <div class="qs-item" aria-selected="false"><span># release-notes</span><span class="ac-sub">Vespera</span></div>
+          <div class="qs-item" aria-selected="false"><span>🧵 palette-contrast-audit</span><span class="ac-sub">Thread</span></div>
+          <div class="qs-item" aria-selected="false"><span>@ Demo User</span><span class="ac-sub">Direct Message</span></div>
+        </div>
+        <div class="qs-hint">PROTIP: Start searches with @, #, !, or * to narrow results.</div>
+      </div>
+    </div>
+
+  </div>
+</div>
+</body>
+</html>

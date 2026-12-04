@@ -1,0 +1,162 @@
+<!doctype html>
+<html class="theme-dark"><head><meta charset="utf-8"><title>ControlsPanel harness</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  /* Same static dark background stand-in as the Usage and Health harnesses. */
+  body { background: #06090d; font-family: Helvetica, Arial, sans-serif; overflow: hidden; }
+  #glow { position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(closest-side at 84% 22%, rgba(42, 157, 143, 0.55), transparent 100%),
+      radial-gradient(closest-side at 30% 70%, rgba(88, 60, 170, 0.50), transparent 100%),
+      radial-gradient(closest-side at 62% 30%, rgba(30, 90, 190, 0.45), transparent 100%),
+      radial-gradient(closest-side at 70% 95%, rgba(190, 60, 120, 0.30), transparent 100%); }
+  #glow::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, 0.25); }
+  /* Fake Discord title bar, server sidebar + header with the real class-name shapes (hashed suffixes) and the probed rects:
+     sidebar x0 y33 w374, header x63 y33 w311 h49, Invite button x336 y41.1 32x32. */
+  #fake-titlebar { position: fixed; left: 0; right: 0; top: 0; height: 33px; background: rgba(10, 12, 15, 0.6); }
+  #fake-sidebar-toggle { position: absolute; left: 140px; top: 6px; width: 24px; height: 20px; border-radius: 5px; background: rgba(255,255,255,0.08); }
+  .sidebar_a5ad2 { position: fixed; left: 0; top: 33px; bottom: 0; width: min(374px, 40vw); background: rgba(20, 22, 27, 0.72); border-right: 1px solid rgba(255,255,255,0.05); }
+  html[data-cv-nosidebar] .sidebar_a5ad2 { display: none; }
+  .sidebar_a5ad2 header.header_bb2c1 { position: absolute; left: 63px; right: 0; top: 0; height: 49px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.07); }
+  .guildDropdown_c3f1a { position: absolute; left: 6px; top: 8.5px; height: 32px; width: 91px; display: flex; align-items: center; color: #dfe3e8; font: 600 15px Helvetica, Arial, sans-serif; }
+  .inviteButton_d71e0 { position: absolute; right: 6px; top: 8.1px; width: 32px; height: 32px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.06); color: #b5bac1; padding: 0; }
+  #fake-chat { position: absolute; left: 400px; top: 44px; color: #4a5560; font-size: 13px; }
+  /* ChannelPanes' rule for the other two circles while the sidebar is hidden (ControlsPanel carries its own). */
+  html[data-cv-nosidebar] .up-root.up-collapsed, html[data-cv-nosidebar] .hp-root.hp-collapsed { transform: scale(0.75); transform-origin: top left; }
+  #caption { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 7px 14px; border-radius: 8px;
+    background: rgba(255,255,255,0.92); color: #111; font-size: 16px; font-weight: 600; display: none; z-index: 2147483600; white-space: nowrap; }
+  #cursor { position: fixed; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: rgba(255,255,255,0.85);
+    border: 2px solid #111; pointer-events: none; z-index: 2147483647; display: none; transition: transform 80ms; }
+  #cursor.down { transform: scale(0.7); background: #2a9d8f; }
+  /* stand-ins for the parts of Discord styled by themes */
+  #fake-bg { position: fixed; inset: 0; }
+  #fake-msg { position: absolute; left: 400px; top: 76px; right: 16px; color: #d8dce0; font-size: 14px; line-height: 1.45; }
+  #fake-msg > div { margin-bottom: 10px; }
+  #fake-box { position: fixed; left: 390px; right: 16px; bottom: 18px; height: 44px; border-radius: 8px; color: #8a929a; font-size: 14px; display: flex; align-items: center; padding: 0 14px; box-sizing: border-box; }
+  /* Stand-in probes for Frosted Glass (mirroring how FrostedGlass.theme.css consumes its variables). */
+  #theme-probes { position: fixed; left: -9999px; top: 0; pointer-events: none; }
+  #probe-fg-grad { background-image: linear-gradient(var(--gradient-direction, 320deg), rgb(var(--gradient-primary)), rgb(var(--gradient-secondary))); }
+  #probe-fg-link { color: var(--link-colour); }
+  #probe-fg-blur { backdrop-filter: blur(var(--background-image-blur)); }
+  #probe-fg-mid { background-color: rgb(0, 0, 0, var(--middle-brightness)); }
+  #probe-fg-left { background-color: rgb(0, 0, 0, var(--left-brightness)); }
+  #probe-fg-win { padding: var(--window-padding); border-radius: var(--window-roundness); }
+  #probe-fg-img { background-image: var(--background-image); }
+  /* Live preview styling on the fake Discord surfaces when Frosted Glass is active in demos/screenshots. */
+  body[data-preview="frosted-glass"] #fake-bg { background: linear-gradient(var(--gradient-direction, 320deg), rgb(var(--gradient-primary)), rgb(var(--gradient-secondary))) !important; filter: blur(var(--background-image-blur)); }
+  body[data-preview="frosted-glass"] #fake-sidebar { background: rgb(0, 0, 0, var(--left-brightness)) !important; border-radius: var(--window-roundness); }
+  body[data-preview="frosted-glass"] #fake-box { background: rgb(0, 0, 0, var(--middle-brightness)) !important; border-radius: var(--window-roundness); }
+  body[data-preview="frosted-glass"] #fake-chat { color: var(--link-colour); }
+</style></head>
+<body>
+<div id="glow"></div>
+<div id="app-mount"><div class="app_h1"><div class="bg_Fd0FEH" id="fake-bg"></div></div></div>
+<div id="fake-msg"><div class="messageContent_a1b2c">Message text width follows the Look section: this line is long on purpose so that the limit on how wide a message may grow can be seen as it changes, from narrow columns to the full width of the chat.</div><div class="messageContent_a1b2c">A second message, shorter.</div></div>
+<div class="channelTextArea_d3e4f" id="fake-box"><div class="scrollableContainer_g5h6i">Message #general</div></div>
+<div id="fake-titlebar"><div id="fake-sidebar-toggle"></div></div>
+<div id="fake-chat">#general — fake Discord background for the ControlsPanel harness</div>
+<div class="sidebar_a5ad2" id="fake-sidebar"><header class="header_bb2c1" id="fake-header"><div class="guildDropdown_c3f1a">My Server ▾</div><button class="inviteButton_d71e0" aria-label="Invite to Server">+</button></header></div>
+<div id="caption"></div><div id="cursor"></div>
+<div id="theme-probes" aria-hidden="true">
+  <div id="probe-fg-grad"></div><div id="probe-fg-link"></div><div id="probe-fg-blur"></div><div id="probe-fg-mid"></div><div id="probe-fg-left"></div><div id="probe-fg-win"></div><div id="probe-fg-img"></div>
+</div>
+<script>
+  // Test inputs come from window.__DC (set by Playwright addInitScript):
+  //   {files, now, stores: {Plugin: state}, vol, srcs: {key: source}, boot: [[name, srcKey], ...], themes, header, invite, cursor}
+  const DC = window.__DC || {files: {}, stores: {}, srcs: {}, boot: []};
+  if (DC.now) { const realNow = Date.now.bind(Date), offset = DC.now - realNow(); Date.now = () => realNow() + offset; }
+  const store = {};
+  for (const [name, state] of Object.entries(DC.stores || {})) if (state) store[name] = {state};
+  window.__store = store;
+  window.__saves = 0;
+  // Fake Discord voice engine: MediaEngineStore (output volume 0-200 + change listeners) and the setOutputVolume action.
+  // __volCalls records every setOutputVolume a plugin makes; externalVolume() is Discord's own settings slider.
+  window.__vol = typeof DC.vol === "number" ? DC.vol : 80;
+  window.__volCalls = [];
+  const listeners = new Set();
+  const emit = () => { for (const f of Array.from(listeners)) f(); };
+  const mediaEngine = {getOutputVolume: () => window.__vol, addChangeListener: f => listeners.add(f), removeChangeListener: f => listeners.delete(f)};
+  window.__listeners = listeners;
+  window.externalVolume = v => { window.__vol = v; emit(); };
+  window.__addons = {};
+  window.BdApi = {
+    Plugins: {folder: "/BD/plugins", get: name => window.__addons[name]},
+    Data: {
+      load: (plugin, key) => (store[plugin] && store[plugin][key] !== undefined) ? JSON.parse(JSON.stringify(store[plugin][key])) : undefined,
+      save: (plugin, key, value) => { (store[plugin] = store[plugin] || {})[key] = JSON.parse(JSON.stringify(value)); window.__saves++; },
+    },
+    DOM: {
+      addStyle: (id, css) => { const s = document.createElement("style"); s.id = "bd-style-" + id; s.textContent = css; document.head.appendChild(s); },
+      removeStyle: id => { const s = document.getElementById("bd-style-" + id); if (s) s.remove(); },
+    },
+    Webpack: {
+      getStore: name => name === "MediaEngineStore" ? mediaEngine : undefined,
+      getByKeys: key => key === "setOutputVolume" ? {setOutputVolume: v => { window.__vol = v; window.__volCalls.push(v); emit(); }} : undefined,
+    },
+  };
+  // DC.themes: a stand-in for BdApi.Themes ([{id, name, author, version, on, css}]).
+  // externalTheme() simulates switching a theme in BetterDiscord's own settings.
+  if (Array.isArray(DC.themes)) {
+    const themes = DC.themes.map(t => Object.assign({}, t));
+    window.__themeCalls = [];
+    const syncPreview = () => {
+      const fgOn = themes.some(t => t.on && t.id === "Frosted Glass");
+      if (fgOn) document.body.setAttribute("data-preview", "frosted-glass");
+      else document.body.removeAttribute("data-preview");
+    };
+    const paint = t => {
+      let node = document.getElementById("theme-" + t.id.replace(/\W/g, ""));
+      if (t.on && t.css && !node) { node = document.createElement("style"); node.id = "theme-" + t.id.replace(/\W/g, ""); node.textContent = t.css; document.head.appendChild(node); }
+      if (!t.on && node) node.remove();
+      syncPreview();
+    };
+    const find = id => themes.find(t => t.id === id);
+    themes.forEach(paint);
+    window.BdApi.Themes = {
+      folder: "/BD/themes",
+      getAll: () => themes.map(t => ({id: t.id, name: t.name, author: t.author, version: t.version, filename: t.id + ".theme.css"})),
+      get: id => find(id) || null,
+      isEnabled: id => !!(find(id) && find(id).on),
+      enable: id => { const t = find(id); if (t) { t.on = true; paint(t); window.__themeCalls.push(["enable", id]); } },
+      disable: id => { const t = find(id); if (t) { t.on = false; paint(t); window.__themeCalls.push(["disable", id]); } },
+      toggle: id => { const t = find(id); if (t) (t.on ? window.BdApi.Themes.disable : window.BdApi.Themes.enable)(id); },
+    };
+    window.externalTheme = (id, on) => { const t = find(id); if (t) { t.on = on; paint(t); } };
+  }
+  function join(...parts) {
+    const out = [];
+    for (const seg of parts.join("/").split("/")) { if (!seg || seg === ".") continue; if (seg === "..") out.pop(); else out.push(seg); }
+    return "/" + out.join("/");
+  }
+  window.require = name => {
+    if (name === "fs") return {readFileSync: p => {
+      if (Object.prototype.hasOwnProperty.call(DC.files || {}, p)) return DC.files[p];
+      const e = new Error("ENOENT: no such file or directory, open '" + p + "'"); e.code = "ENOENT"; throw e;
+    }, writeFileSync: () => {}};
+    if (name === "path") return {join, dirname: p => p.replace(/\/[^/]*$/, "")};
+    throw new Error("require(" + name + ") not stubbed");
+  };
+  // Each plugin runs in its own function scope, the way BetterDiscord wraps plugins (their top-level consts would clash).
+  window.loadPlugin = key => { const mod = {exports: {}}; new Function("module", "exports", "require", DC.srcs[key])(mod, mod.exports, window.require); return mod.exports; };
+  // Like BetterDiscord: one instance per plugin, reachable through BdApi.Plugins.get(name).instance.
+  window.startPlugin = (name, key) => { const P = window.loadPlugin(key); const instance = new P(); window.__addons[name] = {instance}; instance.start(); return instance; };
+  window.stopPlugin = name => { const a = window.__addons[name]; if (a) { a.instance.stop(); delete window.__addons[name]; } };
+  window.reloadPlugin = (name, key) => { window.stopPlugin(name); return window.startPlugin(name, key); }; // BetterDiscord's hot reload: stop, then start the new file
+  (() => {
+    const header = document.getElementById("fake-header"), sidebar = document.getElementById("fake-sidebar"), invite = header.querySelector("[class*=inviteButton_]");
+    window.fakeHeader = show => { if (show && !header.isConnected) sidebar.appendChild(header); if (!show) header.remove(); };
+    window.setSidebarWidth = px => { sidebar.style.width = px ? px + "px" : ""; };
+    if (DC.invite === false) invite.remove();
+    if (DC.header === false) header.remove();
+  })();
+  window.setCaption = text => { const c = document.getElementById("caption"); c.textContent = text || ""; c.style.display = text ? "block" : "none"; };
+  if (DC.cursor) {
+    const cur = document.getElementById("cursor");
+    document.addEventListener("mousemove", e => { cur.style.display = "block"; cur.style.left = e.clientX + "px"; cur.style.top = e.clientY + "px"; }, true);
+    document.addEventListener("mousedown", () => cur.classList.add("down"), true);
+    document.addEventListener("mouseup", () => cur.classList.remove("down"), true);
+  }
+  for (const [name, key] of DC.boot || []) window.startPlugin(name, key);
+  window.plugin = window.__addons.ControlsPanel ? window.__addons.ControlsPanel.instance : null;
+</script>
+</body></html>

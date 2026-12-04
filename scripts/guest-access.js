@@ -2,9 +2,9 @@
 
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 const { ResolveError, resolveConversation } = require("./conversation-resolver.js");
-const { updateRegistry } = require("./router/registry.js");
+const { guestModeProblem, updateRegistry } = require("./router/registry.js");
+const { expandHome } = require("./platform/paths.js");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
 const REGISTRY_PATH = path.join(ROOT_DIR, "registry.json");
@@ -19,15 +19,19 @@ const GUEST_ALLOW =
   (1n << 16n) |
   (1n << 38n);
 
-// A project's `guest_mode`: "managed" (the default) gates the channel behind a
-// guest role and denies guests every other managed location; "registry-only"
-// keeps guests in `guest_user_ids` alone, for people who already see the channel
-// through their own Discord roles and must keep everything else they see.
-const GUEST_MODES = new Set(["managed", "registry-only"]);
+// How the operator runs this file: Windows does not honour the shebang.
+const COMMAND = process.platform === "win32" ? "node scripts/guest-access.js" : "scripts/guest-access.js";
 
-function guestMode(projectName, project) {
+// A project's `guest_mode`: "managed" (the default) uses the registry's top-level
+// `guest_mode` (role or member overwrites) and denies guests every other managed
+// location; "registry-only" keeps guests in `guest_user_ids` alone, for people who
+// already see the channel through their own Discord roles and must keep everything
+// else they see.
+const PROJECT_GUEST_MODES = new Set(["managed", "registry-only"]);
+
+function projectGuestMode(projectName, project) {
   const mode = project.guest_mode ?? "managed";
-  if (!GUEST_MODES.has(mode)) {
+  if (!PROJECT_GUEST_MODES.has(mode)) {
     throw new Error(`Project ${projectName} has unknown guest_mode ${JSON.stringify(mode)}; use "managed" or "registry-only"`);
   }
   return mode;
@@ -35,19 +39,12 @@ function guestMode(projectName, project) {
 
 function usage() {
   console.error(`Usage:
-  scripts/guest-access.js invite <project|channel_id|thread_id|link> <user_id>
-  scripts/guest-access.js grant <project|channel_id|thread_id|link> <user_id>
-  scripts/guest-access.js revoke <project|channel_id|thread_id|link> <user_id>
-  scripts/guest-access.js sync [project|channel_id|thread_id|link]
-  scripts/guest-access.js list [project|channel_id|thread_id|link]`);
+  ${COMMAND} invite <project|channel_id|thread_id|link> <user_id>
+  ${COMMAND} grant <project|channel_id|thread_id|link> <user_id>
+  ${COMMAND} revoke <project|channel_id|thread_id|link> <user_id>
+  ${COMMAND} sync [project|channel_id|thread_id|link]
+  ${COMMAND} list [project|channel_id|thread_id|link]`);
   process.exit(2);
-}
-
-function expandHome(value) {
-  if (!value) return value;
-  if (value === "~") return os.homedir();
-  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
-  return value;
 }
 
 function readJson(file, fallback) {
@@ -70,8 +67,19 @@ function updateGuestEntry(projectName, mutate) {
   });
 }
 
+// The registry's top-level `guest_mode` (GUEST_MODES in router/registry.js).
+// Role mode is the default and the only mode that creates, assigns or removes a
+// role; "member-overwrites" gives each guest channel overwrites of their own
+// instead, and "none" takes no new guests.
+function registryGuestMode(registry) {
+  const problem = guestModeProblem(registry?.guest_mode);
+  if (problem) throw new Error(`invalid registry: ${problem}`);
+  return registry?.guest_mode || "roles";
+}
+
+// `roleId` is null outside role mode, where there is no role to record.
 function addGuest(entry, roleId, userId, inviteCode = null) {
-  entry.guest_role_id = roleId;
+  if (roleId !== null) entry.guest_role_id = roleId;
   entry.guest_user_ids = unique([...(entry.guest_user_ids || []), userId]);
   if (inviteCode) {
     entry.guest_invites = entry.guest_invites || {};
@@ -138,7 +146,10 @@ async function discordApi(token, route, options = {}) {
     body = JSON.stringify(options.json);
   }
   const res = await fetch(`${API}${route}`, { method, headers, body });
-  if (options.allow404 && res.status === 404) return null;
+  if (options.allow404 && res.status === 404) {
+    options.on404?.();
+    return null;
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(`${method} ${route} failed: Discord API ${res.status}${text ? `: ${text}` : ""}`);
@@ -157,12 +168,21 @@ async function ensureGuestRole(registry, projectName, project, token) {
   return role.id;
 }
 
+// Resolves to false when a tolerated 404 (a member who is not in the server)
+// left the overwrite unwritten.
 async function putOverwrite(token, channelId, overwriteId, type, allow, deny, allow404 = false) {
+  let written = true;
   await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, {
     method: "PUT",
     json: { allow: String(allow), deny: String(deny), type },
     allow404,
+    on404: () => { written = false; },
   });
+  return written;
+}
+
+async function deleteOverwrite(token, channelId, overwriteId) {
+  await discordApi(token, `/channels/${channelId}/permissions/${overwriteId}`, { method: "DELETE", allow404: true });
 }
 
 async function managedChannelIds(registry, token) {
@@ -185,32 +205,68 @@ async function deniedChannelIds(registry, targetProject, token) {
 }
 
 // The registry-only guests of each registry-only project's channel. A managed
-// guest who is also one of them keeps that channel: the managed role's deny
-// there would otherwise hide it, so they get a member allow instead of a deny.
+// guest who is also one of them keeps that channel: the managed role's or
+// category's deny would otherwise hide it, so they get a member allow instead
+// of a deny.
 function registryOnlyGuestsByChannel(registry) {
   const byChannel = new Map();
   for (const [name, project] of Object.entries(registry.projects || {})) {
-    if (!project.channel_id || guestMode(name, project) !== "registry-only") continue;
+    if (!project.channel_id || projectGuestMode(name, project) !== "registry-only") continue;
     byChannel.set(String(project.channel_id), new Set(unique(project.guest_user_ids || [])));
   }
   return byChannel;
 }
 
+// Denies the guests every other managed location and allows them the project
+// channel. With a `roleId` (role mode) the role gets the same overwrites; with
+// a null one, only member overwrites are written. Returns the guests whose member
+// overwrites a tolerated 404 left unwritten.
 async function syncDiscordPermissions(registry, project, roleId, token, userIds = project.guest_user_ids || [], options = {}) {
   const guests = unique(userIds);
+  const missing = new Set();
+  const putMember = async (channelId, userId, allow, deny) => {
+    const written = await putOverwrite(token, channelId, userId, 1, allow, deny, Boolean(options.allowMissingMember));
+    if (!written) missing.add(userId);
+  };
   const denied = await deniedChannelIds(registry, project, token);
   const keep = registryOnlyGuestsByChannel(registry);
   for (const channelId of denied) {
-    await putOverwrite(token, channelId, roleId, 0, 0n, VIEW_CHANNEL);
+    if (roleId !== null) await putOverwrite(token, channelId, roleId, 0, 0n, VIEW_CHANNEL);
     for (const userId of guests) {
       const [allow, deny] = keep.get(channelId)?.has(userId) ? [GUEST_ALLOW, 0n] : [0n, VIEW_CHANNEL];
-      await putOverwrite(token, channelId, userId, 1, allow, deny, Boolean(options.allowMissingMember));
+      await putMember(channelId, userId, allow, deny);
     }
   }
-  await putOverwrite(token, project.channel_id, roleId, 0, GUEST_ALLOW, 0n);
+  if (roleId !== null) await putOverwrite(token, project.channel_id, roleId, 0, GUEST_ALLOW, 0n);
   for (const userId of guests) {
-    await putOverwrite(token, project.channel_id, userId, 1, GUEST_ALLOW, 0n, Boolean(options.allowMissingMember));
+    await putMember(project.channel_id, userId, GUEST_ALLOW, 0n);
   }
+  return [...missing];
+}
+
+// Member-overwrites mode's sync: rewrites the overwrites of the project's
+// guests, then removes guest overwrites left on the project channel for anyone
+// else. Only a member overwrite whose allow is exactly GUEST_ALLOW counts as a
+// guest's, and the owner's is never removed.
+async function syncMemberOverwrites(registry, projectName, project, token) {
+  const guests = unique(project.guest_user_ids || []);
+  if (guests.length > 0) {
+    const missing = await syncDiscordPermissions(registry, project, null, token, guests, { allowMissingMember: true });
+    for (const userId of missing) console.log(notInServer(userId, projectName));
+  }
+  const channel = await discordApi(token, `/channels/${project.channel_id}`);
+  const kept = new Set([...guests, String(registry.discord_user_id)]);
+  for (const overwrite of channel.permission_overwrites || []) {
+    if (overwrite.type !== 1 || kept.has(String(overwrite.id))) continue;
+    if (String(overwrite.allow) !== String(GUEST_ALLOW)) continue;
+    await deleteOverwrite(token, project.channel_id, overwrite.id);
+    console.log(`Removed the stale guest permission of ${overwrite.id} from ${projectName}.`);
+  }
+}
+
+function notInServer(userId, projectName) {
+  return `${userId} is not in the server, so they have no channel permission yet. ` +
+    `After they join, run: node scripts/guest-access.js sync ${projectName}`;
 }
 
 async function putMemberRole(registry, userId, roleId, token, allow404 = false) {
@@ -230,16 +286,16 @@ async function tryDeleteMemberRole(registry, userId, roleId, token) {
 async function prepareGuestAccess(registry, target, userId, options = {}) {
   const token = rootToken();
   const [[projectName, project]] = resolveProjects(registry, target);
-  const roleId = await ensureGuestRole(registry, projectName, project, token);
+  const roleId = registryGuestMode(registry) === "roles" ? await ensureGuestRole(registry, projectName, project, token) : null;
   const guestUserIds = unique([...(project.guest_user_ids || []), userId]);
-  await syncDiscordPermissions(registry, project, roleId, token, guestUserIds, options);
-  await putMemberRole(registry, userId, roleId, token, Boolean(options.allowMissingMember));
-  return { projectName, project, roleId, token, guestUserIds };
+  const missing = await syncDiscordPermissions(registry, project, roleId, token, guestUserIds, options);
+  if (roleId !== null) await putMemberRole(registry, userId, roleId, token, Boolean(options.allowMissingMember));
+  return { projectName, project, roleId, token, guestUserIds, missing };
 }
 
 // Fails when the registry entry's mode changed since the command read it.
 function requireMode(projectName, entry, expected) {
-  const mode = guestMode(projectName, entry);
+  const mode = projectGuestMode(projectName, entry);
   if (mode !== expected) throw new Error(`${projectName} switched to guest_mode ${mode} while this command ran; run it again`);
 }
 
@@ -268,7 +324,7 @@ async function grantRegistryOnly(registry, projectName, project, userId) {
 
 async function grant(registry, target, userId, options = {}) {
   const [[projectName, project]] = resolveProjects(registry, target);
-  if (guestMode(projectName, project) === "registry-only") return grantRegistryOnly(registry, projectName, project, userId);
+  if (projectGuestMode(projectName, project) === "registry-only") return grantRegistryOnly(registry, projectName, project, userId);
   const result = await prepareGuestAccess(registry, target, userId, options);
   await updateGuestEntry(result.projectName, entry => {
     requireMode(result.projectName, entry, "managed");
@@ -301,7 +357,7 @@ async function createInvite(registry, project, userId, roleId, token) {
       max_uses: 1,
       temporary: false,
       unique: true,
-      role_ids: [roleId],
+      ...(roleId !== null ? { role_ids: [roleId] } : {}),
     })
   );
   form.append("target_users_file", new Blob([`${userId}\n`], { type: "text/csv" }), "target_users.csv");
@@ -320,7 +376,7 @@ async function createInvite(registry, project, userId, roleId, token) {
 
 async function invite(registry, target, userId) {
   const [[projectName, project]] = resolveProjects(registry, target);
-  if (guestMode(projectName, project) === "registry-only") {
+  if (projectGuestMode(projectName, project) === "registry-only") {
     throw new Error(`${projectName} uses registry-only guests: give ${userId} Discord access to the channel, then run grant`);
   }
   const result = await prepareGuestAccess(registry, target, userId, { allowMissingMember: true });
@@ -331,6 +387,8 @@ async function invite(registry, target, userId) {
   });
   console.log(`Granted ${userId} guest access to ${result.projectName}.`);
   console.log(`Invite: ${inviteResult.url}`);
+  // Without a role the invite carries no access of its own.
+  if (result.roleId === null && result.missing.includes(String(userId))) console.log(notInServer(userId, result.projectName));
 }
 
 async function deleteInvite(token, code) {
@@ -339,12 +397,16 @@ async function deleteInvite(token, code) {
 
 async function revoke(registry, target, userId) {
   const [[projectName, project]] = resolveProjects(registry, target);
-  guestMode(projectName, project);
+  const projectMode = projectGuestMode(projectName, project);
   const codes = project.guest_invites?.[userId] || [];
-  // In either mode, a guest role (in registry-only mode, one left from managed
-  // mode) is taken off the user, so they stop seeing the channel through it.
   const token = rootToken();
-  if (project.guest_role_id) {
+  // In member-overwrites mode (managed projects only — never delete a
+  // registry-only guest's own channel overwrite), remove their allow overwrite.
+  // Otherwise, in either mode, remove any guest role (including one left from
+  // managed mode) so they stop seeing the channel through it.
+  if (projectMode !== "registry-only" && registryGuestMode(registry) === "member-overwrites") {
+    await deleteOverwrite(token, project.channel_id, userId);
+  } else if (project.guest_role_id) {
     await tryDeleteMemberRole(registry, userId, project.guest_role_id, token);
   }
   for (const code of codes) {
@@ -357,12 +419,18 @@ async function revoke(registry, target, userId) {
 async function sync(registry, target) {
   const projects = resolveProjects(registry, target);
   const token = rootToken();
+  const memberMode = registryGuestMode(registry) === "member-overwrites";
   for (const [projectName, project] of projects) {
-    if (guestMode(projectName, project) === "registry-only") {
+    if (projectGuestMode(projectName, project) === "registry-only") {
       console.log(`Skipped ${projectName}: registry-only guests keep their own Discord permissions.`);
       continue;
     }
     if (!project.channel_id) continue;
+    if (memberMode) {
+      await syncMemberOverwrites(registry, projectName, project, token);
+      console.log(`Synced ${projectName}.`);
+      continue;
+    }
     if ((project.guest_user_ids || []).length > 0 && !project.guest_role_id) {
       const roleId = await ensureGuestRole(registry, projectName, project, token);
       await updateGuestEntry(projectName, entry => {
@@ -385,7 +453,7 @@ function list(registry, target) {
     const guests = project.guest_user_ids?.length ? project.guest_user_ids.join(", ") : "(none)";
     let mode;
     try {
-      mode = guestMode(projectName, project) === "registry-only" ? " (registry-only)" : "";
+      mode = projectGuestMode(projectName, project) === "registry-only" ? " (registry-only)" : "";
     } catch {
       mode = ` (invalid guest_mode ${JSON.stringify(project.guest_mode)})`;
     }
@@ -405,6 +473,11 @@ async function main() {
   }
 
   const registry = loadRegistry();
+  if (registryGuestMode(registry) === "none" && ["invite", "grant", "sync"].includes(action)) {
+    console.error(`Error: guest ${action} is off for this registry: guest_mode is "none" ` +
+      "(no guests where the bot would need server-wide Manage Roles). revoke and list still work.");
+    process.exit(1);
+  }
   try {
     resolveProjects(registry, target);
   } catch (error) {
@@ -415,7 +488,7 @@ async function main() {
   // A managed grant, invite or sync reads every project's mode (to keep
   // registry-only channels for their guests), so all are checked before any write.
   if (["invite", "grant", "sync"].includes(action)) {
-    for (const [projectName, project] of Object.entries(registry.projects || {})) guestMode(projectName, project);
+    for (const [projectName, project] of Object.entries(registry.projects || {})) projectGuestMode(projectName, project);
   }
   if (action === "invite") await invite(registry, target, userId);
   if (action === "grant") await grant(registry, target, userId);

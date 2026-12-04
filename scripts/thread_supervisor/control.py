@@ -1,4 +1,5 @@
-"""The private control socket, `<state>/control.sock` (0600), that serves `threads.sh`.
+"""The private control socket, `<state>/control.sock` (0600), that serves `threads.sh`;
+on Windows, the authenticated pipe of `ccdmlib.platform.control`.
 
 One JSON request line in, one JSON response line out:
 `{"op": "create", "project", "name", "flags": {...}, "first_message"}` gets
@@ -10,8 +11,10 @@ and queued thread sessions as `stopped/operator`, and answers
 answers `{"ok": true, "result": {"threads": [...]}}`, each with its provider
 and model, state, stop or close reason and idle seconds; `project` may be
 null for every project. `{"op": "stop_thread", "thread_id"}` stops one
-thread's session as `stopped/operator`, and `restart_thread` and
-`close_thread` run its `/restart` and `/close` as the owner, answering
+thread's session as `stopped/operator`. `{"op": "restart_thread", "thread_id",
+"flags"}` applies validated overrides and starts it, `park_thread` runs its
+`/park` as the owner, and `close_thread` runs its `/close` as the owner,
+answering
 `{"ok": true, "result": {"thread_id", "project", "name", ...}}`. The server thread
 hands each request to the worker loop as an internal `control` frame, so the
 store and the Router link are only ever used from that loop.
@@ -19,51 +22,24 @@ store and the Router link are only ever used from that loop.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import json
-import os
 from pathlib import Path
 import queue
-import socket
 import threading
 
-from . import boot, capacity, commands, creation, lifecycle, registry, store
+from ccdmlib.platform import control as channel
+
+from . import boot, capacity, commands, creation, lifecycle, registry, reminders, store, turns
+from .link import LinkError
 
 
 SOCKET_NAME = "control.sock"
+PIPE_NAME = "supervisor"
 REPLY_TIMEOUT_SECONDS = 60
-LINE_LIMIT = 65536
 
 
-def socket_path(state_dir: Path) -> Path:
-    return state_dir / SOCKET_NAME
-
-
-@contextmanager
-def _in_directory(path: Path):
-    """Unix socket paths are limited to about 100 bytes, so bind and connect by
-    the socket's name from inside the state dir."""
-    previous = os.getcwd()
-    os.chdir(path)
+def _send(connection, response: dict) -> None:
     try:
-        yield
-    finally:
-        os.chdir(previous)
-
-
-def _read_line(connection: socket.socket) -> str:
-    data = b""
-    while b"\n" not in data and len(data) < LINE_LIMIT:
-        chunk = connection.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    return data.split(b"\n", 1)[0].decode("utf-8")
-
-
-def _send(connection: socket.socket, response: dict) -> None:
-    try:
-        connection.sendall((json.dumps(response) + "\n").encode("utf-8"))
+        connection.write_frame(response)
     except OSError:
         pass
 
@@ -74,35 +50,27 @@ def _error(code: str, message: str) -> dict:
 
 class ControlServer:
     def __init__(self, state_dir: Path, post):
-        self.path = socket_path(state_dir)
-        # The worker lock is held, so any socket already here is stale.
-        self.path.unlink(missing_ok=True)
         self.post = post
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        umask = os.umask(0o177)
-        try:
-            with _in_directory(state_dir):
-                self.socket.bind(SOCKET_NAME)
-        finally:
-            os.umask(umask)
-        os.chmod(self.path, 0o600)
-        self.socket.listen(8)
+        self.listener = channel.Listener(state_dir, SOCKET_NAME, PIPE_NAME, REPLY_TIMEOUT_SECONDS)
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self) -> None:
         while True:
             try:
-                connection, _ = self.socket.accept()
+                connection = self.listener.accept()
             except OSError:
                 return
             threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
 
-    def _answer(self, connection: socket.socket) -> None:
+    def _answer(self, connection) -> None:
         with connection:
-            connection.settimeout(REPLY_TIMEOUT_SECONDS)
             try:
-                request = json.loads(_read_line(connection))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                connection.authenticate()
+            except OSError:
+                return
+            try:
+                request = connection.read_frame()
+            except (OSError, ValueError):
                 request = None
             if not isinstance(request, dict):
                 return _send(connection, _error("invalid", "the request is not a JSON object"))
@@ -115,8 +83,7 @@ class ControlServer:
             _send(connection, response)
 
     def close(self) -> None:
-        self.socket.close()
-        self.path.unlink(missing_ok=True)
+        self.listener.close()
 
 
 def stop_threads(context, project) -> dict:
@@ -178,6 +145,11 @@ def stop_thread(context, row) -> dict:
     running = row["state"] in ("booting", "live", "queued")
     if running:
         _operator_stop(context, row)
+    elif lifecycle.session_running(row["thread_id"]):
+        # A stopped thread whose processes survived an earlier stop: end them,
+        # so a retried stop frees the thread for its next boot.
+        lifecycle.stop_session(context, row)
+        running = True
     return _summary(context, row["thread_id"], stopped=running)
 
 
@@ -192,7 +164,62 @@ def _as_owner(command: str):
     return run
 
 
-THREAD_OPS = {"stop_thread": stop_thread, "restart_thread": _as_owner("restart"), "close_thread": _as_owner("close")}
+def restart_thread(context, row, flags: dict | None) -> dict:
+    """Restart through the normal path, optionally applying overrides first.
+
+    A provider or account override starts a fresh provider conversation, as
+    the same change does through `/config`; model and effort alone keep the
+    current conversation and restart with `--resume`.
+    """
+    if flags is not None and not isinstance(flags, dict):
+        return _error("invalid", "flags must be an object")
+    flags = flags or {}
+    if set(flags) - set(creation.FLAGS):
+        return _error("invalid", f"unknown flag {sorted(set(flags) - set(creation.FLAGS))[0]}")
+    changes = {field: flags[field] for field in creation.FLAGS if flags.get(field) is not None}
+    if flags and not changes:
+        return _error("invalid", "at least one setting is required")
+    if not changes:
+        return _as_owner("restart")(context, row)
+
+    current = registry.load(context.project_root)
+    merged = {field: row[field] for field in creation.FLAGS}
+    merged.update(changes)
+    try:
+        creation.validate(current, row["project"], row["name"], merged)
+    except creation.Invalid as error:
+        return _error("invalid", str(error))
+
+    fresh = "provider" in changes or "account" in changes
+    if row["state"] in ("booting", "live"):
+        lifecycle.stop_session(context, row)
+    updates = {**changes, "pending_config": None}
+    if fresh:
+        updates["provider_conversation_id"] = None
+    store.update(context.db, row["thread_id"], **updates)
+    if fresh:
+        reminders.emit(context, "conversation_reset", row)
+        turns.reset(context, row["thread_id"])
+    listed = " · ".join(f"{field} {value}" for field, value in changes.items())
+    message = (f"Settings saved: {listed}. Starting a fresh conversation in this thread."
+               if fresh else f"Settings saved: {listed}. Restarting this thread's session.")
+    try:
+        context.link.call("thread_notice", {"channel_id": row["thread_id"], "text": message})
+    except LinkError:
+        pass
+    boot.start(context, store.thread(context.db, row["thread_id"]), None, starter="")
+    return _summary(context, row["thread_id"], restarting=True)
+
+
+def park_thread(context, row) -> dict:
+    """Run `/park` as the owner, refusing closed threads so CLI park never
+    unarchives a closed thread or resurrects a deregistered/moved one."""
+    if row["state"] == "closed":
+        return _error("invalid", f"thread '{row['name']}' is closed ({row['close_reason'] or 'closed'})")
+    return _as_owner("park")(context, row)
+
+
+THREAD_OPS = {"stop_thread": stop_thread, "park_thread": park_thread, "close_thread": _as_owner("close")}
 
 
 def handle(context, request: dict) -> dict:
@@ -201,6 +228,12 @@ def handle(context, request: dict) -> dict:
         return stop_threads(context, request.get("project"))
     if op == "list":
         return list_threads(context, request.get("project"))
+    if op == "restart_thread":
+        thread_id = request.get("thread_id")
+        row = store.thread(context.db, thread_id) if isinstance(thread_id, str) else None
+        if not row:
+            return _error("invalid", f"no bound thread {thread_id!r}")
+        return restart_thread(context, row, request.get("flags") or {})
     if op in THREAD_OPS:
         thread_id = request.get("thread_id")
         row = store.thread(context.db, thread_id) if isinstance(thread_id, str) else None
@@ -222,11 +255,12 @@ def handle(context, request: dict) -> dict:
 
 def on_control(context, frame: dict) -> None:
     """The worker loop's side: answer one control request, always. A
-    `stop_thread` that arrives while the thread's launcher still runs waits
-    for it to exit, as an in-thread command does, so the stop finds the
-    session's tmux."""
+    `stop_thread`, `restart_thread`, `park_thread`, or `close_thread` that
+    arrives while the thread's launcher still runs waits for it to exit, as an
+    in-thread command does, so the action never races the launch."""
     request = frame.get("request") or {}
-    thread_id = request.get("thread_id") if request.get("op") == "stop_thread" else None
+    thread_id = (request.get("thread_id")
+                 if request.get("op") in ("stop_thread", "restart_thread", "park_thread", "close_thread") else None)
     launching = context.boots.get(thread_id) if isinstance(thread_id, str) else None
     if launching and not launching.launched:
         launching.deferred_stops.append(frame)
@@ -240,13 +274,10 @@ def on_control(context, frame: dict) -> None:
 
 def request(state_dir: Path, payload: dict) -> dict:
     """The client's side: one request to a running worker. Raises OSError when
-    no worker serves the socket, ValueError on a malformed answer."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(REPLY_TIMEOUT_SECONDS + 5)
-        with _in_directory(state_dir):
-            client.connect(SOCKET_NAME)
-        client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        response = json.loads(_read_line(client))
+    no worker serves the channel, ValueError on a malformed answer."""
+    with channel.Client(state_dir, SOCKET_NAME, PIPE_NAME, REPLY_TIMEOUT_SECONDS + 5) as client:
+        client.write_frame(payload)
+        response = client.read_frame()
     if not isinstance(response, dict):
         raise ValueError("the thread supervisor's answer is not a JSON object")
     return response
