@@ -8,7 +8,7 @@ import shutil
 from uuid import uuid4
 
 from ccdmlib.cli._launch import transcript_paths
-from ccdmlib.platform import private_fs
+from ccdmlib.platform import atomic, private_fs
 
 
 class HistoryMigrationError(RuntimeError):
@@ -27,43 +27,52 @@ def migrate_claude_history(
     """Copy ``session_id`` into ``target_home`` and keep any replaced file.
 
     The source transcript is never changed. The copy is published atomically,
-    and a transcript already at the target is moved into a private backup
+    and a transcript already at the target is copied into a private backup
     directory before the new copy replaces it.
     """
+    if not thread_id or "/" in thread_id or "\\" in thread_id or thread_id in (".", ".."):
+        raise HistoryMigrationError(f"Invalid thread id for backup path: {thread_id!r}")
+
     source_candidates = [Path(path) for path in transcript_paths(str(source_home), project_path, session_id)]
-    source = next((path for path in source_candidates if path.is_file()), None)
-    if source is None:
+    source_index, source = next(
+        ((index, path) for index, path in enumerate(source_candidates) if path.is_file()),
+        (None, None),
+    )
+    if source is None or source_index is None:
         raise HistoryMigrationError(
             f"The Claude transcript for conversation {session_id} is missing from {source_home} "
             f"(looked for {source_candidates[0]})"
         )
 
-    target = Path(transcript_paths(str(target_home), project_path, session_id)[0])
-    if os.path.realpath(source) == os.path.realpath(target):
+    target_candidates = [Path(path) for path in transcript_paths(str(target_home), project_path, session_id)]
+    target = target_candidates[source_index]
+    if os.path.normcase(os.path.realpath(source)) == os.path.normcase(os.path.realpath(target)):
         return {"source": str(source), "target": str(target), "backup": None}
 
+    temporary: Path | None = None
+    backup: Path | None = None
     try:
         private_fs.ensure_private_dir(target.parent)
         temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         shutil.copy2(source, temporary)
         os.chmod(temporary, 0o600)
 
-        backup = None
         if target.exists():
+            if not target.is_file():
+                raise HistoryMigrationError(f"Destination transcript path is not a regular file: {target}")
             backup_dir = state_dir / "account-switch-backups" / thread_id / uuid4().hex
             private_fs.ensure_private_dir(backup_dir)
             backup = backup_dir / target.name
-            os.replace(target, backup)
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o600)
 
-        try:
-            os.replace(temporary, target)
-        except OSError:
-            if backup is not None and backup.exists():
-                os.replace(backup, target)
-            raise
+        atomic.replace_with_retry(temporary, target)
+        temporary = None
         return {"source": str(source), "target": str(target), "backup": str(backup) if backup else None}
     except OSError as error:
-        temporary = locals().get("temporary")
-        if isinstance(temporary, Path):
-            temporary.unlink(missing_ok=True)
+        if backup is not None:
+            backup.unlink(missing_ok=True)
         raise HistoryMigrationError(f"Could not copy the Claude transcript: {error}") from error
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

@@ -27,7 +27,7 @@ const PREFIX = WIN ? "ccdm threads" : "threads.sh";
 const USAGE = `usage: ${COMMAND} create <project> <name> [--provider claude|codex|gemini] [--account <alias>] ` +
   `[--model <model>] [--effort <effort>] ${WIN ? "[--message-stdin|--message-file <path>]" : "[message…]"}\n` +
   `       ${COMMAND} list [<project>]\n` +
-  `       ${COMMAND} stop|close [<project>] <name|link|id>\n` +
+  `       ${COMMAND} stop|park|close [<project>] <name|link|id>\n` +
   `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort] [--keep-history]\n`;
 const THREAD_ID = "1700000000000610001";
 const THREAD_TMUX = `demo_claude-t-${THREAD_ID}`;
@@ -351,6 +351,47 @@ test("threads.sh restart can switch a Claude account with its history and resume
     /Settings saved: account work\. Copying this conversation to the new account and resuming it here\./);
 });
 
+test("threads.sh restart --keep-history restores a live session on copy failure and leaves a stopped thread stopped", async () => {
+  const workspace = operationsWorkspace();
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.claude_accounts = { work: "~/.claude-work" };
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  fs.mkdirSync(path.join(workspace.homeDir, ".claude-work"), { recursive: true });
+  await supervised(workspace);
+  await liveThread(workspace, THREAD_ID, "fix-login");
+
+  const { provider_conversation_id: conversationId, provider_home: originalHome } = await threadRow(workspace, THREAD_ID);
+  const source = writeClaudeTranscriptIn(workspace, ".claude", conversationId, "{\"source\":\"keep\"}\n");
+  // Block the destination transcript path with a directory so migration fails while source stays valid.
+  const blockedTarget = path.join(
+    workspace.homeDir, ".claude-work", "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"),
+    `${conversationId}.jsonl`,
+  );
+  fs.mkdirSync(blockedTarget, { recursive: true });
+
+  const failedLive = await threadsCli(workspace, "restart", "demo", THREAD_ID, "--account", "work", "--keep-history");
+  assert.equal(failedLive.exitCode, 1, failedLive.stderr || failedLive.stdout);
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the restored original launch", 15000);
+  const restored = await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.deepEqual([restored.account, restored.provider_home, restored.provider_conversation_id],
+    [null, originalHome, conversationId]);
+  assert.equal(fs.readFileSync(source, "utf8"), "{\"source\":\"keep\"}\n");
+
+  // Stopping the thread and attempting a failing migration must leave it stopped without launching again.
+  const stopped = await threadsCli(workspace, "stop", "demo", THREAD_ID);
+  assert.equal(stopped.exitCode, 0, stopped.stderr || stopped.stdout);
+  await threadRow(workspace, THREAD_ID, current => current.state === "stopped");
+  fs.unlinkSync(source);
+
+  const failedStopped = await threadsCli(workspace, "restart", "demo", THREAD_ID, "--account", "work", "--keep-history");
+  assert.equal(failedStopped.exitCode, 1, failedStopped.stderr || failedStopped.stdout);
+  const stillStopped = await threadRow(workspace, THREAD_ID);
+  assert.equal(stillStopped.state, "stopped");
+  assert.equal(stillStopped.account, null);
+  assert.equal(launches(workspace, THREAD_ID).length, 2);
+});
+
 test("threads.sh restart with only model and effort keeps the conversation and resumes it", async () => {
   const workspace = operationsWorkspace();
   await supervised(workspace);
@@ -376,8 +417,11 @@ test("threads.sh refuses bad restart flags, and flags on stop or close, without 
   await liveThread(workspace, THREAD_ID, "fix-login");
   for (const args of [["restart", "fix-login", "--colour", "red"], ["restart", "fix-login", "--model"],
     ["stop", "fix-login", "--model", "x"], ["close", "demo", "fix-login", "--effort", "high"],
+    ["stop", "fix-login", "--keep-history"], ["park", "fix-login", "--keep-history"],
     ["restart", "fix-login", "--account", "nobody"],
-    ["restart", "fix-login", "--keep-history"]]) {
+    ["restart", "fix-login", "--keep-history"],
+    ["restart", "fix-login", "--account", "nobody", "--keep-history", "--keep-history"],
+    ["restart", "fix-login", "--account", "nobody", "--model", "claude-next", "--keep-history"]]) {
     const refused = await threadsCli(workspace, ...args);
     assert.notEqual(refused.exitCode, 0, `${args.join(" ")}: ${refused.stdout}`);
   }
@@ -414,14 +458,88 @@ test("threads.sh close by name and by link archives the thread, stops its sessio
   assert.equal((await threadRow(workspace, THREAD_ID)).close_reason, "close-command");
 });
 
+test("threads.sh park by name stops the session without archiving and resumes on the next message", async () => {
+  const workspace = operationsWorkspace();
+  await supervised(workspace);
+  const pid = await liveThread(workspace, THREAD_ID, "fix-login");
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  writeClaudeTranscript(workspace, conversationId);
+
+  const parked = await threadsCli(workspace, "park", "fix-login");
+  assert.equal(parked.exitCode, 0, parked.stderr || parked.stdout);
+  assert.equal(parked.stdout.trim(), `Parked thread 'fix-login' (${THREAD_ID}) in 'demo'`);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "stopped");
+  assert.deepEqual([row.state, row.stop_reason, row.close_reason, row.provider_conversation_id],
+    ["stopped", "operator", null, conversationId]);
+  await waitFor(() => !alive(pid) && tmuxSessions(workspace)[THREAD_TMUX] === undefined, () => "the parked session to end", 15000);
+  assert.deepEqual((discord(workspace).threadPatches ?? []).filter(patch => "archived" in patch.body), []);
+  assert.deepEqual(notices(workspace, THREAD_ID), [{
+    authorization: ROOT_AUTH,
+    content: "Parked this thread; send a message here to resume.",
+  }]);
+
+  // Refuses flags on park.
+  const badFlag = await threadsCli(workspace, "park", "fix-login", "--effort", "high");
+  assert.equal(badFlag.exitCode, 2, badFlag.stdout);
+
+  // Next owner message resumes the same conversation.
+  injectDiscordMessage(workspace, { id: "after-cli-park", channelId: THREAD_ID, content: "back to it", author: OWNER });
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the resumed launch", 15000);
+  await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.equal(resumeArg(launches(workspace, THREAD_ID)[1]), conversationId);
+
+  // Closing the thread and then running `threads.sh park` refuses with exit 2 without unarchiving.
+  const closed = await threadsCli(workspace, "close", "fix-login");
+  assert.equal(closed.exitCode, 0, closed.stderr || closed.stdout);
+  await threadRow(workspace, THREAD_ID, current => current.state === "closed");
+  const patchesBefore = (discord(workspace).threadPatches ?? []).length;
+  const noticesBefore = notices(workspace, THREAD_ID).length;
+  const parkClosed = await threadsCli(workspace, "park", "fix-login");
+  assert.equal(parkClosed.exitCode, 2, parkClosed.stdout);
+  assert.match(parkClosed.stderr, /closed/i);
+  const stillClosed = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([stillClosed.state, stillClosed.close_reason], ["closed", "close-command"]);
+  assert.equal((discord(workspace).threadPatches ?? []).length, patchesBefore);
+  assert.equal(notices(workspace, THREAD_ID).length, noticesBefore);
+});
+
+test("a threads.sh park during a boot waits for launch exit, is not overwritten by an in-thread command, and removes 👀", async () => {
+  const workspace = operationsWorkspace();
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+  await startThreadSupervisor(workspace, { env: { CCDM_THREAD_BOOT_TIMEOUT_S: "4" } });
+  updateState(workspace.stateDir, state => {
+    state.fixtures.tmux.devChannelPrompt = "never";
+  });
+  await boundThread(workspace, THREAD_ID, "fix-login");
+  injectDiscordMessage(workspace, { id: "boot-park-msg", channelId: THREAD_ID, content: "please fix the parser",
+    author: OWNER });
+  await threadRow(workspace, THREAD_ID, row => row.state === "booting");
+  const eyes = encodeURIComponent("👀");
+  await waitFor(() => (discord(workspace).reactions ?? []).some(reaction =>
+    reaction.messageId === "boot-park-msg" && reaction.emoji === eyes), () => "the boot 👀", 15000);
+
+  const parking = threadsCommand(workspace, ["park", THREAD_ID], { timeoutMs: 90000 });
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  // An in-thread command arriving while the operator park waits must not drop the park.
+  injectDiscordMessage(workspace, { id: "competing-restart", channelId: THREAD_ID, content: "/restart", author: OWNER });
+
+  const parked = await parking;
+  assert.equal(parked.exitCode, 0, parked.stderr || parked.stdout);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "stopped" && current.stop_reason === "operator");
+  assert.deepEqual([row.state, row.stop_reason, row.close_reason], ["stopped", "operator", null]);
+  assert.ok(notices(workspace, THREAD_ID).some(notice => notice.content === "Parked this thread; send a message here to resume."));
+  await waitFor(() => (discord(workspace).reactionDeletes ?? []).some(reaction =>
+    reaction.messageId === "boot-park-msg" && reaction.emoji === eyes), () => "the 👀 removal", 15000);
+});
+
 test("every threads.sh subcommand fails clearly when the supervisor is down", async () => {
   const workspace = operationsWorkspace();
   const supervisor = await supervised(workspace);
   await boundThread(workspace, THREAD_ID, "fix-login");
   await assertSupervisorStops(supervisor);
 
-  for (const args of [["list"], ["list", "demo"], ["stop", "fix-login"], ["restart", link(THREAD_ID)],
-    ["close", "demo", THREAD_ID], ["create", "demo", "x"]]) {
+  for (const args of [["list"], ["list", "demo"], ["stop", "fix-login"], ["park", "fix-login"],
+    ["restart", link(THREAD_ID)], ["close", "demo", THREAD_ID], ["create", "demo", "x"]]) {
     const result = await threadsCli(workspace, ...args);
     assert.equal(result.exitCode, 1, `${args.join(" ")}: ${result.stdout}`);
     assert.match(result.stderr, /thread supervisor is not reachable/, args.join(" "));
@@ -467,7 +585,8 @@ test("bad usage exits 2 with the usage text, and every message names threads.sh 
   printed.push(help);
   assert.deepEqual([help.exitCode, help.stdout, help.stderr], [0, USAGE, ""]);
   // The same after a verb: `--help` is not taken for a thread, a project or a name, and nothing is asked.
-  for (const args of [["create", "--help"], ["list", "--help"], ["stop", "--help"], ["restart", "-h"], ["close", "--help"]]) {
+  for (const args of [["create", "--help"], ["list", "--help"], ["stop", "--help"], ["park", "--help"],
+    ["restart", "-h"], ["close", "--help"]]) {
     const verbHelp = await threadsCli(workspace, ...args);
     printed.push(verbHelp);
     assert.deepEqual([verbHelp.exitCode, verbHelp.stdout, verbHelp.stderr], [0, USAGE, ""], args.join(" "));
@@ -597,21 +716,21 @@ test("guest-access.js given a thread id or link grants and revokes the parent pr
   const guestAccess = (...args) => runNodeEntrypoint(workspace, "scripts/guest-access.js", { args,
     env: supervisorEnv(workspace) });
 
-  const granted = await guestAccess("grant", THREAD_ID, "new-guest-id");
+  const granted = await guestAccess("grant", THREAD_ID, "555555555555555555");
   assert.equal(granted.exitCode, 0, granted.stderr || granted.stdout);
-  assert.match(granted.stdout, /Granted new-guest-id guest access to demo\./);
-  assert.deepEqual(guests(workspace, "demo"), ["new-guest-id"]);
+  assert.match(granted.stdout, /Granted 555555555555555555 guest access to demo\./);
+  assert.deepEqual(guests(workspace, "demo"), ["555555555555555555"]);
   assert.equal(guests(workspace, "beta"), undefined);
   const overwritten = new Set((discord(workspace).permissionOverwrites ?? []).map(({ channelId }) => channelId));
   assert.ok(overwritten.has("demo-channel"), [...overwritten].join(", "));
   assert.ok(!overwritten.has(THREAD_ID), [...overwritten].join(", "));
 
-  const revoked = await guestAccess("revoke", link(THREAD_ID), "new-guest-id");
+  const revoked = await guestAccess("revoke", link(THREAD_ID), "555555555555555555");
   assert.equal(revoked.exitCode, 0, revoked.stderr || revoked.stdout);
-  assert.match(revoked.stdout, /Revoked new-guest-id guest access from demo\./);
+  assert.match(revoked.stdout, /Revoked 555555555555555555 guest access from demo\./);
   assert.deepEqual(guests(workspace, "demo"), []);
 
-  const refused = await guestAccess("grant", "no-such-thread", "new-guest-id");
+  const refused = await guestAccess("grant", "no-such-thread", "555555555555555555");
   assert.equal(refused.exitCode, 2, refused.stdout);
   assert.match(refused.stderr, /conversation-resolver: .+/);
 });

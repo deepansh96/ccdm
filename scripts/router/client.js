@@ -44,7 +44,7 @@
 const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const net = require("node:net");
-const { requestTimeoutMs } = require("./deadlines.js");
+const { envMs, requestTimeoutMs } = require("./deadlines.js");
 const { readIpcSecret, verifyServerProof } = require("../platform/ipc.js");
 const { routerEndpoint, stateDir } = require("./paths.js");
 
@@ -59,12 +59,8 @@ function routerError(code, message = code) {
 
 // Backoff bounds, overridable by environment so tests can shorten them.
 function reconnectBackoff(env = process.env) {
-  const bound = (value, fallback) => {
-    const number = Number(value);
-    return value !== undefined && value !== "" && Number.isFinite(number) && number > 0 ? number : fallback;
-  };
-  const minMs = bound(env.CCDM_ROUTER_RECONNECT_MIN_MS, DEFAULT_RECONNECT_BACKOFF.minMs);
-  return { minMs, maxMs: Math.max(minMs, bound(env.CCDM_ROUTER_RECONNECT_MAX_MS, DEFAULT_RECONNECT_BACKOFF.maxMs)) };
+  const minMs = envMs("CCDM_ROUTER_RECONNECT_MIN_MS", DEFAULT_RECONNECT_BACKOFF.minMs, { env });
+  return { minMs, maxMs: Math.max(minMs, envMs("CCDM_ROUTER_RECONNECT_MAX_MS", DEFAULT_RECONNECT_BACKOFF.maxMs, { env })) };
 }
 
 // `endpoint` is a resolver returning `{ path, secret }`, or a fixed path. On

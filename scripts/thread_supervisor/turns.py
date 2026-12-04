@@ -44,7 +44,7 @@ from .link import LinkError
 DEFAULT_TICK_SECONDS = 2
 DEFAULT_SETTLE_SECONDS = 5
 # Thread commands are the supervisor's or the session's, never an input.
-COMMAND = re.compile(r"^/(?:close|config|model|restart|clear|compact|pause|unpause)(?:\s|$)")
+COMMAND = re.compile(r"^/(?:close|park|config|model|restart|clear|compact|pause|unpause)(?:\s|$)")
 WAITING, DONE, FAILED = store.WAITING, store.DONE, store.FAILED
 # A reaction never holds the worker long.
 REACT_TIMEOUT_SECONDS = 5

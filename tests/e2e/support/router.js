@@ -12,9 +12,17 @@ import { seedRegistry, updateState } from "./state.js";
 import { registerTeardownCallback } from "./teardown.js";
 
 const WIN32 = process.platform === "win32";
+const { nextPeerToken, registerBotUserInState, resolveBotUser } = createRequire(import.meta.url)("./fake-discord-bots.cjs");
 
 export const OWNER_ID = "owner-id";
 export const ROOT_TOKEN = "root-bot-token";
+
+function readRootToken(workspace) {
+  const envFile = path.join(workspace.homeDir, ".claude/channels/discord/.env");
+  if (!fs.existsSync(envFile)) return null;
+  const match = /^DISCORD_BOT_TOKEN=(.+)$/m.exec(fs.readFileSync(envFile, "utf8"));
+  return match ? match[1].trim() : null;
+}
 
 // A router-transport Claude project, a router-transport Codex project, and an
 // unmigrated Claude project that still names its former pool bot. Neither
@@ -34,18 +42,53 @@ export function routerRegistry(overrides = {}) {
 }
 
 // Root's Discord state holds the only bot token, which the Router reads.
-export function writeRootToken(workspace) {
+export function writeRootToken(workspace, token = ROOT_TOKEN) {
   const rootStateDir = path.join(workspace.homeDir, ".claude/channels/discord");
   fs.mkdirSync(rootStateDir, { recursive: true, mode: 0o700 });
   const envFile = path.join(rootStateDir, ".env");
-  if (!fs.existsSync(envFile)) fs.writeFileSync(envFile, `DISCORD_BOT_TOKEN=${ROOT_TOKEN}\n`, { mode: 0o600 });
+  if (!fs.existsSync(envFile)) fs.writeFileSync(envFile, `DISCORD_BOT_TOKEN=${token}\n`, { mode: 0o600 });
 }
 
-export function createRouterWorkspace(registry = routerRegistry()) {
-  const workspace = createBridgeWorkspace();
-  writeRootToken(workspace);
+export function registerBotUser(workspace, token, botUser) {
+  const discordStateDir = workspace.discordStateDir ?? workspace.stateDir;
+  let registered;
+  updateState(discordStateDir, (state) => {
+    registered = registerBotUserInState(state, token, botUser);
+  });
+  return registered;
+}
+
+export function createRouterWorkspace(registry = routerRegistry(), options = {}) {
+  const workspace = createBridgeWorkspace(options);
+  const token = options.token ?? ROOT_TOKEN;
+  writeRootToken(workspace, token);
+  if (options.botUser) registerBotUser(workspace, token, options.botUser);
   seedRegistry(workspace, registry);
   return workspace;
+}
+
+// Creates a second isolated Test Workspace (own repo, registry, home, bot token,
+// and Router state) that shares `baseWorkspace`'s Contract-Checking Fake Discord
+// as a distinct bot user. Each Router starts and stops on its own through
+// `startRouter(workspace)` and `running.stop()`.
+export function createPeerWorkspace(baseWorkspace, registry = routerRegistry(), options = {}) {
+  const discordStateDir = baseWorkspace.discordStateDir ?? baseWorkspace.stateDir;
+  const workspace = createBridgeWorkspace({ ...options, discordStateDir });
+  let token = options.token;
+  let botUser;
+  updateState(discordStateDir, (state) => {
+    // Ensure the base workspace's token claims its identity first, even if the
+    // peer Router starts before the base Router.
+    const baseToken = readRootToken(baseWorkspace);
+    if (baseToken) resolveBotUser(state, baseToken);
+    token ||= nextPeerToken(state);
+    botUser = options.botUser
+      ? registerBotUserInState(state, token, options.botUser)
+      : resolveBotUser(state, token);
+  });
+  writeRootToken(workspace, token);
+  seedRegistry(workspace, registry);
+  return Object.freeze({ ...workspace, botToken: token, botUser: Object.freeze(botUser) });
 }
 
 const ipc = () => createRequire(import.meta.url)("../../../scripts/platform/ipc.js");
@@ -114,7 +157,7 @@ export function agentMinuteMs(ms) {
 }
 
 // `env` adds to the Router's environment (rate-limit bounds).
-export async function startRouter(workspace, { env: extraEnv = {} } = {}) {
+export async function startRouter(workspace, { env: extraEnv = {}, waitForReady = true } = {}) {
   const env = routerEnv(workspace, extraEnv);
   const command = [process.execPath, path.join(workspace.repoDir, "scripts/router.js"), "serve"];
   const child = spawn(command[0], command.slice(1), {
@@ -125,8 +168,19 @@ export async function startRouter(workspace, { env: extraEnv = {} } = {}) {
     windowsHide: true,
   });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, detached: true, env }, workspace);
-  registerTeardownCallback(() => running.stop());
-  await running.waitForOutput(/router ready/);
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
+  if (waitForReady) {
+    await running.waitForOutput(/router ready/);
+  } else {
+    await waitFor(
+      async () => {
+        const res = await runRouterCli(workspace, ["status", "--json"]);
+        return res.exitCode === 0 ? res : null;
+      },
+      () => `router socket listening:\n${running.stdout}\n${running.stderr}`,
+      10000,
+    );
+  }
   return running;
 }
 
@@ -210,7 +264,7 @@ export function writeRootKey(workspace, key) {
 
 // The Gateway's view of thread channels: `{ id: { type, parentId, parentType? } }`.
 export function seedThreads(workspace, threads) {
-  updateState(workspace.stateDir, (state) => {
+  updateState(workspace.discordStateDir ?? workspace.stateDir, (state) => {
     state.fixtures.discord.threads ||= {};
     for (const [id, thread] of Object.entries(threads)) state.fixtures.discord.threads[id] = { id, ...thread };
   });
@@ -298,7 +352,7 @@ export async function startRouterWithConsole(workspace, { env: extraEnv = {} } =
   const command = [process.execPath, path.join(workspace.repoDir, "scripts/router.js"), "serve"];
   const child = spawnWithCtrlBreak(command[0], command.slice(1), { cwd: workspace.repoDir, env, stdio: ["pipe", "pipe", "pipe"] });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, env }, workspace);
-  registerTeardownCallback(() => running.stop());
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   await running.waitForOutput(/router ready/);
   return running;
 }
@@ -381,7 +435,7 @@ export async function startBridge(workspace, options = {}) {
     });
   const running = collectProcess(child, { command, cwd: workspace.repoDir, detached: true, env }, workspace);
   if (WIN32 && !options.ctrlBreak) stopByClosingStdin(running);
-  registerTeardownCallback(() => running.stop());
+  registerTeardownCallback(() => running.stop(), () => running.stopSync());
   running.router = router;
   return running;
 }

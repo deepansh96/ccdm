@@ -555,6 +555,71 @@ test("an owner /close posts the notice, archives the thread, stops its session a
   assert.equal(commandNotified(workspace, "/close"), false);
 });
 
+test("an owner /park stops the session without archiving, keeps it unarchived on auto-archive, resumes the same conversation, and refuses guests", async () => {
+  const workspace = commandWorkspace();
+  const before = await threeSessions(workspace);
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  writeClaudeTranscript(workspace, conversationId);
+
+  // Guest /park is refused and leaves the session running.
+  threadMessage(workspace, THREAD_ID, "guest-park", "/park", GUEST);
+  await waitFor(() => notices(workspace, THREAD_ID).length === 1, () => "the guest's /park refusal", 15000);
+  const [refusal] = notices(workspace, THREAD_ID);
+  assert.equal(refusal.authorization, ROOT_AUTH);
+  assert.match(refusal.content, /owner/i);
+  await settle(500);
+  assert.equal((await threadRow(workspace, THREAD_ID)).state, "live");
+  assert.ok(tmuxSessions(workspace)[THREAD_TMUX], "the guest's /park left the session running");
+
+  // Owner /park stops the session, preserves the conversation id, and does not archive.
+  threadMessage(workspace, THREAD_ID, "owner-park", "/park");
+  const parked = await threadRow(workspace, THREAD_ID, current => current.state === "stopped" && current.stop_reason === "operator");
+  assert.deepEqual([parked.state, parked.stop_reason, parked.close_reason, parked.provider_conversation_id],
+    ["stopped", "operator", null, conversationId]);
+  await waitFor(() => notices(workspace, THREAD_ID).length === 2, () => "the /park notice", 15000);
+  assert.deepEqual(notices(workspace, THREAD_ID)[1], {
+    authorization: ROOT_AUTH,
+    content: "Parked this thread; send a message here to resume.",
+  });
+  await waitFor(() => tmuxSessions(workspace)[THREAD_TMUX] === undefined, () => "the parked thread's tmux to stop", 15000);
+  assert.deepEqual((discord(workspace).threadPatches ?? []).filter(patch => "archived" in patch.body), []);
+  assertUntouched(workspace, before);
+  assert.equal(commandNotified(workspace, "/park"), false);
+
+  // Discord auto-archiving the parked thread is reverted: it stays unarchived until /close.
+  const threadMeta = userThread(THREAD_ID);
+  updateState(workspace.stateDir, state => {
+    (state.fixtures.discord.injectedThreads ||= []).push({
+      ...threadMeta, archived: true, event: "update", previous: { ...threadMeta, archived: false },
+    });
+  });
+  await waitFor(() => (discord(workspace).threadPatches ?? []).some(patch =>
+    patch.threadId === THREAD_ID && patch.body.archived === false), () => "the parked thread's unarchive", 15000);
+  assert.deepEqual([(await threadRow(workspace, THREAD_ID)).state, (await threadRow(workspace, THREAD_ID)).stop_reason],
+    ["stopped", "operator"]);
+
+  // Next owner message resumes the exact same conversation via --resume.
+  threadMessage(workspace, THREAD_ID, "resume-after-park", "picking this back up");
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the resumed launch", 15000);
+  await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.equal(resumeArg(launches(workspace, THREAD_ID)[1]), conversationId);
+  assert.equal((await threadRow(workspace, THREAD_ID)).provider_conversation_id, conversationId);
+
+  // /close still archives and closes the thread afterwards.
+  threadMessage(workspace, THREAD_ID, "close-after-park", "/close");
+  const closed = await threadRow(workspace, THREAD_ID, current => current.state === "closed");
+  assert.equal(closed.close_reason, "close-command");
+  assert.ok((discord(workspace).threadPatches ?? []).some(patch =>
+    patch.threadId === THREAD_ID && patch.body.archived === true));
+
+  // Owner /park on an already-closed thread keeps it closed (does not reopen to guests).
+  threadMessage(workspace, THREAD_ID, "park-on-closed", "/park");
+  await waitFor(() => notices(workspace, THREAD_ID).some(notice => /already|closed/i.test(notice.content)),
+    () => "the closed refusal notice", 15000);
+  const stillClosed = await threadRow(workspace, THREAD_ID);
+  assert.deepEqual([stillClosed.state, stillClosed.close_reason], ["closed", "close-command"]);
+});
+
 test("/compact, /pause and /unpause reach only that thread's Claude session and pane", async () => {
   const workspace = commandWorkspace();
   const before = await threeSessions(workspace);

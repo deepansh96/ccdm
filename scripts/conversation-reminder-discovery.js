@@ -10,12 +10,25 @@ const { isAgentMessageRecord } = require("./router/agent-messages/record-format.
 const COMMAND_OUTPUTS = new Set([
   "Bridge paused. New messages will be queued.",
   "Bridge unpaused.",
+  "Auto-compaction complete.",
+  "**Error:** Auto-compaction failed.",
+  "Compaction started.",
+  "Compaction complete.",
+  "**Error:** Compaction failed.",
   "Compaction queued.",
+  "Compaction is already running.",
   "Conversation cleared — fresh thread started.",
   "Restarting session — fresh thread coming up.",
   "Restarting root session — fresh thread coming up.",
 ]);
+const COMMAND_OUTPUT_PATTERNS = [
+  /^\*\*Error:\*\* Failed to (clear|restart|compact|send message to Codex)\b/,
+  /^Auto-compaction started \([^)\r\n]+\)\.$/,
+  /^Compaction skipped: [^\r\n]+$/,
+];
 const MANAGEMENT_COMMANDS = new Set(["/compact", "/clear", "/pause", "/unpause", "/restart"]);
+const THREAD_PARK_COMMAND = /^\/park(?:\s|$)/;
+const THREAD_PARK_NOTICE = "Parked this thread; send a message here to resume.";
 const USER_MESSAGE_TYPES = new Set([0, 19]);
 
 function mentions(content, id) {
@@ -27,7 +40,7 @@ function agentReply(message, found) {
   return Boolean(found.webhook_id) && String(message.webhook_id ?? "") === String(found.webhook_id);
 }
 
-function classify(message, found, rootUserId, isClose) {
+function classify(message, found, rootUserId, isClose, isThread = false) {
   const author = String(message.author?.id || "");
   const rawContent = String(message.content || "");
   const content = rawContent.trim();
@@ -35,14 +48,17 @@ function classify(message, found, rootUserId, isClose) {
   if (message.type !== undefined && !USER_MESSAGE_TYPES.has(message.type)) {
     kind = "other";
   } else if (author === found.owner_id) {
-    if (isClose(content, found.bot_app_id, rootUserId)) kind = "owner-close";
+    if (isClose(content, found.bot_app_id, rootUserId)
+      || (isThread && !mentions(content, rootUserId) && THREAD_PARK_COMMAND.test(content))) kind = "owner-close";
     else if (MANAGEMENT_COMMANDS.has(content) || mentions(content, rootUserId)) kind = "owner-command";
     else if (content || message.attachments?.length) kind = "owner-message";
   } else if (agentReply(message, found)) {
     kind = isAgentMessageRecord(rawContent) ? "other"
       : COMMAND_OUTPUTS.has(content) ||
-        /^\*\*Error:\*\* Failed to (clear|restart|compact|send message to Codex)\b/.test(content)
+        COMMAND_OUTPUT_PATTERNS.some(pattern => pattern.test(content))
         ? "command-output" : "bot";
+  } else if (rootUserId && author === String(rootUserId) && !message.webhook_id && isThread && content === THREAD_PARK_NOTICE) {
+    kind = "owner-close";
   } else if (rootUserId && author === String(rootUserId) && isAgentMessageRecord(rawContent)) {
     kind = "other";
   } else if (author && !message.author?.bot) {
@@ -119,7 +135,8 @@ async function read(request, found, token, rootUserId, isClose) {
   if (body.some(message => typeof message?.id !== "string" || typeof message?.timestamp !== "string")) {
     return { status: 0 };
   }
-  return { status: 200, messages: body.map(message => classify(message, found, rootUserId, isClose)) };
+  const isThread = Boolean(request.target_id && String(request.target_id) !== String(request.channel_id));
+  return { status: 200, messages: body.map(message => classify(message, found, rootUserId, isClose, isThread)) };
 }
 
 // One bounded pass: the service stops issuing requests once every channel has

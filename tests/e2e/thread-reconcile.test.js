@@ -577,3 +577,49 @@ test("on restart, reconcile does not treat an Agent Message record from the proj
   assert.equal(rows[laterPrefix.id].state, "registered");
   assert.equal(claude(workspace).invocations.length, 1);
 });
+
+test("on restart, reconcile classifies all four Peer Machine Agent Message record forms as agent_message (including @ mac)", async () => {
+  const workspace = reconcileWorkspace();
+  const { supervisor } = await supervised(workspace);
+  const unanswered = thread("1700000000000434001");
+  threadEvent(workspace, unanswered, "create");
+  await threadRow(workspace, unanswered.id);
+  await assertSupervisorStops(supervisor);
+
+  const peerRequestTo = "-# ⇄ Agent Request to **beta-win @ win** · req-aaaa11112222 · [counterpart](https://discord.com/channels/guild-id/peer-channel/700)\npeer request out";
+  const peerReplyFrom = "-# ⇄ Agent Reply from **beta-win-codex @ win** · req-aaaa11112222 · [counterpart](https://discord.com/channels/guild-id/beta-win-ch/701)\npeer reply in";
+  const peerRequestFrom = "-# ⇄ Agent Request from **alpha-claude @ mac** · req-bbbb33334444 · [counterpart](https://discord.com/channels/guild-id/alpha-ch/702)\npeer request in";
+  const peerReplyTo = "-# ⇄ Agent Reply to **alpha-claude @ mac** · req-bbbb33334444 · [counterpart](https://discord.com/channels/guild-id/peer-channel/703)\npeer reply out";
+  const rootAuthor = { id: "fixture-bot-user-id", username: "root", bot: true };
+  const webhookAuthor = { id: WEBHOOK_ID, username: "demo-claude · 10%", bot: true };
+
+  updateState(workspace.stateDir, state => {
+    (state.fixtures.discord.history ||= {})[unanswered.id] = [
+      { id: "peer-rec-reply-to", type: 0, channel_id: unanswered.id, content: peerReplyTo, attachments: [],
+        timestamp: "2026-09-30T10:04:00.000Z", webhook_id: WEBHOOK_ID, author: webhookAuthor },
+      { id: "peer-rec-req-from", type: 0, channel_id: unanswered.id, content: peerRequestFrom, attachments: [],
+        timestamp: "2026-09-30T10:03:00.000Z", author: rootAuthor },
+      { id: "peer-rec-reply-from", type: 0, channel_id: unanswered.id, content: peerReplyFrom, attachments: [],
+        timestamp: "2026-09-30T10:02:00.000Z", author: rootAuthor },
+      { id: "peer-rec-req-to", type: 0, channel_id: unanswered.id, content: peerRequestTo, attachments: [],
+        timestamp: "2026-09-30T10:01:00.000Z", webhook_id: WEBHOOK_ID, author: webhookAuthor },
+      { id: "owner-peer-ask", type: 0, channel_id: unanswered.id, content: "please finish the peer audit", attachments: [],
+        timestamp: "2026-09-30T10:00:00.000Z", author: owner },
+    ];
+  });
+
+  await startThreadSupervisor(workspace, { env: ENV });
+
+  await threadRow(workspace, unanswered.id, row => row.state === "live");
+  await waitFor(() => notifications(workspace, unanswered.id).length === 1 && threadPosts(workspace, unanswered.id).length === 1,
+    () => `the bootstrap and its reply: ${JSON.stringify(claude(workspace).channelNotifications)}`, 15000);
+  await settle(1000);
+
+  const [bootstrap] = notifications(workspace, unanswered.id);
+  assert.equal(bootstrap.meta.message_id, "owner-peer-ask");
+  assert.equal(occurrences(bootstrap.content, "please finish the peer audit"), 1, bootstrap.content);
+  for (const excluded of ["peer request out", "peer reply in", "peer request in", "peer reply out"]) {
+    assert.equal(occurrences(bootstrap.content, excluded), 0, `${excluded} leaked into bootstrap: ${bootstrap.content}`);
+  }
+  assert.equal(claude(workspace).invocations.length, 1);
+});

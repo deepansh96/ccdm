@@ -12,8 +12,9 @@ answers `{"ok": true, "result": {"threads": [...]}}`, each with its provider
 and model, state, stop or close reason and idle seconds; `project` may be
 null for every project. `{"op": "stop_thread", "thread_id"}` stops one
 thread's session as `stopped/operator`. `{"op": "restart_thread", "thread_id",
-"flags"}` applies validated overrides and starts it, and `close_thread` runs
-its `/close` as the owner, answering
+"flags"}` applies validated overrides and starts it, `park_thread` runs its
+`/park` as the owner, and `close_thread` runs its `/close` as the owner,
+answering
 `{"ok": true, "result": {"thread_id", "project", "name", ...}}`. The server thread
 hands each request to the worker loop as an internal `control` frame, so the
 store and the Router link are only ever used from that loop.
@@ -26,6 +27,7 @@ from pathlib import Path
 import queue
 import threading
 
+from ccdmlib.cli import _launch
 from ccdmlib.platform import control as channel
 
 from . import boot, capacity, commands, creation, history, lifecycle, registry, reminders, store, turns
@@ -199,23 +201,25 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
     if keep_history:
         if set(changes) != {"account"}:
             return _error("invalid", "--keep-history needs an account change and no other setting")
-        if registry.resolved_settings(entry, merged)["provider"] != "claude":
+        if ((row["resolved_provider"] and row["resolved_provider"] != "claude")
+                or registry.resolved_settings(entry, merged)["provider"] != "claude"):
             return _error("invalid", "--keep-history is currently available only for Claude accounts")
         if not row["provider_conversation_id"] or not row["provider_home"]:
             return _error("invalid", "this thread has no saved Claude conversation to copy")
         account_home = registry.accounts(current, "claude").get(changes["account"])
         if not isinstance(account_home, str) or not account_home:
             return _error("invalid", f"unknown Claude account alias {changes['account']!r}")
-        target_home = Path(os.path.expanduser(account_home))
+        target_home = Path(os.path.abspath(_launch.expand_path(account_home)))
         if not target_home.is_dir():
             return _error("invalid", f"the Claude account home {target_home} is missing")
         project_path = entry.get("path")
-        if not isinstance(project_path, str) or not project_path:
+        if not isinstance(project_path, str) or not project_path or project_path.startswith("remote:"):
             return _error("invalid", f"project {row['project']!r} has no path")
-        project_path = os.path.expanduser(project_path)
+        project_path = _launch.expand_path(project_path)
 
     fresh = ("provider" in changes or "account" in changes) and not keep_history
-    if row["state"] in ("booting", "live"):
+    was_running = row["state"] in ("booting", "live")
+    if was_running:
         lifecycle.stop_session(context, row)
     updates = {**changes, "pending_config": None}
     if fresh:
@@ -232,8 +236,9 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
             )
         except (OSError, history.HistoryMigrationError) as error:
             # The stopped session still belongs to the old account; bring it
-            # back rather than leave the thread down after a copy failure.
-            boot.start(context, store.thread(context.db, row["thread_id"]), None, starter="")
+            # back rather than leave a running thread down after a copy failure.
+            if was_running:
+                boot.start(context, store.thread(context.db, row["thread_id"]), None, starter="")
             return _error("failed", str(error))
         updates["provider_home"] = str(target_home)
     store.update(context.db, row["thread_id"], **updates)
@@ -255,7 +260,15 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
     return _summary(context, row["thread_id"], restarting=True)
 
 
-THREAD_OPS = {"stop_thread": stop_thread, "close_thread": _as_owner("close")}
+def park_thread(context, row) -> dict:
+    """Run `/park` as the owner, refusing closed threads so CLI park never
+    unarchives a closed thread or resurrects a deregistered/moved one."""
+    if row["state"] == "closed":
+        return _error("invalid", f"thread '{row['name']}' is closed ({row['close_reason'] or 'closed'})")
+    return _as_owner("park")(context, row)
+
+
+THREAD_OPS = {"stop_thread": stop_thread, "park_thread": park_thread, "close_thread": _as_owner("close")}
 
 
 def handle(context, request: dict) -> dict:
@@ -291,12 +304,12 @@ def handle(context, request: dict) -> dict:
 
 def on_control(context, frame: dict) -> None:
     """The worker loop's side: answer one control request, always. A
-    `stop_thread` or `restart_thread` that arrives while the thread's launcher
-    still runs waits for it to exit, as an in-thread command does, so the
-    action never races the launch."""
+    `stop_thread`, `restart_thread`, `park_thread`, or `close_thread` that
+    arrives while the thread's launcher still runs waits for it to exit, as an
+    in-thread command does, so the action never races the launch."""
     request = frame.get("request") or {}
     thread_id = (request.get("thread_id")
-                 if request.get("op") in ("stop_thread", "restart_thread") else None)
+                 if request.get("op") in ("stop_thread", "restart_thread", "park_thread", "close_thread") else None)
     launching = context.boots.get(thread_id) if isinstance(thread_id, str) else None
     if launching and not launching.launched:
         launching.deferred_stops.append(frame)

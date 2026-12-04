@@ -9,11 +9,15 @@ import { PYTHON } from "./support/platform.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  createPeerWorkspace,
   agentMinuteMs,
   createRouterWorkspace,
+  rawRouterSocket,
   routerEnv,
   routerRegistry,
   routerWithWebhooks,
+  runRouterCli,
+  startRouter,
   waitFor,
   writeProjectKey,
 } from "./support/router.js";
@@ -804,4 +808,359 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
 
   await stopWorker();
   await betaBridge.stop();
+});
+
+test("cross-machine Agent Messages in a Gemini channel isolate request, reply, failure notice, and expiry notice turns from Conversation Reminders, keep armed reminders recurring, arm on queued owner input, and keep closed channels closed", async () => {
+  const peerChannelId = "peer-channel-gemini-rem";
+  const macBotId = "111222333444555644";
+  const winBotId = "999888777666555444";
+
+  const workspace = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["mac-root-channel"],
+    machine: { label: "mac" },
+    peer_channel_id: peerChannelId,
+    peers: { win: { bot_user_id: winBotId } },
+    projects: {
+      demo: {
+        channel_id: "demo-channel",
+        type: "gemini",
+        transport: "router",
+        guest_user_ids: ["guest-id"],
+        screen_name: "demo_gemini",
+        assignment_generation: "gen-demo",
+        session_id: null,
+        pid: null,
+        agent_message_targets: ["win:beta-win", "win:unaccepted-win"],
+        agent_message_accepts: ["win:beta-win"],
+      },
+    },
+  }, { token: "mac-gemini-rem-token", botUser: { id: macBotId, username: "mac-bot" } });
+  const regAFile = path.join(workspace.repoDir, "registry.json");
+  const regA = JSON.parse(fs.readFileSync(regAFile, "utf8"));
+  regA.projects.demo.path = workspace.tmpDir;
+  fs.writeFileSync(regAFile, `${JSON.stringify(regA, null, 2)}\n`);
+
+  const workspaceB = createPeerWorkspace(workspace, {
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["win-root-channel"],
+    machine: { label: "win" },
+    peer_channel_id: peerChannelId,
+    peers: { mac: { bot_user_id: macBotId } },
+    projects: {
+      "beta-win": {
+        channel_id: "beta-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: ["mac:demo"],
+        agent_message_accepts: ["mac:demo"],
+      },
+      "unaccepted-win": {
+        channel_id: "unaccepted-win-channel",
+        type: "codex",
+        transport: "router",
+        agent_message_targets: [],
+        agent_message_accepts: [],
+      },
+    },
+  }, { token: "win-gemini-rem-token", botUser: { id: winBotId, username: "win-bot" } });
+  const regBFile = path.join(workspaceB.repoDir, "registry.json");
+  const regB = JSON.parse(fs.readFileSync(regBFile, "utf8"));
+  for (const project of Object.values(regB.projects)) project.path = workspaceB.tmpDir;
+  fs.writeFileSync(regBFile, `${JSON.stringify(regB, null, 2)}\n`);
+
+  const clockFile = path.join(workspace.tmpDir, "reminder-clock");
+  const stateDir = path.join(workspace.homeDir, ".local", "state", "ccdm", "conversation-reminders");
+  const now = Date.now();
+  const context = {
+    workspace,
+    stateDir,
+    setClockMinutes: (minutes) => fs.writeFileSync(
+      clockFile,
+      new Date(now + minutes * 60000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    ),
+    env: { CCDM_REMINDER_NODE: process.execPath, CCDM_REMINDER_CLOCK_FILE: clockFile },
+  };
+
+  for (const [ws, project] of [[workspace, "demo"], [workspaceB, "beta-win"], [workspaceB, "unaccepted-win"]]) {
+    const res = await runRouterCli(ws, ["ensure-webhook", project]);
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+  }
+  writeProjectKey(workspace, "demo", "demo-peer-gemini-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-gemini-key");
+
+  const peerRouterEnv = {
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
+  };
+  await startRouter(workspace, { env: peerRouterEnv });
+  await startRouter(workspaceB, { env: peerRouterEnv });
+
+  const betaSocket = await rawRouterSocket(workspaceB);
+  betaSocket.send({
+    type: "hello",
+    v: 1,
+    role: "project",
+    project: "beta-win",
+    key: "beta-win-gemini-key",
+    capabilities: ["agent_messages"],
+  });
+  const betaHello = await waitFor(
+    () => betaSocket.frames.find((f) => f.type === "hello_ok" || f.type === "hello_error"),
+    () => `beta-win hello: ${JSON.stringify(betaSocket.frames)}`,
+  );
+  assert.equal(betaHello.type, "hello_ok", JSON.stringify(betaHello));
+  let peerSeq = 0;
+  const betaEvents = () => betaSocket.frames.filter((f) => f.type === "event");
+  const betaRequest = async (op, args = {}) => {
+    const id = `gemini-peer-${++peerSeq}`;
+    betaSocket.send({ type: "request", id, op, args });
+    return waitFor(
+      () => betaSocket.frames.find((f) => f.type === "response" && f.id === id),
+      () => `beta-win ${op}: ${JSON.stringify(betaSocket.frames)}`,
+      10000,
+    );
+  };
+
+  const demoAgyDir = path.join(workspace.tmpRoot, "agy-demo-peer-rem");
+  const releaseHeldPeerReq = path.join(workspace.tmpRoot, "release-gemini-peer-req");
+
+  agyPlan(demoAgyDir, {
+    turns: [
+      // Turn 1 (peer request from win:beta-win): MCP reply (input-needed) + send_agent_reply.
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "Gemini reply during peer request", conversation_disposition: "input-needed" }, withScopeToken: true },
+          { name: "send_agent_reply", args: { text: "Gemini peer reply 1" }, withScopeToken: true, extractRequestId: true },
+        ],
+      },
+      // Turn 2 (owner message): answers owner (arms reminder) AND sends peer request to win:beta-win.
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "Gemini answered owner before peer send", conversation_disposition: "progress" }, withScopeToken: true },
+          { name: "send_agent_request", args: { target: "win:beta-win", text: "Need win status from Gemini" }, withScopeToken: true },
+        ],
+      },
+      // Turn 3 (peer reply from win:beta-win): text-reply fallback during reply-started turn.
+      {
+        text: "Gemini fallback during peer reply turn",
+      },
+      // Turn 4 (owner trigger for failure notice): sends peer request to win:unaccepted-win, no reply.
+      {
+        mcpCalls: [
+          { name: "send_agent_request", args: { target: "win:unaccepted-win", text: "Unaccepted peer ping from Gemini" }, withScopeToken: true },
+        ],
+      },
+      // Turn 5 (peer failure notice): text-reply fallback during failure-notice turn.
+      {
+        text: "Gemini fallback during peer failure notice",
+      },
+      // Turn 6 (owner trigger for expiring peer request): sends 1-minute request to win:beta-win, no reply.
+      {
+        mcpCalls: [
+          { name: "send_agent_request", args: { target: "win:beta-win", text: "Expiring peer ping from Gemini", timeout_minutes: 1 }, withScopeToken: true },
+        ],
+      },
+      // Turn 7 (peer expiry notice): MCP reply during expiry-notice turn.
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "Gemini reply during peer expiry notice", conversation_disposition: "progress" }, withScopeToken: true },
+        ],
+      },
+      // Turn 8 (held peer request): held while owner message queues behind it, then posts via text-reply fallback.
+      {
+        holdUntilFile: releaseHeldPeerReq,
+        text: "Gemini fallback during held peer request",
+      },
+      // Turn 9 (queued owner message): starts its own ordinary turn and answers owner via MCP reply.
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "Gemini answered queued owner after peer turn", conversation_disposition: "progress" }, withScopeToken: true },
+        ],
+      },
+      // Turn 10 (peer request while closed): posts reply + send_agent_reply.
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "Gemini reply while closed on peer request", conversation_disposition: "progress" }, withScopeToken: true },
+          { name: "send_agent_reply", args: { text: "Gemini peer reply while closed" }, withScopeToken: true, extractRequestId: true },
+        ],
+      },
+    ],
+  });
+
+  const demoBridge = spawnGeminiBridge(context, { project: "demo", channelId: "demo-channel", agyDir: demoAgyDir });
+  await demoBridge.waitForOutput(/Gemini-Discord bridge running/, 15000);
+
+  const stopWorker = await startReminderWorker(context, ["demo"]);
+
+  // 1. Peer request-started turn sends no receipt/turn_completed and arms no reminder.
+  const req1 = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Check mac Gemini health",
+    idempotency_key: "gemini-peer-rem-1",
+  });
+  assert.equal(req1.ok, true, JSON.stringify(req1));
+  await waitFor(
+    () => betaEvents().some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === req1.result.request_id),
+    () => `beta-win reply 1: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini reply during peer request"),
+    () => "gemini request turn reply",
+    15000,
+  );
+  const afterReq1 = await service(context, "status");
+  assert.deepEqual(
+    [afterReq1.conversations.demo.state, afterReq1.conversations.demo.response_message_id, afterReq1.conversations.demo.due_at],
+    ["open-paused", null, null],
+  );
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered" || e.event_type === "turn_completed"),
+    [],
+  );
+
+  // 2. Armed reminder keeps recurring across a cross-machine exchange + peer reply-started turn.
+  injectDiscordMessage(workspace, { id: "gemini-peer-owner-1", channelId: "demo-channel", author: owner, content: "ask win" });
+  const winGotReq = await waitFor(
+    () => betaEvents().find((e) => e.event === "agent_message" && e.kind === "request" && e.text === "Need win status from Gemini"),
+    () => `beta-win req from gemini: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await betaRequest("agent_message_ack", { delivery_id: winGotReq.delivery_id });
+  const winRep = await betaRequest("agent_reply", {
+    request_id: winGotReq.request_id,
+    text: "Win green for Gemini",
+    idempotency_key: "gemini-peer-rem-reply-1",
+  });
+  assert.equal(winRep.ok, true, JSON.stringify(winRep));
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during peer reply turn"),
+    () => "gemini reply-turn fallback",
+    20000,
+  );
+
+  const ownerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Gemini answered owner before peer send",
+  );
+  assert.ok(ownerReply);
+  const armed = await waitForStatus(context, (current) => current.conversations.demo.state === "awaiting-owner", "gemini armed");
+  assert.equal(armed.conversations.demo.response_message_id, ownerReply.id);
+  const eventsAfterReply = (await projectReadiness(context, "demo")).events;
+  assert.deepEqual(
+    eventsAfterReply.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+  assert.deepEqual(
+    eventsAfterReply.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
+    [[ownerReply.id]],
+  );
+
+  context.setClockMinutes(61);
+  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 1, "gemini first reminder");
+  context.setClockMinutes(61 + 121);
+  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 2, "gemini recurring reminder");
+
+  // 3. Peer failure notice-started turn (not_accepted) sends no receipt or turn_completed.
+  injectDiscordMessage(workspace, { id: "gemini-peer-owner-2", channelId: "demo-channel", author: owner, content: "ping unaccepted" });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during peer failure notice"),
+    () => "gemini failure notice fallback",
+    20000,
+  );
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "gemini-peer-owner-2", "ack owner 2");
+  const afterFail = await service(context, "status");
+  assert.deepEqual([afterFail.conversations.demo.state, afterFail.conversations.demo.due_at], ["open-paused", null]);
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+
+  // 4. Peer expiry notice-started turn sends no receipt or turn_completed.
+  injectDiscordMessage(workspace, { id: "gemini-peer-owner-3", channelId: "demo-channel", author: owner, content: "ping expiring" });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini reply during peer expiry notice"),
+    () => "gemini expiry notice reply",
+    20000,
+  );
+  await waitForStatus(context, (current) => current.conversations.demo.last_ack_message_id === "gemini-peer-owner-3", "ack owner 3");
+  const afterExp = await service(context, "status");
+  assert.deepEqual([afterExp.conversations.demo.state, afterExp.conversations.demo.due_at], ["open-paused", null]);
+  assert.deepEqual(
+    (await projectReadiness(context, "demo")).events.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
+    [ownerReply.id],
+  );
+
+  // 5. Owner message queued behind a held peer agent-started turn starts an ordinary turn that restores receipts.
+  const reqHeld = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Hold peer request for queued owner",
+    idempotency_key: "gemini-peer-rem-held-1",
+  });
+  assert.equal(reqHeld.ok, true, JSON.stringify(reqHeld));
+  await waitFor(() => promptTexts(demoAgyDir).length === 8, () => "gemini held peer request prompt", 15000);
+  assert.match(promptTexts(demoAgyDir)[7], /^\[Agent Request req-[0-9a-f]{12} from beta-win-codex @ win\]/);
+
+  injectDiscordMessage(workspace, { id: "gemini-peer-owner-queued", channelId: "demo-channel", author: owner, content: "owner queued behind peer" });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
+      .some((r) => r.messageId === "gemini-peer-owner-queued" && decodeURIComponent(r.emoji) === "⏳"),
+    () => "queued owner ⏳ reaction",
+    10000,
+  );
+
+  fs.writeFileSync(releaseHeldPeerReq, "go\n");
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during held peer request")
+      && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+        .some((m) => m.channelId === "demo-channel" && m.content === "Gemini answered queued owner after peer turn"),
+    () => "gemini held fallback and queued owner reply",
+    20000,
+  );
+  const queuedOwnerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Gemini answered queued owner after peer turn",
+  );
+  assert.ok(queuedOwnerReply);
+  const armedAfterQueue = await waitForStatus(
+    context,
+    (current) => current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "gemini-peer-owner-queued",
+    "gemini armed after queued owner",
+  );
+  assert.equal(armedAfterQueue.conversations.demo.response_message_id, queuedOwnerReply.id);
+
+  // 6. Closed Conversation stays closed through a cross-machine exchange.
+  injectDiscordMessage(workspace, { id: "gemini-peer-close", channelId: "demo-channel", author: owner, content: "/close" });
+  const closedStatus = await waitForStatus(context, (current) => current.conversations.demo.state === "closed", "gemini closed");
+  const closedRev = closedStatus.conversations.demo.revision;
+  const eyesBeforeClose = eyesIn(workspace, "demo-channel").length;
+
+  const reqClosed = await betaRequest("agent_request", {
+    target: "mac:demo",
+    text: "Still closed Gemini?",
+    idempotency_key: "gemini-peer-rem-closed-1",
+  });
+  assert.equal(reqClosed.ok, true, JSON.stringify(reqClosed));
+  await waitFor(
+    () => betaEvents().some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqClosed.result.request_id),
+    () => `beta-win closed reply: ${JSON.stringify(betaEvents())}`,
+    20000,
+  );
+  await waitFor(() => promptTexts(demoAgyDir).length === 10, () => "gemini closed peer turn", 15000);
+  context.setClockMinutes(61 + 121 + 61);
+  const afterClosed = await service(context, "status");
+  assert.deepEqual(
+    [afterClosed.conversations.demo.state, afterClosed.conversations.demo.revision, afterClosed.conversations.demo.reminder_message_id],
+    ["closed", closedRev, null],
+  );
+  assert.equal(eyesIn(workspace, "demo-channel").length, eyesBeforeClose);
+
+  await stopWorker();
+  await demoBridge.stop();
 });

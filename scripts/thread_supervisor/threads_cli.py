@@ -1,6 +1,6 @@
 """`threads.sh`, and `scripts/ccdm threads` on Windows: operator commands for
 Thread Conversations, through the Thread Supervisor's control socket (an
-authenticated pipe on Windows). `stop`, `restart` and `close` find their
+authenticated pipe on Windows). `stop`, `park`, `restart` and `close` find their
 thread by name, link or id through the conversation resolver. Exit 2 is a
 request that did nothing (bad usage, an unknown flag, a validation failure,
 or a thread the resolver cannot name), 1 any other failure, such as no
@@ -40,11 +40,11 @@ MESSAGE_FORM = f"[{MESSAGE_STDIN}|{MESSAGE_FILE} <path>]" if WIN32 else "[messag
 USAGE = (f"usage: {COMMAND} create <project> <name> [--provider claude|codex|gemini] [--account <alias>] "
          f"[--model <model>] [--effort <effort>] {MESSAGE_FORM}\n"
          f"       {COMMAND} list [<project>]\n"
-         f"       {COMMAND} stop|close [<project>] <name|link|id>\n"
+         f"       {COMMAND} stop|park|close [<project>] <name|link|id>\n"
          f"       {COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort] "
          f"[--keep-history]")
 RESOLVER = Path(__file__).resolve().parent.parent / "conversation-resolver.js"
-THREAD_OPS = {"stop": "stop_thread", "restart": "restart_thread", "close": "close_thread"}
+THREAD_OPS = {"stop": "stop_thread", "park": "park_thread", "restart": "restart_thread", "close": "close_thread"}
 
 
 def _refuse(message: str) -> int:
@@ -205,6 +205,8 @@ def thread_op(command: str, argv: list[str]) -> int:
     thread = f"thread '{result['name']}' ({result['thread_id']}) in '{result['project']}'"
     if command == "stop":
         print(f"Stopped {thread}" if result.get("stopped") else f"No running session in {thread} ({result['state']})")
+    elif command == "park":
+        print(f"Parked {thread}")
     else:
         print(f"{'Restarting' if command == 'restart' else 'Closing'} {thread}")
     return 0
