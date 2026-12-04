@@ -120,6 +120,14 @@ const mcpCalls = (dir, name = null) => agyEvents(dir)
   .filter((event) => event.event === "mcp-call" && (name === null || event.name === name));
 
 const overlaps = (dir) => agyEvents(dir).filter((event) => event.event === "overlap");
+const turnStarts = (dir) => agyEvents(dir).filter((event) => event.event === "turn-start");
+const turnEnds = (dir) => agyEvents(dir).filter((event) => event.event === "turn-end");
+const steers = (dir) => agyEvents(dir).filter((event) => event.event === "steer");
+const waitForTurnEnd = (dir, count, timeoutMs = 15000) => waitFor(
+  () => turnEnds(dir).length >= count,
+  () => `expected ${count} turn-end(s), saw ${turnEnds(dir).length}`,
+  timeoutMs,
+);
 
 const fakeHosts = new WeakMap();
 async function backendEnv(workspace) {
@@ -313,13 +321,88 @@ test("Gemini channel session exposes the three Agent Message tools, includes the
   assert.deepEqual(overlaps(workspace.stateDir), []);
 });
 
-test("an Agent Request arriving during a Gemini turn with queued owner messages runs as a prompt of its own without batching or overlap", async () => {
+test("an Agent Request arriving during a Gemini turn queues without steering or ⏳ while mid-turn owner messages still steer, then runs as a prompt of its own", async () => {
   const workspace = geminiAgentWorkspace();
   const releaseTurn1 = path.join(workspace.tmpRoot, "release-turn-1");
   agyPlan(workspace.stateDir, {
     sessionIds: [SESSION_ID],
     turns: [
-      { holdUntilFile: releaseTurn1, reply: "first done" },
+      { holdUntilFile: releaseTurn1, reply: "first done", appendSteersToReply: true },
+      { mcpCalls: [{ name: "send_agent_reply", args: { text: "Checked logs" }, withScopeToken: true, extractRequestId: true }] },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+  writeProjectKey(workspace, "beta", "beta-key");
+  const beta = await connectAgentProject(workspace, "beta", "beta-key");
+
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace.stateDir).length === 1, () => "first prompt started", 15000);
+
+  // Agent Request arrives mid-turn: must queue without steering or ⏳.
+  const req = await beta.request("agent_request", {
+    target: "demo",
+    text: "Wait for your own turn",
+    idempotency_key: "beta-to-gemini-mid-turn-1",
+  });
+  assert.equal(req.ok, true, JSON.stringify(req));
+  const reqId = req.result.request_id;
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content.includes(reqId)),
+    () => "receiver request record in demo-channel",
+    10000,
+  );
+  // Give the bridge a moment to receive and queue the Agent Request before the owner steers.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // Owner message arrives while the Agent Request is queued: still steers the active turn with no ⏳.
+  ownerMessage(workspace, "owner-steer-1", "owner correction mid-turn");
+  await waitFor(() => steers(workspace.stateDir).length === 1, () => "owner steer during active turn", 15000);
+
+  assert.equal(steers(workspace.stateDir).length, 1);
+  assert.equal(steers(workspace.stateDir)[0].text, "owner correction mid-turn");
+  assert.equal(turnStarts(workspace.stateDir).length, 1);
+  const hourglassBefore = (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
+    .filter((r) => decodeURIComponent(r.emoji) === "⏳");
+  assert.deepEqual(hourglassBefore, []);
+
+  // Release the active turn: the queued Agent Request starts an unbatched prompt of its own.
+  fs.writeFileSync(releaseTurn1, "go\n");
+
+  await waitFor(
+    () => beta.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === reqId),
+    () => "beta reply received",
+    15000,
+  );
+  await waitForTurnEnd(workspace.stateDir, 2);
+
+  const starts = turnStarts(workspace.stateDir).map((e) => e.text);
+  assert.equal(starts.length, 2, JSON.stringify(starts));
+  assert.equal(starts[0], "first task");
+  assert.ok(starts[1].startsWith(`[Agent Request ${reqId} from beta-claude]\n`), starts[1]);
+  assert.equal(starts[1].includes("[Queued message"), false, starts[1]);
+  assert.ok(starts[1].endsWith("\nWait for your own turn"), starts[1]);
+  assert.equal(steers(workspace.stateDir).length, 1);
+  assert.ok(
+    (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "first done | owner correction mid-turn"),
+  );
+  assert.deepEqual(overlaps(workspace.stateDir), []);
+  const hourglassAfter = (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
+    .filter((r) => decodeURIComponent(r.emoji) === "⏳");
+  assert.deepEqual(hourglassAfter, []);
+});
+
+test("queued owner messages separated by an Agent Request never batch across the Agent Request when steering falls back to queueing", async () => {
+  const workspace = geminiAgentWorkspace();
+  const releaseTurn1 = path.join(workspace.tmpRoot, "release-turn-1-batch");
+  agyPlan(workspace.stateDir, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { holdUntilFile: releaseTurn1, rejectSteer: true, reply: "first done" },
       { reply: "batch A+B done" },
       { mcpCalls: [{ name: "send_agent_reply", args: { text: "Checked logs" }, withScopeToken: true, extractRequestId: true }] },
       { reply: "after C done" },
@@ -333,9 +416,9 @@ test("an Agent Request arriving during a Gemini turn with queued owner messages 
   assert.equal(started.exitCode, 0, started.stderr || started.stdout);
 
   ownerMessage(workspace, "owner-1", "first task");
-  await waitFor(() => promptTexts(workspace.stateDir).length === 1, () => "first prompt started", 15000);
+  await waitFor(() => turnStarts(workspace.stateDir).length === 1, () => "first prompt started", 15000);
 
-  // Queue two owner messages, then an Agent Request, then another owner message while turn 1 is active.
+  // Queue two owner messages (steer rejected -> fallback queue), then an Agent Request, then another owner message.
   ownerMessage(workspace, "owner-2", "owner queued A");
   ownerMessage(workspace, "owner-3", "owner queued B");
   await waitFor(
@@ -348,7 +431,7 @@ test("an Agent Request arriving during a Gemini turn with queued owner messages 
   const req = await beta.request("agent_request", {
     target: "demo",
     text: "Check logs mid-turn",
-    idempotency_key: "beta-to-gemini-mid-turn-1",
+    idempotency_key: "beta-to-gemini-mid-turn-batch-1",
   });
   assert.equal(req.ok, true, JSON.stringify(req));
   const reqId = req.result.request_id;
@@ -358,7 +441,6 @@ test("an Agent Request arriving during a Gemini turn with queued owner messages 
     () => "receiver request record in demo-channel",
     10000,
   );
-  // Give the bridge a moment to receive and queue the Agent Request before owner-4 arrives.
   await new Promise((resolve) => setTimeout(resolve, 150));
 
   ownerMessage(workspace, "owner-4", "owner queued C");
@@ -369,15 +451,14 @@ test("an Agent Request arriving during a Gemini turn with queued owner messages 
     15000,
   );
 
-  // Still only 1 prompt so far (no overlap).
-  assert.equal(promptTexts(workspace.stateDir).length, 1);
+  assert.equal(turnStarts(workspace.stateDir).length, 1);
 
   fs.writeFileSync(releaseTurn1, "go\n");
 
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === "demo-channel" && m.content === "after C done"),
-    () => `final reply: ${JSON.stringify(promptTexts(workspace.stateDir))}`,
+    () => `final reply: ${JSON.stringify(turnStarts(workspace.stateDir))}`,
     20000,
   );
   await waitFor(
@@ -386,14 +467,14 @@ test("an Agent Request arriving during a Gemini turn with queued owner messages 
     15000,
   );
 
-  const prompts = promptTexts(workspace.stateDir);
-  assert.equal(prompts.length, 4, JSON.stringify(prompts));
-  assert.equal(prompts[0], "first task");
-  assert.equal(prompts[1], "[Queued message 1 of 2]\nowner queued A\n[Queued message 2 of 2]\nowner queued B");
-  assert.ok(prompts[2].startsWith(`[Agent Request ${reqId} from beta-claude]\n`), prompts[2]);
-  assert.equal(prompts[2].includes("[Queued message"), false, prompts[2]);
-  assert.ok(prompts[2].endsWith("\nCheck logs mid-turn"), prompts[2]);
-  assert.equal(prompts[3], "owner queued C");
+  const starts = turnStarts(workspace.stateDir).map((e) => e.text);
+  assert.equal(starts.length, 4, JSON.stringify(starts));
+  assert.equal(starts[0], "first task");
+  assert.equal(starts[1], "[Queued message 1 of 2]\nowner queued A\n[Queued message 2 of 2]\nowner queued B");
+  assert.ok(starts[2].startsWith(`[Agent Request ${reqId} from beta-claude]\n`), starts[2]);
+  assert.equal(starts[2].includes("[Queued message"), false, starts[2]);
+  assert.ok(starts[2].endsWith("\nCheck logs mid-turn"), starts[2]);
+  assert.equal(starts[3], "owner queued C");
   assert.deepEqual(overlaps(workspace.stateDir), []);
 
   const hourglassTargets = (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
@@ -537,6 +618,7 @@ test("while paused, an Agent Request is held and a request that expired while he
     () => `fresh reply after unpause: ${JSON.stringify(promptTexts(workspace.stateDir))}`,
     15000,
   );
+  await waitForTurnEnd(workspace.stateDir, 1);
 
   ownerMessage(workspace, "owner-fence", "post-unpause fence");
   await waitFor(

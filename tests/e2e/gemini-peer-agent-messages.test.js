@@ -76,6 +76,14 @@ const mcpCalls = (dir, name = null) => agyEvents(dir)
   .filter((event) => event.event === "mcp-call" && (name === null || event.name === name));
 
 const overlaps = (dir) => agyEvents(dir).filter((event) => event.event === "overlap");
+const turnStarts = (dir) => agyEvents(dir).filter((event) => event.event === "turn-start");
+const turnEnds = (dir) => agyEvents(dir).filter((event) => event.event === "turn-end");
+const steers = (dir) => agyEvents(dir).filter((event) => event.event === "steer");
+const waitForTurnEnd = (dir, count, timeoutMs = 15000) => waitFor(
+  () => turnEnds(dir).length >= count,
+  () => `expected ${count} turn-end(s), saw ${turnEnds(dir).length}`,
+  timeoutMs,
+);
 
 function createPeerGeminiWorkspaces({
   macProjects = {},
@@ -334,7 +342,7 @@ test("Gemini lists peer targets beside local targets, sends to win:beta-win, rec
   assert.deepEqual(overlaps(agyDirA), []);
 });
 
-test("inbound peer request waits behind an active Gemini turn without batching, overlap, or ⏳, starts a prompt headed alpha-claude @ mac, and send_agent_reply returns the peer result while local replies stay unchanged", async () => {
+test("inbound peer request waits behind an active Gemini turn without steering or ⏳ while owner input steers, starts a prompt headed alpha-claude @ mac, and send_agent_reply returns the peer result while local replies stay unchanged", async () => {
   const { workspaceA, workspaceB } = createPeerGeminiWorkspaces({
     macAlphaType: "claude",
     winBetaType: "gemini",
@@ -353,14 +361,12 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
   agyPlan(agyDirB, {
     sessionIds: [SESSION_ID],
     turns: [
-      { holdUntilFile: releaseTurn1, reply: "owner work done" },
-      { reply: "owner batch A+B done" },
+      { holdUntilFile: releaseTurn1, reply: "owner work done", appendSteersToReply: true },
       {
         mcpCalls: [
           { name: "send_agent_reply", args: { text: "Logs look clean on Windows" }, withScopeToken: true, extractRequestId: true },
         ],
       },
-      { reply: "owner trailing C done" },
       {
         mcpCalls: [
           { name: "send_agent_reply", args: { text: "Local status is green" }, withScopeToken: true, extractRequestId: true },
@@ -386,28 +392,9 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
     content: "long work on Windows",
     author: { id: OWNER_ID, username: "Owner" },
   });
-  await waitFor(() => promptTexts(agyDirB).length === 1, () => "held owner turn started", 15000);
+  await waitFor(() => turnStarts(agyDirB).length === 1, () => "held owner turn started", 15000);
 
-  // Queue two owner messages, then a peer Agent Request from alpha on mac, then another owner message.
-  injectDiscordMessage(workspaceA, {
-    id: "win-owner-queued-a",
-    channelId: "beta-win-channel",
-    content: "owner queued A",
-    author: { id: OWNER_ID, username: "Owner" },
-  });
-  injectDiscordMessage(workspaceA, {
-    id: "win-owner-queued-b",
-    channelId: "beta-win-channel",
-    content: "owner queued B",
-    author: { id: OWNER_ID, username: "Owner" },
-  });
-  await waitFor(
-    () => (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
-      .filter((r) => decodeURIComponent(r.emoji) === "⏳").length === 2,
-    () => "two owner hourglass reactions",
-    15000,
-  );
-
+  // alpha on mac sends a peer Agent Request while beta-win is busy: queues without steering or ⏳.
   const sentPeer = await alpha.request("agent_request", {
     target: "win:beta-win",
     text: "Inspect Windows logs",
@@ -422,49 +409,45 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
     () => `win receiver post for ${peerReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
-  // Allow the bridge to receive and queue the peer Agent Request before the trailing owner message arrives.
   await new Promise((resolve) => setTimeout(resolve, 150));
 
+  // Mid-turn owner message steers the active turn even while the peer request is queued.
   injectDiscordMessage(workspaceA, {
-    id: "win-owner-queued-c",
+    id: "win-owner-mid-1",
     channelId: "beta-win-channel",
-    content: "owner queued C",
+    content: "mid-turn owner steer",
     author: { id: OWNER_ID, username: "Owner" },
   });
-  await waitFor(
-    () => (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
-      .filter((r) => decodeURIComponent(r.emoji) === "⏳").length === 3,
-    () => "third owner hourglass reaction",
-    15000,
-  );
+  await waitFor(() => steers(agyDirB).length === 1, () => "mid-turn owner steer", 15000);
 
-  // Only the held turn has prompted so far; only owner messages received ⏳.
-  assert.equal(promptTexts(agyDirB).length, 1);
-  const hourglassTargets = (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
-    .filter((r) => decodeURIComponent(r.emoji) === "⏳")
-    .map((r) => r.messageId);
-  assert.deepEqual(hourglassTargets, ["win-owner-queued-a", "win-owner-queued-b", "win-owner-queued-c"]);
+  assert.equal(steers(agyDirB).length, 1);
+  assert.equal(steers(agyDirB)[0].text, "mid-turn owner steer");
+  assert.equal(turnStarts(agyDirB).length, 1);
+  const hourglassBefore = (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
+    .filter((r) => decodeURIComponent(r.emoji) === "⏳");
+  assert.deepEqual(hourglassBefore, []);
 
-  // Release the held turn: A+B batch together, then peer request runs alone, then C runs alone.
+  // Release the held turn: the peer request runs alone and answers alpha.
   fs.writeFileSync(releaseTurn1, "go\n");
 
   await waitFor(
-    () => alpha.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReqId)
-      && (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-        .some((m) => m.channelId === "beta-win-channel" && m.content === "owner trailing C done"),
-    () => `peer reply and trailing C: ${JSON.stringify(promptTexts(agyDirB))}`,
+    () => alpha.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReqId),
+    () => `alpha reply event: ${JSON.stringify(alpha.events)}`,
     20000,
   );
+  await waitForTurnEnd(agyDirB, 2);
 
-  const promptsAfterPeer = promptTexts(agyDirB);
-  assert.equal(promptsAfterPeer.length, 4, JSON.stringify(promptsAfterPeer));
-  assert.equal(promptsAfterPeer[0], "long work on Windows");
-  assert.equal(promptsAfterPeer[1], "[Queued message 1 of 2]\nowner queued A\n[Queued message 2 of 2]\nowner queued B");
-  const peerLines = promptsAfterPeer[2].split("\n");
+  const startsAfterPeer = turnStarts(agyDirB).map((e) => e.text);
+  assert.equal(startsAfterPeer.length, 2, JSON.stringify(startsAfterPeer));
+  assert.equal(startsAfterPeer[0], "long work on Windows");
+  const peerLines = startsAfterPeer[1].split("\n");
   assert.equal(peerLines[0], `[Agent Request ${peerReqId} from alpha-claude @ mac]`);
-  assert.equal(promptsAfterPeer[2].includes("[Queued message"), false, promptsAfterPeer[2]);
+  assert.equal(startsAfterPeer[1].includes("[Queued message"), false, startsAfterPeer[1]);
   assert.equal(peerLines.slice(2).join("\n"), "Inspect Windows logs");
-  assert.equal(promptsAfterPeer[3], "owner queued C");
+  assert.ok(
+    (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "beta-win-channel" && m.content === "owner work done | mid-turn owner steer"),
+  );
 
   const peerReplyCall = mcpCalls(agyDirB, "send_agent_reply")[0];
   assert.ok(peerReplyCall, JSON.stringify(mcpCalls(agyDirB)));
@@ -495,8 +478,9 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
     15000,
   );
   await waitFor(() => mcpCalls(agyDirB, "send_agent_reply").length === 2, () => "second reply call logged", 10000);
+  await waitForTurnEnd(agyDirB, 3);
 
-  const localPrompt = promptTexts(agyDirB)[4];
+  const localPrompt = turnStarts(agyDirB)[2].text;
   const localLines = localPrompt.split("\n");
   assert.equal(localLines[0], `[Agent Request ${localReqId} from local-helper-claude]`);
   assert.equal(localLines[0].includes("@"), false, localLines[0]);
@@ -508,6 +492,121 @@ test("inbound peer request waits behind an active Gemini turn without batching, 
     allReplyCalls[1].result.content[0].text,
     `sent agent reply (id: ${localReqId}); sender session live (delivered_to_live_session=true)`,
   );
+  assert.equal(steers(agyDirB).length, 1);
+  assert.deepEqual(overlaps(agyDirB), []);
+});
+
+test("queued owner messages separated by a peer Agent Request never batch across the peer request when steering falls back to queueing", async () => {
+  const { workspaceA, workspaceB } = createPeerGeminiWorkspaces({
+    macAlphaType: "claude",
+    winBetaType: "gemini",
+  });
+
+  const agyDirB = workspaceB.stateDir;
+  const releaseTurn1 = path.join(workspaceB.tmpRoot, "release-owner-turn-batch");
+  agyPlan(agyDirB, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { holdUntilFile: releaseTurn1, rejectSteer: true, reply: "owner work done" },
+      { reply: "owner batch A+B done" },
+      {
+        mcpCalls: [
+          { name: "send_agent_reply", args: { text: "Logs look clean on Windows" }, withScopeToken: true, extractRequestId: true },
+        ],
+      },
+      { reply: "owner trailing C done" },
+    ],
+  });
+
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key", { writeKey: true });
+  await startGeminiChannel(workspaceB, "beta-win");
+
+  injectDiscordMessage(workspaceA, {
+    id: "win-owner-busy-1",
+    channelId: "beta-win-channel",
+    content: "long work on Windows",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(() => turnStarts(agyDirB).length === 1, () => "held owner turn started", 15000);
+
+  injectDiscordMessage(workspaceA, {
+    id: "win-owner-queued-a",
+    channelId: "beta-win-channel",
+    content: "owner queued A",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  injectDiscordMessage(workspaceA, {
+    id: "win-owner-queued-b",
+    channelId: "beta-win-channel",
+    content: "owner queued B",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
+      .filter((r) => decodeURIComponent(r.emoji) === "⏳").length === 2,
+    () => "two owner hourglass reactions",
+    15000,
+  );
+
+  const sentPeer = await alpha.request("agent_request", {
+    target: "win:beta-win",
+    text: "Inspect Windows logs",
+    idempotency_key: "mac-to-win-gemini-batch-1",
+  });
+  assert.equal(sentPeer.ok, true, JSON.stringify(sentPeer));
+  const peerReqId = sentPeer.result.request_id;
+
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "beta-win-channel" && m.content.includes(peerReqId)),
+    () => `win receiver post for ${peerReqId}`,
+    15000,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  injectDiscordMessage(workspaceA, {
+    id: "win-owner-queued-c",
+    channelId: "beta-win-channel",
+    content: "owner queued C",
+    author: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
+      .filter((r) => decodeURIComponent(r.emoji) === "⏳").length === 3,
+    () => "third owner hourglass reaction",
+    15000,
+  );
+
+  assert.equal(turnStarts(agyDirB).length, 1);
+  const hourglassTargets = (readState(workspaceA.stateDir).fixtures.discord.reactions ?? [])
+    .filter((r) => decodeURIComponent(r.emoji) === "⏳")
+    .map((r) => r.messageId);
+  assert.deepEqual(hourglassTargets, ["win-owner-queued-a", "win-owner-queued-b", "win-owner-queued-c"]);
+
+  fs.writeFileSync(releaseTurn1, "go\n");
+
+  await waitFor(
+    () => alpha.events.some((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === peerReqId)
+      && (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
+        .some((m) => m.channelId === "beta-win-channel" && m.content === "owner trailing C done"),
+    () => `peer reply and trailing C: ${JSON.stringify(turnStarts(agyDirB))}`,
+    20000,
+  );
+
+  const starts = turnStarts(agyDirB).map((e) => e.text);
+  assert.equal(starts.length, 4, JSON.stringify(starts));
+  assert.equal(starts[0], "long work on Windows");
+  assert.equal(starts[1], "[Queued message 1 of 2]\nowner queued A\n[Queued message 2 of 2]\nowner queued B");
+  const peerLines = starts[2].split("\n");
+  assert.equal(peerLines[0], `[Agent Request ${peerReqId} from alpha-claude @ mac]`);
+  assert.equal(starts[2].includes("[Queued message"), false, starts[2]);
+  assert.equal(peerLines.slice(2).join("\n"), "Inspect Windows logs");
+  assert.equal(starts[3], "owner queued C");
   assert.deepEqual(overlaps(agyDirB), []);
 });
 
@@ -601,6 +700,7 @@ test("peer refusal starts a prompt headed beta-win @ win failed naming not_accep
     const res = await runRouterCli(workspaceB, ["status", "--json"]);
     return res.exitCode === 0 && JSON.parse(res.stdout).registry_loaded_at !== loadedBeforeAccept;
   }, () => "workspaceB registry hot-reload after accept", 10000);
+  await waitForTurnEnd(agyDirA, 2);
 
   injectDiscordMessage(workspaceA, {
     id: "mac-owner-expiry-1",
@@ -744,6 +844,7 @@ test("while a Gemini session is paused, peer requests are held without ⏳, expi
     () => `fresh peer reply after unpause: ${JSON.stringify(promptTexts(agyDirB))}`,
     15000,
   );
+  await waitForTurnEnd(agyDirB, 1);
 
   injectDiscordMessage(workspaceA, {
     id: "win-owner-fence-1",
@@ -1021,6 +1122,7 @@ test("Gemini handles not_granted on sender, sleeping receiver, sleeping sender, 
   // Wake mac -> Gemini runs one prompt for the reply and one prompt for the inbound request.
   await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume", { timeoutMs: 15000 });
   await waitFor(() => promptTexts(agyDirA).length === 3, () => `gemini woke up prompts: ${JSON.stringify(promptTexts(agyDirA))}`, 15000);
+  await waitForTurnEnd(agyDirA, 3);
 
   // 3. Duplicate safety: second gateway resume followed by a later owner message.
   await wakeGateway(workspaceA, MAC_BOT_ID, "shardResume", { timeoutMs: 15000 });

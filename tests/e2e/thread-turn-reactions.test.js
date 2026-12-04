@@ -863,14 +863,20 @@ function fakeAgyBin(workspace) {
 const agyPlan = (workspace, plan) =>
   fs.writeFileSync(path.join(workspace.stateDir, "agy-plan.json"), `${JSON.stringify(plan)}\n`);
 
-function agyPrompts(workspace) {
+function agyEvents(workspace) {
   const file = path.join(workspace.stateDir, "agy.ndjson");
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean)
-    .map(line => JSON.parse(line))
+    .map(line => JSON.parse(line));
+}
+
+function agyPrompts(workspace) {
+  return agyEvents(workspace)
     .filter(event => event.event === "client" && event.message?.method === "session/prompt")
     .map(event => (event.message.params?.prompt || []).filter(b => b.type === "text").map(b => b.text).join("\n"));
 }
+
+const agySteers = (workspace) => agyEvents(workspace).filter(event => event.event === "steer");
 
 async function answeredGeminiAgentThread(workspace, turns) {
   agyPlan(workspace, { sessionIds: [GEMINI_SESSION_ID], turns: [{ reply: "on it" }, ...turns] });
@@ -891,17 +897,16 @@ db.commit()`, path.join(supervisorStateDir(workspace), "threads.sqlite3"), OWNER
   await shows(workspace, ["boot-message-1 ✅"]);
 }
 
-test("Gemini thread: an agent-started turn that starts and ends never settles a pending ⏳ on the owner's latest input", async () => {
+test("Gemini thread: a paused agent-started turn never settles pending ⏳, and owner input steering into a running agent-started turn settles ⏳ when that turn ends", async () => {
   const workspace = agentThreadWorkspace();
   const gateAgent1 = path.join(workspace.tmpDir, "gate-agent-1");
   const gateOwner1 = path.join(workspace.tmpDir, "gate-owner-1");
   const gateAgent2 = path.join(workspace.tmpDir, "gate-agent-2");
-  const gateOwner2 = path.join(workspace.tmpDir, "gate-owner-2");
+  const activityPath = path.join(workspace.routerStateDir, "launches", "demo", "threads", THREAD_ID, "activity.json");
   await answeredGeminiAgentThread(workspace, [
     { holdUntilFile: gateAgent1, text: "agent checked" },
     { holdUntilFile: gateOwner1, reply: "owner paused done" },
-    { holdUntilFile: gateAgent2, text: "agent checked 2" },
-    { holdUntilFile: gateOwner2, reply: "owner queued done" },
+    { holdUntilFile: gateAgent2, reply: "handled both" },
   ]);
   const beta = await connectAgentSender(workspace, "beta");
 
@@ -933,25 +938,35 @@ test("Gemini thread: an agent-started turn that starts and ends never settles a 
   await waitFor(() => agyPrompts(workspace).length === 3, () => "Gemini owner-paused-1 prompt", 15000);
   fs.writeFileSync(gateOwner1, "go");
   await shows(workspace, ["boot-message-1 ✅", "owner-paused-1 ✅"]);
+  await idle(workspace);
 
-  // 2. Owner message queued naturally behind a running agent-started turn (ACP
-  //    cannot steer): ending the agent-started turn must not settle ⏳, and the
-  //    owner's queued turn settles ⏳ into ✅ when it finishes.
+  // 2. Owner input steering into a running agent-started turn clears
+  //    turn_agent_started and settles ⏳ into ✅ when the steered turn finishes.
   const { record: record2 } = await sendAgentRequestToThread(workspace, beta, {
     text: "Check worker queue",
     idempotencyKey: "gemini-ac1-req-2",
   });
   await waitFor(() => agyPrompts(workspace).length === 4, () => "Gemini agent prompt 2", 15000);
+  await waitFor(
+    () => {
+      if (!fs.existsSync(activityPath)) return false;
+      const activity = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+      return activity.turn_running === true && activity.turn_agent_started === true;
+    },
+    () => "agent-started activity.json before steer",
+    10000,
+  );
 
-  threadMessage(workspace, "owner-queued-2", "also check migrations");
-  await shows(workspace, ["boot-message-1 ✅", "owner-paused-1 ✅", "owner-queued-2 ⏳"]);
+  threadMessage(workspace, "owner-steer-2", "also check migrations");
+  await waitFor(() => agySteers(workspace).length === 1, () => "Gemini owner steer into agent turn", 15000);
+  await shows(workspace, ["boot-message-1 ✅", "owner-paused-1 ✅", "owner-steer-2 ⏳"]);
+  const duringSteer = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+  assert.equal(duringSteer.turn_running, true);
+  assert.equal(Boolean(duringSteer.turn_agent_started), false);
+
   fs.writeFileSync(gateAgent2, "go");
-  await waitFor(() => agyPrompts(workspace).length === 5, () => "Gemini owner-queued-2 prompt", 15000);
-  await pause(600);
-  assert.deepEqual(shown(workspace), ["boot-message-1 ✅", "owner-paused-1 ✅", "owner-queued-2 ⏳"]);
-
-  fs.writeFileSync(gateOwner2, "go");
-  await shows(workspace, ["boot-message-1 ✅", "owner-paused-1 ✅", "owner-queued-2 ✅"]);
+  await shows(workspace, ["boot-message-1 ✅", "owner-paused-1 ✅", "owner-steer-2 ✅"]);
+  await idle(workspace);
   assert.deepEqual(markCalls(workspace).filter(call => call.messageId === record1.id || call.messageId === record2.id), []);
 
   // Injected webhook and root-bot record posts never receive turn marks in a Gemini thread either.
@@ -968,7 +983,7 @@ test("Gemini thread: an agent-started turn that starts and ends never settles a 
     author: { id: BOT_USER_ID, username: "root", bot: true },
   });
   threadMessage(workspace, "gemini-owner-after-records", "thanks, proceed");
-  await shows(workspace, ["boot-message-1 ✅", "gemini-owner-after-records ✅", "owner-paused-1 ✅", "owner-queued-2 ✅"]);
+  await shows(workspace, ["boot-message-1 ✅", "gemini-owner-after-records ✅", "owner-paused-1 ✅", "owner-steer-2 ✅"]);
   assert.deepEqual(
     markCalls(workspace).filter(call => call.messageId === "gemini-record-webhook-1" || call.messageId === "gemini-record-root-1"),
     [],

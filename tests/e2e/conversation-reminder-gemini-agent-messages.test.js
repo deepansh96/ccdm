@@ -35,6 +35,7 @@ test.afterEach(cleanup);
 
 const WIN = process.platform === "win32";
 const owner = { id: OWNER_ID, username: "Owner" };
+const guest = { id: "guest-id", username: "Guest" };
 const THREAD_A = "1700000000000405201";
 const BOT_USER_ID = "fixture-bot-user-id";
 
@@ -122,6 +123,22 @@ const promptTexts = (dir) => agyEvents(dir)
 
 const mcpCalls = (dir, name = null) => agyEvents(dir)
   .filter((event) => event.event === "mcp-call" && (name === null || event.name === name));
+
+const turnStarts = (dir) => agyEvents(dir).filter((event) => event.event === "turn-start");
+const turnEnds = (dir) => agyEvents(dir).filter((event) => event.event === "turn-end");
+const steers = (dir) => agyEvents(dir).filter((event) => event.event === "steer");
+const waitForTurnEnd = (dir, count, timeoutMs = 15000) => waitFor(
+  () => turnEnds(dir).length >= count,
+  () => `expected ${count} turn-end(s) in ${dir}, saw ${turnEnds(dir).length}`,
+  timeoutMs,
+);
+
+function registeredContextFile(dir) {
+  const created = agyEvents(dir)
+    .find((event) => event.event === "client" && event.message?.method === "session/new")?.message;
+  const env = created?.params?.mcpServers?.[0]?.env ?? [];
+  return env.find((entry) => entry.name === "CCDM_REMINDER_CONTEXT_FILE")?.value ?? null;
+}
 
 async function service(context, name) {
   const result = await runScript(context.workspace, "scripts/conversation-reminder-service.py", {
@@ -313,6 +330,7 @@ test("Gemini channel Agent Messages leave reminder state unchanged across reques
   // Seed beta with an owner interaction and leave it open-paused.
   injectDiscordMessage(workspace, { id: "beta-owner-1", channelId: "beta-channel", author: owner, content: "stand by" });
   await waitFor(() => promptTexts(betaAgyDir).length === 1, () => "beta seed prompt", 15000);
+  await waitForTurnEnd(betaAgyDir, 1);
   await waitForStatus(context, (current) => current.conversations.beta.last_ack_message_id === "beta-owner-1", "beta seeded");
   const betaBefore = (await service(context, "status")).conversations.beta;
   assert.equal(betaBefore.state, "open-paused");
@@ -397,6 +415,8 @@ test("Gemini channel Agent Messages leave reminder state unchanged across reques
   assert.deepEqual(eyesIn(workspace, "beta-channel"), []);
 
   // Notice-started turn (expired request) + text-reply fallback during Agent Request:
+  await waitForTurnEnd(demoAgyDir, 2);
+  await waitForTurnEnd(betaAgyDir, 2);
   injectDiscordMessage(workspace, { id: "beta-owner-2", channelId: "beta-channel", author: owner, content: "ping demo briefly" });
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
@@ -432,7 +452,7 @@ test("Gemini channel Agent Messages leave reminder state unchanged across reques
   await betaBridge.stop();
 });
 
-test("an owner message queued behind an agent-started Gemini channel turn starts an ordinary turn that arms a reminder, and a closed channel stays closed", async () => {
+test("owner steer into an agent-started Gemini channel turn creates reminder context and arms a reminder (guest steer does not), and a closed channel stays closed", async () => {
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"]);
@@ -445,24 +465,20 @@ test("an owner message queued behind an agent-started Gemini channel turn starts
 
   agyPlan(demoAgyDir, {
     turns: [
-      // Turn 1 (Agent Request from beta): held while owner message queues behind it, then posts via text-reply fallback.
+      // Turn 1 (Agent Request from beta): held until guest & owner steer, then replies via MCP tool.
       {
         holdUntilFile: releaseHeldRequest,
-        text: "Demo fallback during held agent request",
-      },
-      // Turn 2 (queued owner message): starts its own ordinary turn and answers owner via MCP reply.
-      {
         mcpCalls: [
-          { name: "reply", args: { text: "Demo answered queued owner", conversation_disposition: "progress" }, withScopeToken: true },
+          { name: "reply", args: { text: "Demo reply after owner steer", conversation_disposition: "progress" }, withScopeToken: true },
         ],
       },
-      // Turn 3 (owner trigger to ping closed beta): sends Agent Request to beta.
+      // Turn 2 (owner trigger to ping closed beta): sends Agent Request to beta.
       {
         mcpCalls: [
           { name: "send_agent_request", args: { target: "beta", text: "Still closed?" }, withScopeToken: true },
         ],
       },
-      // Turn 4 (Agent Reply from closed beta): silent.
+      // Turn 3 (Agent Reply from closed beta): silent.
       {},
     ],
   });
@@ -472,7 +488,7 @@ test("an owner message queued behind an agent-started Gemini channel turn starts
       // Turn 1 (owner trigger): sends Agent Request to demo.
       {
         mcpCalls: [
-          { name: "send_agent_request", args: { target: "demo", text: "Hold Gemini for queue test" }, withScopeToken: true },
+          { name: "send_agent_request", args: { target: "demo", text: "Hold Gemini for steer test" }, withScopeToken: true },
         ],
       },
       // Turn 2 (Agent Request while closed): posts reply + send_agent_reply.
@@ -491,61 +507,66 @@ test("an owner message queued behind an agent-started Gemini channel turn starts
   await betaBridge.waitForOutput(/Gemini-Discord bridge running/, 15000);
 
   const stopWorker = await startReminderWorker(context, ["demo", "beta"]);
+  const demoContextFile = registeredContextFile(demoAgyDir);
+  assert.ok(demoContextFile, "expected demo reminder context file in MCP config");
 
   // Beta sends an Agent Request to demo; demo starts its held agent-started turn.
   injectDiscordMessage(workspace, { id: "beta-ask-q", channelId: "beta-channel", author: owner, content: "ping demo" });
-  await waitFor(() => promptTexts(demoAgyDir).length === 1, () => "demo held agent request prompt", 15000);
-  assert.match(promptTexts(demoAgyDir)[0], /^\[Agent Request req-[0-9a-f]{12} from beta-gemini\]/);
+  await waitFor(() => turnStarts(demoAgyDir).length === 1, () => "demo held agent request prompt", 15000);
+  await waitForTurnEnd(betaAgyDir, 1);
+  assert.match(turnStarts(demoAgyDir)[0].text, /^\[Agent Request req-[0-9a-f]{12} from beta-gemini\]/);
+  assert.equal(fs.existsSync(demoContextFile), false, "agent-started turn must have no reminder context before steer");
 
-  // Owner message arrives during the agent-started turn -> queues with ⏳.
-  injectDiscordMessage(workspace, { id: "demo-owner-queued", channelId: "demo-channel", author: owner, content: "owner follow-up" });
+  // Guest steers into the agent-started turn: must NOT create reminder context.
+  injectDiscordMessage(workspace, { id: "demo-guest-steer", channelId: "demo-channel", author: guest, content: "guest steer" });
+  await waitFor(() => steers(demoAgyDir).length === 1, () => "guest steer into agent turn", 10000);
+  await demoBridge.waitForOutput(/\[steer\] Injected into active turn /, 10000);
+  assert.equal(fs.existsSync(demoContextFile), false, "guest steer must not create reminder context");
+
+  // Owner steers into the same agent-started turn: MUST create reminder context!
+  injectDiscordMessage(workspace, { id: "demo-owner-steer", channelId: "demo-channel", author: owner, content: "owner steer" });
+  await waitFor(() => steers(demoAgyDir).length === 2, () => "owner steer into agent turn", 10000);
   await waitFor(
-    () => (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
-      .some((r) => r.messageId === "demo-owner-queued" && decodeURIComponent(r.emoji) === "⏳"),
-    () => "queued owner ⏳ reaction",
-    10000,
+    () => fs.existsSync(demoContextFile),
+    () => `owner steer to create reminder context ${demoContextFile}`,
+    5000,
   );
-  assert.equal(promptTexts(demoAgyDir).length, 1);
+  assert.equal(turnStarts(demoAgyDir).length, 1);
 
-  // Release the held agent-started turn: it finishes with no receipt/completion, then the queued owner message
-  // runs as its own ordinary turn and arms demo's reminder.
+  // Release the held turn: its MCP reply records a receipt and turn completion arms demo's reminder.
   fs.writeFileSync(releaseHeldRequest, "go\n");
+  await waitForTurnEnd(demoAgyDir, 1);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "demo-channel" && m.content === "Demo fallback during held agent request")
-      && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-        .some((m) => m.channelId === "demo-channel" && m.content === "Demo answered queued owner"),
-    () => "agent fallback and queued owner reply posted",
+      .some((m) => m.channelId === "demo-channel" && m.content === "Demo reply after owner steer"),
+    () => "post-steer owner reply posted",
     20000,
   );
-  const demoPrompts = promptTexts(demoAgyDir);
-  assert.equal(demoPrompts.length, 2, JSON.stringify(demoPrompts));
-  assert.equal(demoPrompts[1], "owner follow-up");
 
-  const ownerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
-    (m) => m.channelId === "demo-channel" && m.content === "Demo answered queued owner",
+  const postSteerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Demo reply after owner steer",
   );
-  assert.ok(ownerReply);
+  assert.ok(postSteerReply);
 
   const armed = await waitForStatus(
     context,
     (current) => current.conversations.demo.state === "awaiting-owner",
-    "demo armed on queued owner turn",
+    "demo armed after owner steer",
   );
-  assert.equal(armed.conversations.demo.current_interaction_id, "demo-owner-queued");
-  assert.equal(armed.conversations.demo.response_message_id, ownerReply.id);
+  assert.equal(armed.conversations.demo.current_interaction_id, "demo-owner-steer");
+  assert.equal(armed.conversations.demo.response_message_id, postSteerReply.id);
   const demoEvents = (await projectReadiness(context, "demo")).events;
   assert.deepEqual(
     demoEvents.filter((e) => e.event_type === "response_delivered").map((e) => e.message_id),
-    [ownerReply.id],
+    [postSteerReply.id],
   );
   assert.deepEqual(
     demoEvents.filter((e) => e.event_type === "turn_completed").map((e) => e.delivered_message_ids),
-    [[ownerReply.id]],
+    [[postSteerReply.id]],
   );
 
   context.setClockMinutes(61);
-  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 1, "demo reminder after queued turn");
+  await waitForStatus(context, (current) => current.conversations.demo.consecutive_reminders === 1, "demo reminder after steer");
   assert.equal(eyesIn(workspace, "demo-channel").length, 1);
 
   // Close beta with /close, then have demo send an Agent Request to beta's live session:
@@ -555,7 +576,7 @@ test("an owner message queued behind an agent-started Gemini channel turn starts
   const closedRevision = closedBeta.conversations.beta.revision;
 
   injectDiscordMessage(workspace, { id: "demo-ping-closed-q", channelId: "demo-channel", author: owner, content: "ping closed beta" });
-  await waitFor(() => promptTexts(demoAgyDir).length === 4, () => "demo received reply from closed beta", 20000);
+  await waitForTurnEnd(demoAgyDir, 3, 20000);
   context.setClockMinutes(122);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
@@ -580,7 +601,7 @@ test("an owner message queued behind an agent-started Gemini channel turn starts
   await betaBridge.stop();
 });
 
-test("Gemini Thread Conversations isolate Agent Messages from reminders, keep armed reminders recurring, arm on queued owner turn, and keep closed threads closed", async () => {
+test("Gemini Thread Conversations isolate Agent Messages from reminders, keep armed reminders recurring, arm on owner steer, and keep closed threads closed", async () => {
   const context = geminiReminderWorkspace();
   const { workspace } = context;
   await routerWithWebhooks(workspace, ["demo", "beta"], {
@@ -615,19 +636,15 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
       {
         text: "Thread A fallback during expiry notice",
       },
-      // Turn 5 (Agent Request from beta): held while owner queues behind it, then posts via text-reply fallback.
+      // Turn 5 (Agent Request from beta): held until guest & owner steer, then answers owner (arms THREAD_A reminder) AND sends Agent Request to beta.
       {
         holdUntilFile: releaseThreadHeldReq,
-        text: "Thread A fallback during held request",
-      },
-      // Turn 6 (queued owner message): answers owner (arms THREAD_A reminder) AND sends Agent Request to beta.
-      {
         mcpCalls: [
-          { name: "reply", args: { text: "Thread A answered queued owner", conversation_disposition: "progress" }, withScopeToken: true },
+          { name: "reply", args: { text: "Thread A answered steered owner", conversation_disposition: "progress" }, withScopeToken: true },
           { name: "send_agent_request", args: { target: "beta", text: "Check after arming thread" }, withScopeToken: true },
         ],
       },
-      // Turn 7 (Agent Reply from beta): text-reply fallback during reply turn (must not disturb armed reminder).
+      // Turn 6 (Agent Reply from beta): text-reply fallback during reply turn (must not disturb armed reminder).
       {
         text: "Thread A fallback during reply turn",
       },
@@ -646,7 +663,7 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
       {},
       // Turn 3 (expiring Agent Request from THREAD_A): silent (no send_agent_reply, so it expires).
       {},
-      // Turn 4 (owner): sends Agent Request to THREAD_A (for held/queued owner test).
+      // Turn 4 (owner): sends Agent Request to THREAD_A (for held/steered owner test).
       {
         mcpCalls: [
           { name: "send_agent_request", args: { target: `demo/${THREAD_A}`, text: "Hold Gemini thread A" }, withScopeToken: true },
@@ -686,7 +703,10 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
   await waitForThreadRow(workspace, THREAD_A, (row) => row.provider === "gemini");
   injectDiscordMessage(workspace, { id: "thread-a-boot-1", channelId: THREAD_A, author: owner, content: "open Gemini thread A" });
   await waitForThreadRow(workspace, THREAD_A, (row) => row.state === "live");
-  await waitFor(() => promptTexts(threadAgyDir).length === 1, () => "thread A bootstrap prompt", 15000);
+  await waitForTurnEnd(threadAgyDir, 1);
+  const threadContextFile = registeredContextFile(threadAgyDir);
+  assert.ok(threadContextFile, "expected thread A reminder context file in MCP config");
+
   const statusAfterBoot = await waitForStatus(
     context,
     (current) => current.conversations.demo.threads?.[THREAD_A]?.last_ack_message_id === "thread-a-boot-1",
@@ -698,7 +718,8 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
 
   // 1. Beta sends Agent Request to THREAD_A -> THREAD_A posts MCP reply (input-needed) + send_agent_reply -> unchanged!
   injectDiscordMessage(workspace, { id: "beta-req-1", channelId: "beta-channel", author: owner, content: "ask thread A" });
-  await waitFor(() => promptTexts(betaAgyDir).length === 2, () => "beta received thread A reply", 20000);
+  await waitForTurnEnd(betaAgyDir, 2, 20000);
+  await waitForTurnEnd(threadAgyDir, 2, 20000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === THREAD_A && m.content === "Thread A tool reply during request"),
@@ -719,6 +740,8 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
     () => "thread A notice fallback posted",
     20000,
   );
+  await waitForTurnEnd(threadAgyDir, 4, 20000);
+  await waitForTurnEnd(betaAgyDir, 3, 20000);
   const afterThreadNotice = await waitForStatus(
     context,
     (current) => current.conversations.demo.threads?.[THREAD_A]?.last_ack_message_id === "thread-a-owner-2",
@@ -733,47 +756,54 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
     ["open-paused", null, null],
   );
 
-  // 3. Owner message queued behind held agent-started turn in THREAD_A starts an ordinary turn, arms reminder,
-  //    sends Agent Request to beta, handles beta's Agent Reply via fallback, and armed reminder recurs at +61m/+182m!
+  // 3. Owner steer into a held agent-started turn in THREAD_A creates reminder context (guest steer does not),
+  //    arms reminder, sends Agent Request to beta, handles beta's Agent Reply via fallback, and recurs at +61m/+182m!
   injectDiscordMessage(workspace, { id: "beta-req-hold", channelId: "beta-channel", author: owner, content: "hold thread A" });
-  await waitFor(() => promptTexts(threadAgyDir).length === 5, () => "thread A held agent prompt", 15000);
+  await waitFor(() => turnStarts(threadAgyDir).length === 5, () => "thread A held agent prompt", 15000);
+  await waitForTurnEnd(betaAgyDir, 4, 15000);
+  assert.equal(fs.existsSync(threadContextFile), false, "agent-started thread turn must have no reminder context before steer");
 
-  injectDiscordMessage(workspace, { id: "thread-a-owner-queued", channelId: THREAD_A, author: owner, content: "owner queued in thread A" });
+  injectDiscordMessage(workspace, { id: "thread-a-guest-steer", channelId: THREAD_A, author: guest, content: "guest steer in thread A" });
+  await waitFor(() => steers(threadAgyDir).length === 1, () => "thread A guest steer", 10000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(fs.existsSync(threadContextFile), false, "guest steer in thread must not create reminder context");
+
+  injectDiscordMessage(workspace, { id: "thread-a-owner-steer", channelId: THREAD_A, author: owner, content: "owner steer in thread A" });
+  await waitFor(() => steers(threadAgyDir).length === 2, () => "thread A owner steer", 10000);
   await waitFor(
-    () => (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
-      .some((r) => r.messageId === "thread-a-owner-queued" && decodeURIComponent(r.emoji) === "⏳"),
-    () => "thread A queued owner ⏳ reaction",
-    10000,
+    () => fs.existsSync(threadContextFile),
+    () => `thread A owner steer to create reminder context ${threadContextFile}`,
+    5000,
   );
 
   fs.writeFileSync(releaseThreadHeldReq, "go\n");
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === THREAD_A && m.content === "Thread A fallback during held request")
-      && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-        .some((m) => m.channelId === THREAD_A && m.content === "Thread A answered queued owner")
+      .some((m) => m.channelId === THREAD_A && m.content === "Thread A answered steered owner")
       && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
         .some((m) => m.channelId === THREAD_A && m.content === "Thread A fallback during reply turn"),
-    () => "thread A held fallback, queued owner reply, and reply-turn fallback posted",
+    () => "thread A post-steer owner reply and reply-turn fallback posted",
     25000,
   );
+  await waitForTurnEnd(threadAgyDir, 6, 20000);
+  await waitForTurnEnd(betaAgyDir, 5, 20000);
 
   const threadAOwnerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
-    (m) => m.channelId === THREAD_A && m.content === "Thread A answered queued owner",
+    (m) => m.channelId === THREAD_A && m.content === "Thread A answered steered owner",
   );
   assert.ok(threadAOwnerReply);
 
   const threadAArmed = await waitForStatus(
     context,
     (current) => current.conversations.demo.threads?.[THREAD_A]?.state === "awaiting-owner",
-    "thread A armed on queued owner turn",
+    "thread A armed on steered owner turn",
   );
   assert.deepEqual(
     [
       threadAArmed.conversations.demo.threads[THREAD_A].current_interaction_id,
       threadAArmed.conversations.demo.threads[THREAD_A].response_message_id,
     ],
-    ["thread-a-owner-queued", threadAOwnerReply.id],
+    ["thread-a-owner-steer", threadAOwnerReply.id],
   );
 
   // Armed reminder in THREAD_A recurs on schedule (+61m and +182m), unaffected by the Agent Reply fallback turn.
@@ -810,7 +840,7 @@ test("Gemini Thread Conversations isolate Agent Messages from reminders, keep ar
   await betaBridge.stop();
 });
 
-test("cross-machine Agent Messages in a Gemini channel isolate request, reply, failure notice, and expiry notice turns from Conversation Reminders, keep armed reminders recurring, arm on queued owner input, and keep closed channels closed", async () => {
+test("cross-machine Agent Messages in a Gemini channel isolate request, reply, failure notice, and expiry notice turns from Conversation Reminders, keep armed reminders recurring, restore receipts on owner steer, and keep closed channels closed", async () => {
   const peerChannelId = "peer-channel-gemini-rem";
   const macBotId = "111222333444555644";
   const winBotId = "999888777666555444";
@@ -969,18 +999,14 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
           { name: "reply", args: { text: "Gemini reply during peer expiry notice", conversation_disposition: "progress" }, withScopeToken: true },
         ],
       },
-      // Turn 8 (held peer request): held while owner message queues behind it, then posts via text-reply fallback.
+      // Turn 8 (held peer request): waits for guest + owner steer, then replies via MCP tool.
       {
         holdUntilFile: releaseHeldPeerReq,
-        text: "Gemini fallback during held peer request",
-      },
-      // Turn 9 (queued owner message): starts its own ordinary turn and answers owner via MCP reply.
-      {
         mcpCalls: [
-          { name: "reply", args: { text: "Gemini answered queued owner after peer turn", conversation_disposition: "progress" }, withScopeToken: true },
+          { name: "reply", args: { text: "Gemini reply after owner peer steer", conversation_disposition: "progress" }, withScopeToken: true },
         ],
       },
-      // Turn 10 (peer request while closed): posts reply + send_agent_reply.
+      // Turn 9 (peer request while closed): posts reply + send_agent_reply.
       {
         mcpCalls: [
           { name: "reply", args: { text: "Gemini reply while closed on peer request", conversation_disposition: "progress" }, withScopeToken: true },
@@ -994,6 +1020,8 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
   await demoBridge.waitForOutput(/Gemini-Discord bridge running/, 15000);
 
   const stopWorker = await startReminderWorker(context, ["demo"]);
+  const demoContextFile = registeredContextFile(demoAgyDir);
+  assert.ok(demoContextFile, "expected demo reminder context file in MCP config");
 
   // 1. Peer request-started turn sends no receipt/turn_completed and arms no reminder.
   const req1 = await betaRequest("agent_request", {
@@ -1007,6 +1035,7 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
     () => `beta-win reply 1: ${JSON.stringify(betaEvents())}`,
     20000,
   );
+  await waitForTurnEnd(demoAgyDir, 1, 15000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === "demo-channel" && m.content === "Gemini reply during peer request"),
@@ -1037,6 +1066,7 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
     idempotency_key: "gemini-peer-rem-reply-1",
   });
   assert.equal(winRep.ok, true, JSON.stringify(winRep));
+  await waitForTurnEnd(demoAgyDir, 3, 20000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during peer reply turn"),
@@ -1067,6 +1097,7 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
 
   // 3. Peer failure notice-started turn (not_accepted) sends no receipt or turn_completed.
   injectDiscordMessage(workspace, { id: "gemini-peer-owner-2", channelId: "demo-channel", author: owner, content: "ping unaccepted" });
+  await waitForTurnEnd(demoAgyDir, 5, 20000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during peer failure notice"),
@@ -1083,6 +1114,7 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
 
   // 4. Peer expiry notice-started turn sends no receipt or turn_completed.
   injectDiscordMessage(workspace, { id: "gemini-peer-owner-3", channelId: "demo-channel", author: owner, content: "ping expiring" });
+  await waitForTurnEnd(demoAgyDir, 7, 20000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
       .some((m) => m.channelId === "demo-channel" && m.content === "Gemini reply during peer expiry notice"),
@@ -1097,43 +1129,44 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
     [ownerReply.id],
   );
 
-  // 5. Owner message queued behind a held peer agent-started turn starts an ordinary turn that restores receipts.
+  // 5. Owner steer into a held peer agent-started turn restores reminder receipts (guest does not).
   const reqHeld = await betaRequest("agent_request", {
     target: "mac:demo",
-    text: "Hold peer request for queued owner",
+    text: "Hold peer request for steer",
     idempotency_key: "gemini-peer-rem-held-1",
   });
   assert.equal(reqHeld.ok, true, JSON.stringify(reqHeld));
-  await waitFor(() => promptTexts(demoAgyDir).length === 8, () => "gemini held peer request prompt", 15000);
-  assert.match(promptTexts(demoAgyDir)[7], /^\[Agent Request req-[0-9a-f]{12} from beta-win-codex @ win\]/);
+  await waitFor(() => turnStarts(demoAgyDir).length === 8, () => "gemini held peer request prompt", 15000);
+  assert.match(turnStarts(demoAgyDir)[7].text, /^\[Agent Request req-[0-9a-f]{12} from beta-win-codex @ win\]/);
+  assert.equal(fs.existsSync(demoContextFile), false, "peer agent-started turn must have no reminder context before steer");
 
-  injectDiscordMessage(workspace, { id: "gemini-peer-owner-queued", channelId: "demo-channel", author: owner, content: "owner queued behind peer" });
-  await waitFor(
-    () => (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
-      .some((r) => r.messageId === "gemini-peer-owner-queued" && decodeURIComponent(r.emoji) === "⏳"),
-    () => "queued owner ⏳ reaction",
-    10000,
-  );
+  injectDiscordMessage(workspace, { id: "gemini-peer-guest-steer", channelId: "demo-channel", author: guest, content: "guest steer" });
+  await waitFor(() => steers(demoAgyDir).length === 1, () => "guest peer steer", 10000);
+  await demoBridge.waitForOutput(/\[steer\] Injected into active turn /, 10000);
+  assert.equal(fs.existsSync(demoContextFile), false, "guest steer must not create reminder context");
+
+  injectDiscordMessage(workspace, { id: "gemini-peer-owner-steer", channelId: "demo-channel", author: owner, content: "owner steer" });
+  await waitFor(() => steers(demoAgyDir).length === 2, () => "owner peer steer", 10000);
+  await waitFor(() => fs.existsSync(demoContextFile), () => "owner steer creates reminder context", 5000);
 
   fs.writeFileSync(releaseHeldPeerReq, "go\n");
+  await waitForTurnEnd(demoAgyDir, 8, 20000);
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini fallback during held peer request")
-      && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-        .some((m) => m.channelId === "demo-channel" && m.content === "Gemini answered queued owner after peer turn"),
-    () => "gemini held fallback and queued owner reply",
+      .some((m) => m.channelId === "demo-channel" && m.content === "Gemini reply after owner peer steer"),
+    () => "gemini post-steer reply",
     20000,
   );
-  const queuedOwnerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
-    (m) => m.channelId === "demo-channel" && m.content === "Gemini answered queued owner after peer turn",
+  const steerOwnerReply = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Gemini reply after owner peer steer",
   );
-  assert.ok(queuedOwnerReply);
-  const armedAfterQueue = await waitForStatus(
+  assert.ok(steerOwnerReply);
+  const armedAfterSteer = await waitForStatus(
     context,
-    (current) => current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "gemini-peer-owner-queued",
-    "gemini armed after queued owner",
+    (current) => current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "gemini-peer-owner-steer",
+    "gemini armed after peer owner steer",
   );
-  assert.equal(armedAfterQueue.conversations.demo.response_message_id, queuedOwnerReply.id);
+  assert.equal(armedAfterSteer.conversations.demo.response_message_id, steerOwnerReply.id);
 
   // 6. Closed Conversation stays closed through a cross-machine exchange.
   injectDiscordMessage(workspace, { id: "gemini-peer-close", channelId: "demo-channel", author: owner, content: "/close" });
@@ -1152,7 +1185,10 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
     () => `beta-win closed reply: ${JSON.stringify(betaEvents())}`,
     20000,
   );
-  await waitFor(() => promptTexts(demoAgyDir).length === 10, () => "gemini closed peer turn", 15000);
+  await waitForTurnEnd(demoAgyDir, 9, 15000);
+  assert.equal(turnStarts(demoAgyDir).length, 9);
+  assert.equal(steers(demoAgyDir).length, 2);
+  assert.equal(promptTexts(demoAgyDir).length, 11);
   context.setClockMinutes(61 + 121 + 61);
   const afterClosed = await service(context, "status");
   assert.deepEqual(
@@ -1160,6 +1196,159 @@ test("cross-machine Agent Messages in a Gemini channel isolate request, reply, f
     ["closed", closedRev, null],
   );
   assert.equal(eyesIn(workspace, "demo-channel").length, eyesBeforeClose);
+
+  await stopWorker();
+  await demoBridge.stop();
+});
+
+test("owner steer answering an input-needed MCP reply writes updated active context first, emits work_resumed with M1's interaction_id, and does not re-arm pendingInputNeededResumeTurnId", async () => {
+  const context = geminiReminderWorkspace();
+  const { workspace } = context;
+  await routerWithWebhooks(workspace, ["demo"]);
+  writeProjectKey(workspace, "demo", "demo-input-needed-key");
+
+  const demoAgyDir = path.join(workspace.tmpRoot, "agy-demo-input-needed");
+  const releaseTurn1 = path.join(workspace.tmpRoot, "release-input-needed-turn1");
+  agyPlan(demoAgyDir, {
+    turns: [
+      {
+        preSteerMcpCalls: [
+          { name: "reply", args: { text: "Which environment should I deploy to?", conversation_disposition: "input-needed" }, withScopeToken: true },
+        ],
+        holdUntilFile: releaseTurn1,
+        mcpCalls: [
+          { name: "reply", args: { text: "Deploying to staging now.", conversation_disposition: "progress" }, withScopeToken: true },
+        ],
+      },
+      {
+        mcpCalls: [
+          { name: "reply", args: { text: "All finished.", conversation_disposition: "progress" }, withScopeToken: true },
+        ],
+      },
+    ],
+  });
+
+  const demoBridge = spawnGeminiBridge(context, { project: "demo", channelId: "demo-channel", agyDir: demoAgyDir });
+  await demoBridge.waitForOutput(/Gemini-Discord bridge running/, 15000);
+  const stopWorker = await startReminderWorker(context, ["demo"]);
+  const demoContextFile = registeredContextFile(demoAgyDir);
+  assert.ok(demoContextFile, "expected demo reminder context file in MCP config");
+
+  injectDiscordMessage(workspace, { id: "owner-m1", channelId: "demo-channel", author: owner, content: "deploy the release" });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Which environment should I deploy to?"),
+    () => "input-needed question posted",
+    15000,
+  );
+  const beforeSteerCtx = JSON.parse(fs.readFileSync(demoContextFile, "utf8"));
+  assert.equal(beforeSteerCtx.interaction_id, "owner-m1");
+
+  // Owner steers with the answer while Turn 1 is still active.
+  injectDiscordMessage(workspace, { id: "owner-m2", channelId: "demo-channel", author: owner, content: "staging please" });
+  await waitFor(() => steers(demoAgyDir).length === 1, () => "owner steer answering input-needed", 10000);
+  await demoBridge.waitForOutput(/\[steer\] Injected into active turn /, 10000);
+
+  // Active context file must already be updated to owner-m2.
+  const afterSteerCtx = JSON.parse(fs.readFileSync(demoContextFile, "utf8"));
+  assert.equal(afterSteerCtx.interaction_id, "owner-m2");
+  assert.equal(afterSteerCtx.source_message_id, "owner-m2");
+  assert.equal(afterSteerCtx.provider_turn_id, beforeSteerCtx.provider_turn_id);
+
+  // work_resumed must be emitted with M1's interaction_id and M2's source_message_id.
+  await waitFor(async () => {
+    const events = (await projectReadiness(context, "demo")).events;
+    return events.some((e) => e.event_type === "work_resumed" && e.interaction_id === "owner-m1" && e.source_message_id === "owner-m2");
+  }, () => "work_resumed with M1 interaction_id", 15000);
+
+  // Finish Turn 1: final reply attributes to owner-m2 and arms reminder; finalizeTurn must NOT re-arm pendingInputNeededResumeTurnId.
+  fs.writeFileSync(releaseTurn1, "go\n");
+  await waitForTurnEnd(demoAgyDir, 1, 15000);
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .some((m) => m.channelId === "demo-channel" && m.content === "Deploying to staging now."),
+    () => "post-steer progress reply",
+    15000,
+  );
+  const reply2 = readState(workspace.stateDir).fixtures.discord.messages.find(
+    (m) => m.channelId === "demo-channel" && m.content === "Deploying to staging now.",
+  );
+  const armed = await waitForStatus(
+    context,
+    (current) => current.conversations.demo.state === "awaiting-owner" && current.conversations.demo.current_interaction_id === "owner-m2",
+    "demo armed on owner-m2",
+  );
+  assert.equal(armed.conversations.demo.response_message_id, reply2.id);
+
+  // Turn 2: a fresh owner message must NOT emit a second work_resumed from Turn 1's already-resumed question.
+  injectDiscordMessage(workspace, { id: "owner-m3", channelId: "demo-channel", author: owner, content: "thanks, anything else?" });
+  await waitForTurnEnd(demoAgyDir, 2, 15000);
+  await waitForStatus(
+    context,
+    (current) => current.conversations.demo.current_interaction_id === "owner-m3" && current.conversations.demo.state === "awaiting-owner",
+    "demo armed on owner-m3",
+  );
+  const allEvents = (await projectReadiness(context, "demo")).events;
+  const resumedEvents = allEvents.filter((e) => e.event_type === "work_resumed");
+  assert.equal(resumedEvents.length, 1, `expected exactly one work_resumed, got: ${JSON.stringify(resumedEvents)}`);
+  assert.equal(resumedEvents[0].interaction_id, "owner-m1");
+  assert.equal(resumedEvents[0].source_message_id, "owner-m2");
+
+  await stopWorker();
+  await demoBridge.stop();
+});
+
+test("guest steer into an ordinary owner Gemini turn does not overwrite activeReminderContext.interaction_id", async () => {
+  const context = geminiReminderWorkspace();
+  const { workspace } = context;
+  await routerWithWebhooks(workspace, ["demo"]);
+  writeProjectKey(workspace, "demo", "demo-guest-steer-key");
+
+  const demoAgyDir = path.join(workspace.tmpRoot, "agy-demo-guest-steer");
+  const releaseTurn1 = path.join(workspace.tmpRoot, "release-guest-steer-turn1");
+  agyPlan(demoAgyDir, {
+    turns: [
+      {
+        holdUntilFile: releaseTurn1,
+        mcpCalls: [
+          { name: "reply", args: { text: "Answered owner despite guest steer", conversation_disposition: "progress" }, withScopeToken: true },
+        ],
+      },
+    ],
+  });
+
+  const demoBridge = spawnGeminiBridge(context, { project: "demo", channelId: "demo-channel", agyDir: demoAgyDir });
+  await demoBridge.waitForOutput(/Gemini-Discord bridge running/, 15000);
+  const stopWorker = await startReminderWorker(context, ["demo"]);
+  const demoContextFile = registeredContextFile(demoAgyDir);
+  assert.ok(demoContextFile, "expected demo reminder context file in MCP config");
+
+  injectDiscordMessage(workspace, { id: "owner-ordinary-1", channelId: "demo-channel", author: owner, content: "check the build" });
+  await waitFor(() => turnStarts(demoAgyDir).length === 1, () => "ordinary owner turn started", 15000);
+  await waitFor(() => fs.existsSync(demoContextFile), () => "owner reminder context created", 5000);
+  assert.equal(JSON.parse(fs.readFileSync(demoContextFile, "utf8")).interaction_id, "owner-ordinary-1");
+
+  // Guest steers into the running owner turn: interaction_id must stay owner-ordinary-1.
+  injectDiscordMessage(workspace, { id: "guest-steer-ordinary-1", channelId: "demo-channel", author: guest, content: "guest side note" });
+  await waitFor(() => steers(demoAgyDir).length === 1, () => "guest steer into ordinary turn", 10000);
+  await demoBridge.waitForOutput(/\[steer\] Injected into active turn /, 10000);
+  assert.equal(JSON.parse(fs.readFileSync(demoContextFile, "utf8")).interaction_id, "owner-ordinary-1");
+
+  fs.writeFileSync(releaseTurn1, "go\n");
+  await waitForTurnEnd(demoAgyDir, 1, 15000);
+  const reply = await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+      .find((m) => m.channelId === "demo-channel" && m.content === "Answered owner despite guest steer"),
+    () => "reply posted",
+    15000,
+  );
+  const armed = await waitForStatus(
+    context,
+    (current) => current.conversations.demo.state === "awaiting-owner",
+    "demo armed on owner-ordinary-1",
+  );
+  assert.equal(armed.conversations.demo.current_interaction_id, "owner-ordinary-1");
+  assert.equal(armed.conversations.demo.response_message_id, reply.id);
 
   await stopWorker();
   await demoBridge.stop();

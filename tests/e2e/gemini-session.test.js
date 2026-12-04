@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { injectDiscordMessage, waitForState } from "./support/bridge.js";
+import { collectProcess, injectDiscordMessage, injectDiscordReaction, waitForState } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
 import { startFakeHost } from "./support/session-fixture.js";
-import { OWNER_ID, createRouterWorkspace, routerEnv, routerRegistry, routerWithWebhooks, runRouterCli } from "./support/router.js";
-import { readState } from "./support/state.js";
+import { OWNER_ID, createRouterWorkspace, routerEnv, routerRegistry, routerWithWebhooks, runRouterCli, waitFor, writeProjectKey } from "./support/router.js";
+import { readState, updateState } from "./support/state.js";
 import { platformGate } from "./support/platform.js";
-import { cleanup } from "./support/teardown.js";
+import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 
 test.afterEach(cleanup);
@@ -65,6 +66,15 @@ const clientRequests = (workspace, method) => agyEvents(workspace)
   .filter((event) => event.event === "client" && event.message.method === method).map((event) => event.message);
 const promptTexts = (workspace) => clientRequests(workspace, "session/prompt")
   .map((message) => message.params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n"));
+const turnStarts = (workspace) => agyEvents(workspace).filter((event) => event.event === "turn-start");
+const turnEnds = (workspace) => agyEvents(workspace).filter((event) => event.event === "turn-end");
+const steers = (workspace) => agyEvents(workspace).filter((event) => event.event === "steer");
+const steerRejections = (workspace) => agyEvents(workspace).filter((event) => event.event === "steer-rejected");
+const waitForTurnEnd = (workspace, count, timeoutMs = 15000) => waitFor(
+  () => turnEnds(workspace).length >= count,
+  () => `expected ${count} turn-end(s), saw ${turnEnds(workspace).length}`,
+  timeoutMs,
+);
 
 // On Windows the launcher needs a session host; each Workspace gets one fake host.
 const fakeHosts = new WeakMap();
@@ -93,11 +103,11 @@ const botReactions = (state) => state.fixtures.discord.reactions.map(({ messageI
 const ownerMessage = (workspace, id, content) =>
   injectDiscordMessage(workspace, { id, channelId: "demo-channel", content, author: { id: OWNER_ID, username: "Owner" } });
 
-async function geminiSession(plan, project = {}) {
+async function geminiSession(plan, project = {}, extraEnv = {}) {
   const workspace = geminiWorkspace(project);
   agyPlan(workspace, { sessionIds: [SESSION_ID, SECOND_SESSION_ID], ...plan });
   await routerWithWebhooks(workspace, ["demo"]);
-  const started = await startGemini(workspace);
+  const started = await startGemini(workspace, [], extraEnv);
   assert.equal(started.exitCode, 0, started.stderr || started.stdout);
   return workspace;
 }
@@ -139,21 +149,57 @@ test("start-gemini-session runs agy acp in the project with the scoped Discord M
   assert.match(after.stdout, /sessions: 1\n  project demo scope=demo-channel connected=/);
 });
 
-test("messages sent during a Gemini turn wait with ⏳ and go into the next turn together", async () => {
-  const workspace = await geminiSession({ turns: [{ delayMs: 1500, reply: "first done" }, { reply: "both done" }] });
+test("messages sent during a Gemini turn steer via baton handoff (P1 -> P2 -> P3) with no ⏳, no overlap, updated %, and all steers in the final reply", async () => {
+  const workspace = await geminiSession({
+    turns: [{ holdUntilSteers: 2, postSteerUsage: QUARTER_USAGE, reply: "all done", appendSteersToReply: true }],
+  });
 
   ownerMessage(workspace, "owner-1", "first task");
-  await waitForState(workspace, () => promptTexts(workspace).length === 1, 15000);
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
   ownerMessage(workspace, "owner-2", "also this");
   ownerMessage(workspace, "owner-3", "and that");
-  await waitForState(workspace, (next) => botReactions(next).filter(([, emoji]) => emoji === "⏳").length === 2, 15000);
-  const done = await waitForState(workspace, (next) => webhookContents(next).includes("both done"), 15000);
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("all done | also this | and that"), 15000);
+  await waitForTurnEnd(workspace, 1);
 
-  assert.deepEqual(promptTexts(workspace), [
+  assert.equal(turnStarts(workspace).length, 1);
+  assert.deepEqual(steers(workspace).map((event) => event.text), ["also this", "and that"]);
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(botReactions(done).filter(([, emoji]) => emoji === "⏳"), []);
+  assert.deepEqual(
+    webhookMessages(done).map(({ content, username }) => ({ content, username })),
+    [{ content: "all done | also this | and that", username: "demo-gemini · 25%" }],
+  );
+});
+
+test("rejected mid-turn steers fall back to queueing with ⏳ in FIFO order, batch into the next turn, and clear ⏳", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "reject-turn-1-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID, SECOND_SESSION_ID],
+    turns: [{ holdUntilFile: gate, rejectSteer: true, reply: "first done" }, { reply: "both done" }],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+  ownerMessage(workspace, "owner-2", "also this");
+  await waitFor(() => steerRejections(workspace).length === 1, () => "M2 steer rejected", 15000);
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-2" && emoji === "⏳"), 15000);
+  ownerMessage(workspace, "owner-3", "and that");
+  await waitForState(workspace, (next) => botReactions(next).filter(([, emoji]) => emoji === "⏳").length === 2, 15000);
+
+  fs.writeFileSync(gate, "go");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("both done"), 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  assert.deepEqual(turnStarts(workspace).map((event) => event.text), [
     "first task",
     "[Queued message 1 of 2]\nalso this\n[Queued message 2 of 2]\nand that",
   ]);
   assert.deepEqual(webhookContents(done), ["first done", "both done"]);
+  assert.deepEqual(overlaps(workspace), []);
   const cleared = await waitForState(workspace, (next) => (next.fixtures.discord.reactionDeletes ?? []).length === 2, 15000);
   assert.deepEqual(cleared.fixtures.discord.reactionDeletes.map(({ messageId, emoji }) => [messageId, decodeURIComponent(emoji)]),
     [["owner-2", "⏳"], ["owner-3", "⏳"]]);
@@ -173,6 +219,7 @@ test("a failed Gemini prompt posts the error and the next message still runs", a
 
   ownerMessage(workspace, "owner-1", "first");
   await waitForState(workspace, (next) => webhookContents(next).length > 0, 15000);
+  await waitForTurnEnd(workspace, 1);
   ownerMessage(workspace, "owner-2", "second");
   const done = await waitForState(workspace, (next) => webhookContents(next).includes("recovered"), 15000);
 
@@ -283,6 +330,7 @@ test("agy's tool permission requests get allow_always, and a reply call that fai
 
   ownerMessage(workspace, "owner-1", "run the build");
   await waitForState(workspace, (next) => webhookContents(next).includes("ran it"), 15000);
+  await waitForTurnEnd(workspace, 1);
   ownerMessage(workspace, "owner-2", "and summarize");
   const done = await waitForState(workspace, (next) => webhookContents(next).includes("Fallback answer."), 15000);
 
@@ -524,6 +572,7 @@ test("gemini_auto_compact_tokens (70% of 512k = 358400) auto-compacts after cros
 
   ownerMessage(workspace, "owner-1", "turn one");
   await waitForState(workspace, (next) => webhookContents(next).includes("under threshold"), 15000);
+  await waitForTurnEnd(workspace, 1);
   assert.deepEqual(promptTexts(workspace), ["turn one"]);
 
   ownerMessage(workspace, "owner-2", "turn two");
@@ -531,6 +580,7 @@ test("gemini_auto_compact_tokens (70% of 512k = 358400) auto-compacts after cros
   // A message arriving during auto-compaction queues with ⏳ and runs right after.
   ownerMessage(workspace, "owner-3", "turn three");
   await waitForState(workspace, (next) => webhookContents(next).includes("post compact turn"), 15000);
+  await waitForTurnEnd(workspace, 4);
 
   // Now that usage dropped to 45k, crossing 358.4k again re-triggers auto-compaction.
   ownerMessage(workspace, "owner-4", "turn four");
@@ -567,11 +617,13 @@ test("failed auto-compaction posts one error, cools down for 3 turns, and retrie
 
   ownerMessage(workspace, "owner-1", "turn 1");
   await waitForState(workspace, (next) => webhookContents(next).includes("**Error:** Auto-compaction failed."), 15000);
+  await waitForTurnEnd(workspace, 2);
 
   // Three consecutive high-usage turns stay in cooldown without looping.
   for (const [index, reply] of [[2, "turn 2 cooldown"], [3, "turn 3 cooldown"], [4, "turn 4 cooldown"]]) {
     ownerMessage(workspace, `owner-${index}`, `turn ${index}`);
     await waitForState(workspace, (next) => webhookContents(next).includes(reply), 15000);
+    await waitForTurnEnd(workspace, index + 1);
   }
   assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
 
@@ -617,18 +669,22 @@ test("sticky post-compaction usage skips one turn and cools down before retrying
   // 1. Sticky usage after successful compaction: skips turn 2 (just-succeeded), cools down turns 3 & 4, retries on turn 5.
   ownerMessage(workspace, "owner-1", "turn 1");
   await waitForState(workspace, (next) => webhookContents(next).filter((c) => c === "Auto-compaction complete.").length === 1, 15000);
+  await waitForTurnEnd(workspace, 2);
   for (const [index, reply] of [[2, "sticky 2 skipped"], [3, "sticky 3 cooldown"], [4, "sticky 4 cooldown"]]) {
     ownerMessage(workspace, `owner-${index}`, `turn ${index}`);
     await waitForState(workspace, (next) => webhookContents(next).includes(reply), 15000);
+    await waitForTurnEnd(workspace, index + 1);
   }
   assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
 
   ownerMessage(workspace, "owner-5", "turn 5");
   await waitForState(workspace, (next) => webhookContents(next).filter((c) => c === "Auto-compaction complete.").length === 2, 15000);
+  await waitForTurnEnd(workspace, 7);
 
   // Turn 6 stays high and enters the post-success cooldown (no compaction runs).
   ownerMessage(workspace, "owner-6", "turn 6");
   await waitForState(workspace, (next) => webhookContents(next).includes("post-retry skipped"), 15000);
+  await waitForTurnEnd(workspace, 8);
   assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 2);
 
   // 2. /clear resets cooldown, so the next high-usage turn triggers auto-compaction immediately.
@@ -699,6 +755,7 @@ test("start-gemini-session honors top-level gemini_auto_compact_tokens, lets pro
 
   ownerMessage(workspace, "owner-1", "high usage while disabled");
   await waitForState(workspace, (next) => webhookContents(next).includes("disabled first"), 15000);
+  await waitForTurnEnd(workspace, 1);
   ownerMessage(workspace, "owner-2", "follow-up while disabled");
   await waitForState(workspace, (next) => webhookContents(next).includes("disabled follow-up"), 15000);
   assert.deepEqual(promptTexts(workspace), ["high usage while disabled", "follow-up while disabled"]);
@@ -718,10 +775,12 @@ test("Gemini sessions auto-compact at 50% by default without letting /compact us
 
   ownerMessage(workspace, "owner-1", "turn one");
   await waitForState(workspace, (next) => webhookContents(next).includes("at 49 percent"), 15000);
+  await waitForTurnEnd(workspace, 1);
   assert.deepEqual(promptTexts(workspace), ["turn one"]);
 
   ownerMessage(workspace, "owner-2", "turn two");
   await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  await waitForTurnEnd(workspace, 3);
 
   ownerMessage(workspace, "owner-3", "turn three");
   const done = await waitForState(workspace, (next) => webhookContents(next).includes("after compact"), 15000);
@@ -746,6 +805,7 @@ test("Gemini sessions auto-compact at 50% by default without letting /compact us
   }, { gemini_auto_compact_pct: 0 });
   ownerMessage(disabled, "owner-1", "high usage with pct disabled");
   await waitForState(disabled, (next) => webhookContents(next).includes("pct disabled"), 15000);
+  await waitForTurnEnd(disabled, 1);
   ownerMessage(disabled, "owner-2", "follow-up with pct disabled");
   await waitForState(disabled, (next) => webhookContents(next).includes("pct still disabled"), 15000);
   assert.deepEqual(promptTexts(disabled), ["high usage with pct disabled", "follow-up with pct disabled"]);
@@ -803,6 +863,7 @@ test("combined gemini_auto_compact_pct and gemini_auto_compact_tokens: stricter 
   }, { gemini_auto_compact_pct: 0, gemini_auto_compact_tokens: 700000 });
   ownerMessage(tokensOnly, "owner-1", "turn 530k");
   await waitForState(tokensOnly, (next) => webhookContents(next).includes("past 50 under 700k"), 15000);
+  await waitForTurnEnd(tokensOnly, 1);
   ownerMessage(tokensOnly, "owner-2", "turn 700k");
   const doneTokensOnly = await waitForState(tokensOnly, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
   assert.deepEqual(promptTexts(tokensOnly), ["turn 530k", "turn 700k", "/compact"]);
@@ -885,6 +946,7 @@ test("manual /compact during a running auto-compaction reports already running a
 
   fs.writeFileSync(compactGate, "go");
   await waitForState(workspace, (next) => webhookContents(next).includes("Auto-compaction complete."), 15000);
+  await waitForTurnEnd(workspace, 2);
 
   // A follow-up turn confirms no second /compact was queued behind auto-compaction.
   ownerMessage(workspace, "owner-2", "after compact");
@@ -915,8 +977,10 @@ test("/restart after removing gemini_auto_compact_pct: 0 from registry.json rest
   // Before restart: 50% does not trigger auto-compaction.
   ownerMessage(workspace, "owner-1", "turn before restart");
   await waitForState(workspace, (next) => webhookContents(next).includes("disabled at 50"), 15000);
+  await waitForTurnEnd(workspace, 1);
   ownerMessage(workspace, "owner-2", "verify disabled");
   await waitForState(workspace, (next) => webhookContents(next).includes("confirmed disabled"), 15000);
+  await waitForTurnEnd(workspace, 2);
   assert.deepEqual(promptTexts(workspace), ["turn before restart", "verify disabled"]);
 
   // Remove gemini_auto_compact_pct from registry.json and /restart.
@@ -950,4 +1014,453 @@ test("/restart after removing gemini_auto_compact_pct: 0 from registry.json rest
     "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
     "Auto-compaction complete.",
   ]);
+});
+
+test("a late steer rejection after GEMINI_STEER_CONFIRM_TIMEOUT_MS preserves FIFO ordering, and /clear does not deadlock when ignoreSteer never confirms", async () => {
+  // 1. Late rejection inserts M2 ahead of M3 in messageQueue (FIFO preserved by monotonic seq).
+  const workspace = geminiWorkspace();
+  const gateP1 = path.join(workspace.tmpDir, "late-reject-p1");
+  const gateReject = path.join(workspace.tmpDir, "late-reject-fire");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID, SECOND_SESSION_ID],
+    turns: [
+      { holdUntilFile: gateP1, rejectSteer: true, rejectSteerAfterFile: gateReject, reply: "p1 done" },
+      { reply: "fifo batch done" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace, [], { GEMINI_STEER_CONFIRM_TIMEOUT_MS: "250" });
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+
+  // M2's steer is held by fake-agy past the 250ms confirmation timeout so ingress unblocks.
+  ownerMessage(workspace, "owner-2", "second in fifo");
+  await waitFor(() => steerRejections(workspace).length === 1, () => "M2 reached fake-agy", 15000);
+  await new Promise((resolve) => setTimeout(resolve, 450));
+
+  // M3 arrives while candidateSteer is still unconfirmed -> queues immediately with ⏳.
+  ownerMessage(workspace, "owner-3", "third in fifo");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-3" && emoji === "⏳"), 15000);
+
+  // Now M2 rejects late: enqueueFallback must insert M2 ahead of M3 and add ⏳ to M2.
+  fs.writeFileSync(gateReject, "reject");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-2" && emoji === "⏳"), 15000);
+
+  fs.writeFileSync(gateP1, "go");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("fifo batch done"), 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  assert.deepEqual(turnStarts(workspace).map((event) => event.text), [
+    "first task",
+    "[Queued message 1 of 2]\nsecond in fifo\n[Queued message 2 of 2]\nthird in fifo",
+  ]);
+  assert.deepEqual(webhookContents(done), ["p1 done", "fifo batch done"]);
+
+  // 2. When ignoreSteer never confirms P1 handoff, GEMINI_STEER_CONFIRM_TIMEOUT_MS unblocks /clear instead of deadlocking.
+  const clearWs = await geminiSession(
+    { turns: [{ holdUntilCancel: true, ignoreSteer: true }, { reply: "after unconfirmed clear" }] },
+    {},
+    { GEMINI_STEER_CONFIRM_TIMEOUT_MS: "250" },
+  );
+  ownerMessage(clearWs, "owner-1", "stuck handoff");
+  await waitFor(() => turnStarts(clearWs).length === 1, () => "P1 started for ignoreSteer", 15000);
+  ownerMessage(clearWs, "owner-2", "unconfirmed steer");
+  await waitFor(() => steers(clearWs).length === 1, () => "ignored steer recorded", 15000);
+  assert.equal(steers(clearWs)[0].ignored, true);
+
+  ownerMessage(clearWs, "cmd-clear", "/clear");
+  await waitForState(clearWs, (next) => webhookContents(next).some((c) => c.startsWith("Conversation cleared")), 15000);
+  ownerMessage(clearWs, "owner-3", "fresh after clear");
+  const clearDone = await waitForState(clearWs, (next) => webhookContents(next).includes("after unconfirmed clear"), 15000);
+
+  assert.equal(clientRequests(clearWs, "session/new").length, 2);
+  assert.deepEqual(webhookContents(clearDone), [
+    "Conversation cleared — fresh session started.",
+    "after unconfirmed clear",
+  ]);
+});
+
+test("GEMINI_STEER=0 disables mid-turn steering and queues messages with ⏳ without sending a second session/prompt", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "steer-off-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [{ holdUntilFile: gate, reply: "first done" }, { reply: "queued done" }],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace, [], { GEMINI_STEER: "0" });
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+  ownerMessage(workspace, "owner-2", "queued while steer off");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-2" && emoji === "⏳"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(promptTexts(workspace), ["first task"]);
+  assert.deepEqual(steers(workspace), []);
+
+  fs.writeFileSync(gate, "go");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("queued done"), 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  assert.deepEqual(promptTexts(workspace), ["first task", "queued while steer off"]);
+  assert.deepEqual(webhookContents(done), ["first done", "queued done"]);
+  await waitForState(workspace, (next) => (next.fixtures.discord.reactionDeletes ?? []).some((r) => r.messageId === "owner-2"), 15000);
+});
+
+test("/pause mid-turn causes subsequent messages to queue with ⏳ instead of steering until /unpause", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "pause-steer-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [{ holdUntilFile: gate, reply: "first done" }, { reply: "after unpause" }],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+
+  ownerMessage(workspace, "cmd-pause", "/pause");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Bridge paused. New messages will be queued."), 15000);
+
+  ownerMessage(workspace, "owner-2", "wait while paused");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-2" && emoji === "⏳"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(steers(workspace), []);
+  assert.deepEqual(promptTexts(workspace), ["first task"]);
+
+  fs.writeFileSync(gate, "go");
+  await waitForTurnEnd(workspace, 1);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(turnStarts(workspace).length, 1);
+
+  ownerMessage(workspace, "cmd-unpause", "/unpause");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("after unpause"), 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  assert.deepEqual(turnStarts(workspace).map((event) => event.text), ["first task", "wait while paused"]);
+  assert.deepEqual(steers(workspace), []);
+  assert.deepEqual(webhookContents(done), [
+    "Bridge paused. New messages will be queued.",
+    "first done",
+    "Bridge unpaused.",
+    "after unpause",
+  ]);
+});
+
+test("/clear while steered cancels the latest baton holder (P2) and opens SECOND_SESSION_ID", async () => {
+  const workspace = await geminiSession({
+    turns: [{ holdUntilCancel: true }, { reply: "fresh session" }],
+  });
+
+  ownerMessage(workspace, "owner-1", "long task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+  ownerMessage(workspace, "owner-2", "steer before clear");
+  await waitFor(() => steers(workspace).length === 1, () => "P2 steer handed off", 15000);
+
+  ownerMessage(workspace, "cmd-clear", "/clear");
+  await waitForState(workspace, (next) => webhookContents(next).some((c) => c.startsWith("Conversation cleared")), 15000);
+  await waitForTurnEnd(workspace, 1);
+
+  assert.equal(turnEnds(workspace)[0].promptId, steers(workspace)[0].promptId);
+  assert.equal(turnEnds(workspace)[0].stopReason, "cancelled");
+  assert.deepEqual(clientRequests(workspace, "session/cancel").map((m) => m.params.sessionId), [SESSION_ID]);
+  assert.equal(clientRequests(workspace, "session/new").length, 2);
+
+  ownerMessage(workspace, "owner-3", "after steered clear");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("fresh session"), 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  assert.equal(clientRequests(workspace, "session/prompt").at(-1).params.sessionId, SECOND_SESSION_ID);
+  assert.deepEqual(webhookContents(done), [
+    "Conversation cleared — fresh session started.",
+    "fresh session",
+  ]);
+});
+
+test("/compact immediately followed by /clear cancels cleanly without waiting for cancel timeout or stopping the bridge", async () => {
+  const workspace = await geminiSession(
+    { compactHoldUntilCancel: true, turns: [{ reply: "alive after clear" }] },
+    {},
+    { GEMINI_CANCEL_TIMEOUT_MS: "2000" },
+  );
+  const pid = readRegistry(workspace).projects.demo.pid;
+
+  // Send /compact and /clear back-to-back so /clear lands while "Compaction started." or /compact is in flight.
+  ownerMessage(workspace, "cmd-compact", "/compact");
+  ownerMessage(workspace, "cmd-clear", "/clear");
+  await waitForState(workspace, (next) => webhookContents(next).some((c) => c.startsWith("Conversation cleared")), 15000);
+
+  assert.equal(alive(pid), true, "bridge must stay alive");
+  assert.equal(clientRequests(workspace, "session/new").length, 2);
+
+  ownerMessage(workspace, "owner-1", "verify alive");
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("alive after clear"), 15000);
+  await waitForTurnEnd(workspace, turnEnds(workspace).length);
+
+  assert.equal(webhookContents(done).some((c) => c.startsWith("**Error:**")), false, JSON.stringify(webhookContents(done)));
+  assert.equal(clientRequests(workspace, "session/prompt").at(-1).params.sessionId, SECOND_SESSION_ID);
+});
+
+test("a steered turn crossing 50% triggers auto-compaction once after P2 ends, and input during auto-compaction queues with ⏳", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "steer-compact-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    compactDelayMs: 600,
+    turns: [
+      { usage: { used: 524288, size: 1048576 }, holdUntilFile: gate, reply: "steered high", appendSteersToReply: true },
+      { usage: QUARTER_USAGE, reply: "after auto compact" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "start high");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+  ownerMessage(workspace, "owner-2", "keep going");
+  await waitFor(() => steers(workspace).length === 1, () => "P2 steered", 15000);
+
+  // P1 handoff must NOT trigger auto-compaction while P2 is still running.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(promptTexts(workspace).includes("/compact"), false);
+  assert.equal(webhookContents(readState(workspace.stateDir)).some((c) => c.startsWith("Auto-compaction started")), false);
+
+  // Release P2: auto-compaction triggers once, and a message during it queues with ⏳ (never steers).
+  fs.writeFileSync(gate, "go");
+  await waitForState(workspace, (next) => webhookContents(next).some((c) => c.startsWith("Auto-compaction started")), 15000);
+  ownerMessage(workspace, "owner-3", "during auto compact");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-3" && emoji === "⏳"), 15000);
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("after auto compact"), 15000);
+  await waitForTurnEnd(workspace, 3);
+
+  assert.deepEqual(overlaps(workspace), []);
+  assert.equal(promptTexts(workspace).filter((text) => text === "/compact").length, 1);
+  assert.deepEqual(promptTexts(workspace), ["start high", "keep going", "/compact", "during auto compact"]);
+  assert.deepEqual(webhookContents(done), [
+    "steered high | keep going",
+    "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
+    "Auto-compaction complete.",
+    "after auto compact",
+  ]);
+});
+
+test("a /compact queued during a running turn still allows mid-turn steering and runs before queued input once the steered turn ends", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "queued-compact-steer-release");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    compactDelayMs: 500,
+    turns: [
+      { holdUntilFile: gate, reply: "steered turn done", appendSteersToReply: true },
+      { reply: "after queued compact" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const started = await startGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  ownerMessage(workspace, "owner-1", "initial work");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+
+  ownerMessage(workspace, "cmd-compact", "/compact");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Compaction queued."), 15000);
+
+  // Even with /compact queued, a mid-turn owner message still steers cleanly.
+  ownerMessage(workspace, "owner-2", "steer after compact queued");
+  await waitFor(() => steers(workspace).length === 1, () => "steer accepted with compact queued", 15000);
+
+  fs.writeFileSync(gate, "go");
+  await waitForState(workspace, (next) => webhookContents(next).includes("Compaction started."), 15000);
+  ownerMessage(workspace, "owner-3", "after compact work");
+  await waitForState(workspace, (next) => botReactions(next).some(([id, emoji]) => id === "owner-3" && emoji === "⏳"), 15000);
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("after queued compact"), 15000);
+  await waitForTurnEnd(workspace, 3);
+
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(webhookContents(done), [
+    "Compaction queued.",
+    "steered turn done | steer after compact queued",
+    "Compaction started.",
+    "Compaction complete.",
+    "after queued compact",
+  ]);
+});
+
+test("when agy exits mid-handoff with both prompts in flight, the bridge posts one error, exits cleanly, and has no unhandled rejection", async () => {
+  const workspace = geminiWorkspace();
+  const gate = path.join(workspace.tmpDir, "exit-mid-handoff");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [{ holdUntilFile: gate, exitOnSteer: 1 }],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  writeProjectKey(workspace, "demo", "demo-exit-handoff-key");
+
+  const env = routerEnv(workspace, {
+    CCDM_ROUTER_KEY_FILE: path.join(workspace.routerStateDir, "keys", "demo.key"),
+    CCDM_GEMINI_PROJECT: "demo",
+    CHANNEL_ID: "demo-channel",
+    PROJECT_DIR: workspace.tmpDir,
+    CCDM_AGY_BIN: fakeAgyBin(workspace),
+  });
+  const child = spawn(process.execPath, [path.join(workspace.repoDir, "scripts/gemini-bridge.js")], {
+    cwd: workspace.repoDir,
+    detached: true,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const bridge = collectProcess(
+    child,
+    { command: [process.execPath, "scripts/gemini-bridge.js"], cwd: workspace.repoDir, detached: true, env },
+    workspace,
+  );
+  registerTeardownCallback(() => bridge.stop());
+  await bridge.waitForOutput(/Listening in #demo/, 15000);
+
+  ownerMessage(workspace, "owner-1", "start before crash");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started before exitOnSteer", 15000);
+  ownerMessage(workspace, "owner-2", "trigger mid-handoff exit");
+
+  const exited = await bridge.closed;
+  assert.notEqual(exited.exitCode, 0);
+  assert.match(exited.stderr, /agy acp exited with code 1/);
+  assert.equal(/UnhandledPromiseRejection|unhandledRejection/i.test(exited.stderr), false, exited.stderr);
+
+  const errorPosts = webhookContents(readState(workspace.stateDir)).filter((c) => c.startsWith("**Error:**"));
+  assert.ok(errorPosts.length <= 1, `expected at most one error post, got: ${JSON.stringify(errorPosts)}`);
+});
+
+test("an in-flight reply tool_call straddling a steer handoff is tracked to completion without duplicate text-reply fallback", async () => {
+  const workspace = await geminiSession({
+    turns: [{
+      holdUntilSteers: 1,
+      preSteerPendingReply: true,
+      reply: "in-flight reply finished",
+      text: "must not double-post as fallback",
+    }],
+  });
+
+  ownerMessage(workspace, "owner-1", "start reply tool");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "P1 started", 15000);
+  ownerMessage(workspace, "owner-2", "steer during reply tool");
+  await waitForTurnEnd(workspace, 1);
+  await waitForState(workspace, (next) => webhookContents(next).includes("in-flight reply finished"), 15000);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  assert.equal(steers(workspace).length, 1);
+  assert.deepEqual(webhookContents(readState(workspace.stateDir)), ["in-flight reply finished"]);
+});
+
+test("a P1 error or refusal during handoff posts the error and clears P1 partial text so it does not leak onto P2's fallback", async () => {
+  const workspace = await geminiSession({
+    turns: [
+      { holdUntilSteers: 1, preSteerText: "leaked pre-error text", handoffError: "step 1 failed", text: "clean p2 fallback" },
+      { holdUntilSteers: 1, preSteerText: "leaked pre-refusal text", handoffStopReason: "refusal", text: "clean after refusal" },
+    ],
+  });
+
+  // 1. P1 JSON-RPC error during handoff.
+  ownerMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "turn 1 started", 15000);
+  ownerMessage(workspace, "owner-2", "steer into error");
+  await waitForTurnEnd(workspace, 1);
+  await waitForState(workspace, (next) => webhookContents(next).includes("clean p2 fallback"), 15000);
+
+  // 2. P1 stopReason: "refusal" during handoff.
+  ownerMessage(workspace, "owner-3", "second task");
+  await waitFor(() => turnStarts(workspace).length === 2, () => "turn 2 started", 15000);
+  ownerMessage(workspace, "owner-4", "steer into refusal");
+  await waitForTurnEnd(workspace, 2);
+  const done = await waitForState(workspace, (next) => webhookContents(next).includes("clean after refusal"), 15000);
+
+  const contents = webhookContents(done);
+  assert.deepEqual(contents, [
+    "**Error:** step 1 failed",
+    "clean p2 fallback",
+    "**Error:** The model refused to continue this request.",
+    "clean after refusal",
+  ]);
+  assert.equal(contents.some((c) => c.includes("leaked")), false, JSON.stringify(contents));
+});
+
+test("same-chunk handoff update (flushWithUpdate), image attachment steer, and 👍 reaction steer all deliver cleanly on the ACP wire", async () => {
+  const workspace = await geminiSession({
+    turns: [
+      { holdUntilSteers: 1, flushWithUpdate: "tail from step 1. ", text: "answer from step 2" },
+      { holdUntilSteers: 2, reply: "got image and reaction", appendSteersToReply: true },
+    ],
+  });
+
+  // 1. flushWithUpdate: P1 response + agent_message_chunk arrive in the exact same stdout chunk.
+  ownerMessage(workspace, "owner-1", "start stream");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "turn 1 started", 15000);
+  ownerMessage(workspace, "owner-2", "steer mid-chunk");
+  await waitForTurnEnd(workspace, 1);
+  const afterFlush = await waitForState(
+    workspace,
+    (next) => webhookContents(next).includes("tail from step 1. answer from step 2"),
+    15000,
+  );
+  const ownMessage = webhookMessages(afterFlush)[0];
+  assert.ok(ownMessage);
+  // Allow Turn 1's finalizeTurn() to finish clearing activeTurn after posting the fallback reply.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // 2. Image attachment steer + 👍 reaction steer into Turn 2.
+  const shotUrl = "https://cdn.discordapp.com/attachments/demo/img-steer/shot.png";
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.attachments[shotUrl] = { body: "image bytes", contentType: "image/png" };
+  });
+
+  ownerMessage(workspace, "owner-3", "inspect this");
+  await waitFor(() => turnStarts(workspace).length === 2, () => "turn 2 started", 15000);
+
+  injectDiscordMessage(workspace, {
+    id: "owner-img-steer",
+    channelId: "demo-channel",
+    content: "screenshot attached",
+    author: { id: OWNER_ID, username: "Owner" },
+    attachments: [{ id: "att-1", name: "shot.png", contentType: "image/png", size: 11, url: shotUrl }],
+  });
+  await waitFor(() => steers(workspace).length === 2, () => "image steer sent", 15000);
+
+  const imagePromptReq = clientRequests(workspace, "session/prompt").find(
+    (msg) => msg.params.prompt.some((b) => b.type === "text" && b.text === "screenshot attached"),
+  );
+  assert.ok(imagePromptReq, "expected image steer session/prompt");
+  assert.deepEqual(imagePromptReq.params.prompt, [
+    { type: "text", text: "screenshot attached" },
+    { type: "image", mimeType: "image/png", data: Buffer.from("image bytes").toString("base64") },
+  ]);
+
+  injectDiscordReaction(workspace, {
+    id: "owner-thumbs-up-steer",
+    channelId: "demo-channel",
+    emoji: "👍",
+    messageId: ownMessage.id,
+    user: { id: OWNER_ID, username: "Owner" },
+    message: {
+      author: { bot: true, id: "fake-webhook-1", username: "demo-gemini" },
+      webhookId: "fake-webhook-1",
+      content: ownMessage.content,
+    },
+  });
+  await waitFor(() => steers(workspace).length === 3, () => "reaction steer sent", 15000);
+  await waitForTurnEnd(workspace, 2);
+
+  const done = await waitForState(
+    workspace,
+    (next) => webhookContents(next).some((c) => c.startsWith("got image and reaction | screenshot attached | User Owner reacted 👍")),
+    15000,
+  );
+  assert.match(steers(workspace)[2].text, /User Owner reacted 👍 to your message/);
+  assert.deepEqual(overlaps(workspace), []);
+  assert.deepEqual(botReactions(done).filter(([, emoji]) => emoji === "⏳"), []);
 });
