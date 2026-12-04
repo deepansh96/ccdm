@@ -245,17 +245,18 @@ test("restart-root --provider gemini resolves root_gemini_account, --account, an
   assert.equal(fs.realpathSync(spawns.at(-1).home), fs.realpathSync(overrideHome));
 
   // Refuses unknown account before tearing down the live root_agent session.
-  const beforePid = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid;
+  const beforePid = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid;
+  assert.ok(beforePid);
   const bad = await restartRootGemini(workspace, ["--account", "no-such-account"]);
   assert.notEqual(bad.exitCode, 0);
   assert.match(`${bad.stdout}\n${bad.stderr}`, /not an alias in gemini_accounts/);
-  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid, beforePid);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
 
   // Refuses invalid effort before teardown.
   const badEffort = await restartRootGemini(workspace, [], { GEMINI_EFFORT: "bogus" });
   assert.notEqual(badEffort.exitCode, 0);
   assert.match(`${badEffort.stdout}\n${badEffort.stderr}`, /Invalid root_gemini_effort/);
-  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.panePid, beforePid);
+  assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
 });
 
 test("Windows refuses a non-home root_gemini_account or ROOT_GEMINI_HOME before launching", platformGate("win32", "the refusal exists only on Windows"), async () => {
@@ -312,6 +313,7 @@ test("restart-root --provider gemini respects registry auto-compact settings, ke
 
   // Invalid gemini_auto_compact_pct and ambiguous multi-channel config are refused before teardown.
   const beforePid = readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid;
+  assert.ok(beforePid);
   const registryFile = path.join(workspace.repoDir, "registry.json");
   const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
   registry.gemini_auto_compact_pct = 150;
