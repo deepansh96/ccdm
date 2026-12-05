@@ -512,11 +512,24 @@ def _verified_command_line(pid: int) -> Tuple[Optional[str], List[str]]:
     return started, list(argv)
 
 
+_WIN32_LISTENER_PROGRAMS = frozenset(("claude", "node", "bun", "codex", "agy"))
+_LOWEST_USER_PID = 5
+
+
+def _program_of(name: str) -> str:
+    lowered = name.lower()
+    return lowered[:-4] if lowered.endswith(".exe") else lowered
+
+
 def _win32_listener_pids(key_file: str, launch_dir: Optional[str]) -> List[int]:
     own = os.getpid()
     mcp_config = os.path.join(launch_dir, "mcp.json") if launch_dir else None
     found = []
-    for row in proc.find(lambda process: process.pid != own):
+    for row in proc.find(
+        lambda process: process.pid >= _LOWEST_USER_PID
+        and process.pid != own
+        and _program_of(process.name) in _WIN32_LISTENER_PROGRAMS
+    ):
         started, argv = _verified_command_line(row.pid)
         if started is None:
             continue
@@ -632,7 +645,9 @@ def read_session_id(claude_home: str, pid: int) -> Optional[str]:
 
 def set_project_fields(registry_path: Path, project: str, fields: Mapping[str, Any]) -> None:
     """Update a project's registry fields under the lock every writer shares."""
-    sys.dont_write_bytecode = True  # No __pycache__ beside the scripts.
+    test_state = os.environ.get("CCDM_TEST_STATE")
+    if not (test_state and os.path.abspath(__file__).startswith(os.path.dirname(test_state))):
+        sys.dont_write_bytecode = True  # No __pycache__ beside the scripts.
     spec = importlib.util.spec_from_file_location(
         "ccdm_registry_update", os.path.join(os.path.dirname(registry_path), "scripts", "registry-update.py")
     )

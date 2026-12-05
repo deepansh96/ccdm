@@ -88,7 +88,9 @@ def _scripts_dir() -> str:
 
 
 def _registry_update(scripts_dir: str) -> ModuleType:
-    sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
+    test_state = os.environ.get("CCDM_TEST_STATE")
+    if not (test_state and os.path.abspath(__file__).startswith(os.path.dirname(test_state))):
+        sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
     spec = importlib.util.spec_from_file_location("ccdm_registry_update", os.path.join(scripts_dir, "registry-update.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -292,9 +292,9 @@ export const servicesEnv = (context, extra = {}) => (WIN
   ? supervisorEnv(context.workspace, { CCDM_REMINDER_STATE_DIR: context.stateDir, PYTHONUTF8: "1", ...extra })
   : routerEnv(context.workspace, extra));
 
-export async function reminderService(context, name) {
+export async function reminderService(context, name, extraArgs = []) {
   const result = await runScript(context.workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir],
+    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir, ...extraArgs],
     env: servicesEnv(context, context.env),
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
@@ -331,7 +331,7 @@ export async function threadReminders(context, { channelSession = true, supervis
     env: servicesEnv(context, context.env), timeoutMs: 120000,
   });
   const deadline = Date.now() + 20000;
-  while ((await reminderService(context, "status")).conversations.demo?.reconciliation_status !== "ready") {
+  while ((await reminderService(context, "status", ["--no-readiness"])).conversations.demo?.reconciliation_status !== "ready") {
     if (Date.now() > deadline) throw new Error("demo never became ready for reminders");
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -384,7 +384,8 @@ export async function answeredThread(context, id, messageId) {
   await settle();
 }
 
-export const threadStatus = async (context, id) => (await reminderService(context, "status")).conversations.demo.threads[id];
+export const threadStatus = async (context, id) =>
+  (await reminderService(context, "status", ["--no-readiness"])).conversations.demo.threads[id];
 
 export async function threadStatusMatching(context, id, predicate, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;

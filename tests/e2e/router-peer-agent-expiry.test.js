@@ -17,6 +17,8 @@ import {
 } from "./support/peer.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   killRouter,
   runRouterCli,
   startRouter,
@@ -47,7 +49,7 @@ test("with Discord clock ahead or behind machines' clock, peer requests expire o
     });
 
     const fastEnv = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     };
     await startRouter(workspaceA, { env: fastEnv });
@@ -79,8 +81,8 @@ test("with Discord clock ahead or behind machines' clock, peer requests expire o
       `delivered expires_at (${deliveredOnB.expires_at}) should not be in the past relative to local clock (${new Date(beforeSendLocalMs).toISOString()})`,
     );
     assert.ok(
-      Math.abs(deliveredExpiresMs - (beforeSendLocalMs + 500)) < 5_000,
-      `delivered expires_at (${deliveredOnB.expires_at}) should be converted to B's local time near +500ms, not +10m (diff=${deliveredExpiresMs - beforeSendLocalMs}ms)`,
+      Math.abs(deliveredExpiresMs - (beforeSendLocalMs + agentScaledMs(500))) < agentScaledMs(5_000),
+      `delivered expires_at (${deliveredOnB.expires_at}) should be converted to B's local time near +${agentScaledMs(500)}ms, not +10m (diff=${deliveredExpiresMs - beforeSendLocalMs}ms)`,
     );
     assert.ok(afterDeliverLocalMs < beforeSendLocalMs + aheadOffsetMs, "local clock is still 10m behind Discord clock");
 
@@ -463,7 +465,7 @@ test("pre-expiry read on A finds a missed timely reply (single-part and multi-pa
   });
 
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
   };
   await startRouter(workspaceA, { env });
@@ -531,7 +533,7 @@ test("pre-expiry read on A finds a missed timely reply (single-part and multi-pa
 
   const req1TimelyIso = new Date(Date.parse(p1Msg.timestamp) + 200).toISOString();
   const req2Part1Iso = new Date(Date.parse(p2Msg.timestamp) + 150).toISOString();
-  const req2Part2Iso = new Date(Date.parse(p2Msg.timestamp) + 500).toISOString(); // Exact expiry instant!
+  const req2Part2Iso = new Date(Date.parse(p2Msg.timestamp) + agentScaledMs(500)).toISOString(); // Exact expiry instant!
 
   updateState(workspaceA.stateDir, (state) => {
     state.fixtures.discord.history ||= {};
@@ -622,7 +624,7 @@ test("pre-expiry read on A finds a missed peer refusal mark (ignoring non-peer m
   });
 
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
   };
   await startRouter(workspaceA, { env });
@@ -724,7 +726,7 @@ test("an incomplete multi-part request whose last part never arrives is never de
   });
 
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     CCDM_ROUTER_RATE_LIMIT_MAX_WAIT_MS: "100",
   };
@@ -894,7 +896,7 @@ test("a local request on one machine with peer settings and skewed Discord clock
   });
 
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
   };
   await startRouter(workspaceA, { env });
@@ -973,7 +975,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await ensureWebhooks(workspaceB, ["beta-win"]);
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     };
     const routerA = await startRouter(workspaceA, { env });
@@ -1019,7 +1021,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `expected peer_pre_expiry_history_failed in routerA stdout:\n${routerA.stdout}\n${routerA.stderr}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     // Request MUST remain open (never expired on a failed read) with no ⚠️ and no notice.
@@ -1042,7 +1044,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     const replyEv = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
       () => `alpha reply from retried pre-expiry read: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(replyEv.text, replyLiteral);
 
@@ -1087,7 +1089,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await ensureWebhooks(workspaceB, ["no-accept"]);
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     };
     const routerA = await startRouter(workspaceA, { env });
@@ -1132,7 +1134,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_message_failed id=${requestId}`),
       () => `expected peer_pre_expiry_message_failed in routerA stdout:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     const statusWhileFailing = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
@@ -1150,7 +1152,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     const failNotice = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
       () => `alpha failed notice after mark read retry: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(failNotice.outcome, "failed");
     assert.equal(failNotice.code, "not_accepted");
@@ -1168,7 +1170,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await ensureWebhooks(workspaceB, ["beta-win"]);
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     };
     let routerA = await startRouter(workspaceA, { env });
@@ -1212,7 +1214,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `first routerA pre-expiry history failure:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     // Kill and restart Router A while Peer Channel history GET is STILL failing with 500.
@@ -1223,7 +1225,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `restarted routerA pre-expiry history failure:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     const statusRestarted = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
@@ -1241,7 +1243,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     const replyEv = await waitFor(
       () => alpha2.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
       () => `alpha2 reply after restart retry: ${JSON.stringify(alpha2.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(replyEv.text, replyLiteral);
     assert.equal(
@@ -1261,7 +1263,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await ensureWebhooks(workspaceB, ["beta-win"]);
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     };
     const routerA = await startRouter(workspaceA, { env });
@@ -1295,7 +1297,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `unanswered pre-expiry history failure:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     const statusWhileFailing = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
@@ -1311,7 +1313,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     const expNotice = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
       () => `alpha expiry notice after read succeeds: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(expNotice.outcome, "expired");
     await waitFor(() => {
@@ -1375,7 +1377,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
     });
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
       // Very long retry window proves 404 is treated as conclusive immediately rather than retried.
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "60000",
@@ -1419,7 +1421,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
     const expNotice = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
       () => `alpha expiry notice on channel 404: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(expNotice.outcome, "expired");
 
@@ -1509,7 +1511,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
     });
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "60000",
     };
@@ -1551,7 +1553,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
     const expNotice = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
       () => `alpha expiry notice on part-1 404: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(expNotice.outcome, "expired");
     assert.match(
@@ -1603,9 +1605,9 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     });
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
-      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "700",
+      CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: String(agentScaledMs(700)),
     };
     const routerA = await startRouter(workspaceA, { env });
     await startRouter(workspaceB, { env });
@@ -1641,7 +1643,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `first 403 pre-expiry history failure:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     const statusMidWindow = JSON.parse((await runRouterCli(workspaceA, ["status", "--json"])).stdout);
     assert.equal(
@@ -1658,7 +1660,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     const expNotice = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === requestId),
       () => `alpha expiry notice after 403 retry window elapsed: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(expNotice.outcome, "expired");
 
@@ -1716,7 +1718,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     await ensureWebhooks(workspaceB, ["beta-win"]);
 
     const env = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "15000",
     };
@@ -1762,7 +1764,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     await waitFor(
       () => routerA.stdout.includes(`peer_pre_expiry_history_failed id=${requestId}`),
       () => `expected 403 pre-expiry history failure:\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
 
     // Clear 403 while keeping A's gateway down so only the retry finds B's reply.
@@ -1773,7 +1775,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
     const replyEv = await waitFor(
       () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
       () => `alpha reply after 403 clears: ${JSON.stringify(alpha.events)}\n${routerA.stdout}`,
-      5000,
+      agentScaledMs(5000),
     );
     assert.equal(replyEv.text, replyLiteral);
     assert.equal(
@@ -1818,7 +1820,7 @@ test("restarting Router A during the pre-expiry retry window does not restart th
   // expire the request for another 43 s. Counting from the journalled expiry instant
   // expires it immediately at +62 s.
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_RETRY_WINDOW_MS: "60000",
   };

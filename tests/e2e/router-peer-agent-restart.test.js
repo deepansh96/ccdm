@@ -20,6 +20,8 @@ import {
 } from "./support/peer.js";
 import { replaceFile } from "./support/platform.js";
 import {
+  agentMinuteMs,
+  agentScaledMs,
   killRouter,
   runRouterCli,
   startRouter,
@@ -596,7 +598,7 @@ test("settle delay holds catch-up liveness after B starts: delivers when session
     await ensureWebhooks(workspaceB, ["beta-win"]);
 
     const fastEnv = {
-      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+      CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
       CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "150",
     };
     const baseMs = Date.parse("2026-11-30T10:00:00.000Z");
@@ -630,9 +632,9 @@ test("settle delay holds catch-up liveness after B starts: delivers when session
       return status.peer?.last_catch_up_at !== null;
     }, () => "B startup catch-up finished before expiry");
 
-    // Advance Discord clock past the 1000ms expiry + 150ms guard while well inside B's 30 s settle delay.
+    // Advance Discord clock past the 2-minute expiry + 150ms guard while well inside B's 30 s settle delay.
     updateState(workspaceA.stateDir, (state) => {
-      state.fixtures.discord.clockNowMs = baseMs + 2000;
+      state.fixtures.discord.clockNowMs = baseMs + agentScaledMs(2000);
     });
 
     const expiredNotice = await waitFor(

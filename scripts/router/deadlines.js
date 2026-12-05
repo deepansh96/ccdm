@@ -22,11 +22,18 @@ const THREAD_LIST_TIMEOUT_MS = 5 * 60_000;
 // The longest budget any operation gets; MCP hosts must wait at least this long.
 const MAX_TIMEOUT_MS = EXPORT_TIMEOUT_MS;
 
+// Default short-op deadline, overridable by environment so tests can verify
+// long-read exemptions without sleeping for the full 10 s default.
+function defaultTimeoutMs(env = process.env) {
+  return envMs("CCDM_ROUTER_DEFAULT_DEADLINE_MS", DEFAULT_TIMEOUT_MS, { env });
+}
+
 // The timeout for `op`: never shorter than `fallback`, the client's default.
-function requestTimeoutMs(op, args = {}, fallback = DEFAULT_TIMEOUT_MS) {
+function requestTimeoutMs(op, args = {}, fallback = DEFAULT_TIMEOUT_MS, { env = process.env } = {}) {
+  const base = defaultTimeoutMs(env);
   if (op === "read_last_x_messages_in_channel") {
     const count = Number.isInteger(args?.count) ? Math.min(Math.max(args.count, 1), MAX_READ) : 1;
-    return Math.max(fallback, DEFAULT_TIMEOUT_MS + Math.ceil(count / PAGE_SIZE) * PAGE_BUDGET_MS);
+    return Math.max(fallback, base + Math.ceil(count / PAGE_SIZE) * PAGE_BUDGET_MS);
   }
   if (op === "export_message_range") return Math.max(fallback, EXPORT_TIMEOUT_MS);
   if (op === "thread_list") return Math.max(fallback, THREAD_LIST_TIMEOUT_MS);
@@ -44,4 +51,13 @@ function envMs(name, fallback, { env = process.env, allowZero = false } = {}) {
   return fallback;
 }
 
-module.exports = { DEFAULT_TIMEOUT_MS, EXPORT_TIMEOUT_MS, THREAD_LIST_TIMEOUT_MS, MAX_TIMEOUT_MS, PAGE_BUDGET_MS, envMs, requestTimeoutMs };
+module.exports = {
+  DEFAULT_TIMEOUT_MS,
+  EXPORT_TIMEOUT_MS,
+  THREAD_LIST_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  PAGE_BUDGET_MS,
+  defaultTimeoutMs,
+  envMs,
+  requestTimeoutMs,
+};

@@ -70,7 +70,7 @@ function writeStateTo(dir, file, state) {
   if (!dir || !file) return;
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.state.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`);
   replaceStateFile(tmp, file);
 }
 

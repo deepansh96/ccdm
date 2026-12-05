@@ -537,7 +537,7 @@ test("in a Claude channel session, /pause holds Agent Messages and /unpause duri
 test("in a Claude channel session, a request expiring while held is dropped, a held reply still delivers, and the sender's expiry notice follows the same idle gate", async () => {
   const workspace = claudeGateWorkspace();
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
 
@@ -1181,7 +1181,7 @@ test("in a Claude channel session, cross-machine Agent Messages from a Peer Mach
   }
   writeProjectKey(workspaceB, "beta-win", "beta-win-key");
   const peerEnv = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "80",
   };
   await startRouter(workspaceA, { env: peerEnv });

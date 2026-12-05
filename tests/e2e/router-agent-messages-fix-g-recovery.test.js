@@ -21,6 +21,7 @@ import {
   OWNER_ID,
   ROOT_TOKEN,
   agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   killRouter,
   routerRegistry,
@@ -233,7 +234,7 @@ test("G2: a request accepted before crash that expires while the Router is down 
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -262,7 +263,7 @@ test("G2: a request accepted before crash that expires while the Router is down 
   clearDiscordHolds(workspace);
 
   // Stay down past the 500ms expiry.
-  await new Promise((resolve) => setTimeout(resolve, 750));
+  await new Promise((resolve) => setTimeout(resolve, agentScaledMs(750)));
   router = await startRouter(workspace, { env });
 
   const demo2 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -274,7 +275,11 @@ test("G2: a request accepted before crash that expires while the Router is down 
       const list = readState(workspace.stateDir).fixtures.discord.messages ?? [];
       const sender = list.find((m) => m.channelId === "demo-channel");
       const receiver = list.find((m) => m.channelId === "beta-channel");
-      return list.length === 2 && sender && receiver && extractMessageText(sender).includes("[counterpart]");
+      return list.length === 2
+        && sender
+        && receiver
+        && extractMessageText(sender).includes("[counterpart](")
+        && extractMessageText(receiver).includes("[counterpart](");
     },
     () => `two linked request records after overdue recovery: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`,
   );

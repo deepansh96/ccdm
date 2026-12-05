@@ -82,7 +82,7 @@ test("an uncertain delivery stays gated through restart until its nonce replay r
   const second = startWorker(workspace, context);
   const gated = await waitForStatus(workspace, context, current =>
     current.conversations.beta.reconciliation_status === "ready" &&
-    current.conversations.alpha.reconciliation_status === "suspended-uncertain-send");
+    current.conversations.alpha.reconciliation_status === "suspended-uncertain-send", { readiness: true });
   assert.match(gated.readiness.projects.alpha.blockers.join("\n"), /uncertain delivery: run recover/);
   assert.equal(gated.readiness.projects.alpha.uncertain_delivery.length, 1);
   await settle();
@@ -163,7 +163,7 @@ test("unmet Claude prerequisites block enablement and cannot be bypassed into Co
   context.setClock("2026-09-20T15:20:00Z");
   const worker = startWorker(workspace, context);
   const ready = await waitForStatus(workspace, context, current =>
-    current.conversations.alpha?.reconciliation_status === "ready");
+    current.conversations.alpha?.reconciliation_status === "ready", { readiness: true });
   assert.equal(ready.delivery_enabled, false);
   assert.equal(ready.readiness.provider_prerequisites.met, false);
   assert.match(ready.readiness.projects.alpha.blockers.join("\n"), /provider prerequisites are unmet/);
@@ -181,7 +181,7 @@ test("unmet Claude prerequisites block enablement and cannot be bypassed into Co
   const sent = await waitForState(workspace, state => reminders(state).length === 1, 20000);
   assert.equal(reminders(sent)[0].authorization, `Bot ${ROOT_TOKEN}`);
   const released = await waitForStatus(workspace, context, current =>
-    current.conversations.alpha.due_at === "2026-09-20T17:20:00Z");
+    current.conversations.alpha.due_at === "2026-09-20T17:20:00Z", { readiness: true });
   assert.deepEqual([released.readiness.projects.alpha.delivery_ready, released.readiness.projects.alpha.blockers],
     [true, []]);
   await stopWorker(workspace, context, again);

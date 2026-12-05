@@ -79,7 +79,8 @@ test("a Router reconnect gap is reconciled from history before the next reminder
 
   await context.router.stop();
   const gap = await waitForStatus(workspace, context, current => ["alpha", "beta"].every(name =>
-    current.conversations[name].reconciliation_status === "suspended-observation-access"), undefined, worker);
+    current.conversations[name].reconciliation_status === "suspended-observation-access"), undefined, worker,
+  { readiness: true });
   assert.match(gap.readiness.projects.alpha.blockers.join("\n"), /history: suspended-observation-access/);
   // While the Router is down, the owner answers alpha; the observer never sees it.
   missed(workspace, "alpha-channel", message("alpha-3", "2026-09-20T08:40:00Z", "owner", "Thanks, looks good"));

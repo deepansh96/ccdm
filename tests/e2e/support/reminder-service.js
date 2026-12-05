@@ -42,7 +42,7 @@ export async function rootRouter(workspace) {
 export async function waitForObserver(workspace, stateDir) {
   for (let attempt = 0; attempt < 200; attempt++) {
     const result = await runScript(workspace, "scripts/conversation-reminder-service.py", {
-      args: ["status", "--project-root", workspace.repoDir, "--state-dir", stateDir],
+      args: ["status", "--no-readiness", "--project-root", workspace.repoDir, "--state-dir", stateDir],
     });
     const current = result.exitCode === 0 ? JSON.parse(result.stdout) : null;
     if (current?.observer_channels.demo === "ready-observe-only") return current;
@@ -51,9 +51,9 @@ export async function waitForObserver(workspace, stateDir) {
   throw new Error(`Timed out waiting for the observer: ${JSON.stringify(await command(workspace, stateDir, "status"))}`);
 }
 
-export async function command(workspace, stateDir, name, extra = {}) {
+export async function command(workspace, stateDir, name, extra = {}, extraArgs = []) {
   const result = await runScript(workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", workspace.repoDir, "--state-dir", stateDir], ...extra,
+    args: [name, "--project-root", workspace.repoDir, "--state-dir", stateDir, ...extraArgs], ...extra,
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   return JSON.parse(result.stdout);
@@ -80,7 +80,7 @@ export async function waitForConversation(workspace, stateDir, predicate, worker
   worker?.then(result => { ended = result; });
   let current;
   for (let attempt = 0; attempt < 80; attempt++) {
-    current = await command(workspace, stateDir, "status");
+    current = await command(workspace, stateDir, "status", {}, ["--no-readiness"]);
     if (predicate(current.conversations.demo)) return current;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -141,7 +141,7 @@ export async function sendAt(workspace, stateDir, clockFile, at, messageId) {
   assert.ok(claim?.nonce, `a reminder is due at ${at}`);
   await cli(workspace, stateDir, "result", ["--nonce", claim.nonce, "--outcome", "sent",
     "--message-id", messageId, "--sent-at", at], { CCDM_REMINDER_CLOCK_FILE: clockFile });
-  return (await cli(workspace, stateDir, "status")).conversations.demo;
+  return (await cli(workspace, stateDir, "status", ["--no-readiness"])).conversations.demo;
 }
 
 export async function freshCompletion(workspace, stateDir, turn, interaction, time) {
@@ -154,7 +154,7 @@ export async function freshCompletion(workspace, stateDir, turn, interaction, ti
     delivered_message_ids: [`${turn}-answer`],
   });
   await cli(workspace, stateDir, "sync");
-  return (await cli(workspace, stateDir, "status")).conversations.demo;
+  return (await cli(workspace, stateDir, "status", ["--no-readiness"])).conversations.demo;
 }
 
 export function streak(row) {

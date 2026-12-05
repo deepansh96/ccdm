@@ -16,6 +16,7 @@ import { PYTHON } from "./support/platform.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   listenAsRouter,
   proofReply,
@@ -671,7 +672,7 @@ test("an idle Codex session receives an Agent Request, answers and sends through
   });
   setDemoPort(workspace, codex.port);
   await routerWithWebhooks(workspace, ["demo", "beta", "gamma", "offline_proj"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "300" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(300) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
@@ -844,7 +845,7 @@ test("while paused, an Agent Request is held until /unpause and a request that e
   });
   setDemoPort(workspace, codex.port);
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");

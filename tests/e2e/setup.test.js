@@ -432,7 +432,7 @@ test("with only the Store stub on PATH, setup.ps1 exits non-zero and says how to
   for (const name of ["py", "python"]) plantRecorder(workspace, stubDir, name);
 
   for (const powerShell of powerShells()) {
-    for (const env of [{ PATH: stubDir }, { PATH: stubDir, CCDM_PYTHON: path.join(stubDir, "python.exe") }]) {
+    for (const env of [{ PATH: stubDir, CCDM_PYTHON: "" }, { PATH: stubDir, CCDM_PYTHON: path.join(stubDir, "python.exe") }]) {
       const result = await setupPs1(powerShell, workspace, { env, input: promptInput(...REGISTRY_ANSWERS, TOKEN) });
 
       assert.notEqual(result.exitCode, 0, `${powerShell.shell}: ${result.stdout}`);
@@ -457,7 +457,7 @@ test("setup.ps1 refuses a Python older than 3.11", WINDOWS_SETUP, async () => {
   plantTool(oldDir, "python", [process.execPath, refuses]);
 
   for (const powerShell of powerShells()) {
-    const result = await setupPs1(powerShell, workspace, { env: { PATH: oldDir } });
+    const result = await setupPs1(powerShell, workspace, { env: { PATH: oldDir, CCDM_PYTHON: "" } });
 
     assert.equal(result.exitCode, 1, `${powerShell.shell}: ${result.stdout}`);
     assert.match(result.stderr, /older than Python 3\.11/);

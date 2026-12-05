@@ -100,7 +100,7 @@ function markReconciled(stateDir) {
 
 async function waitForStatus(workspace, stateDir, predicate) {
   for (let attempt = 0; attempt < 100; attempt++) {
-    const current = await command(workspace, stateDir, "status");
+    const current = await command(workspace, stateDir, "status", { args: ["--no-readiness"] });
     if (predicate(current)) return current;
     await new Promise(resolve => setTimeout(resolve, 50));
   }

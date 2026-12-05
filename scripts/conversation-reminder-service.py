@@ -15,7 +15,9 @@ import sys
 import time
 import uuid
 
-sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
+_TEST_STATE = os.environ.get("CCDM_TEST_STATE")
+if not (_TEST_STATE and os.path.abspath(__file__).startswith(os.path.dirname(_TEST_STATE))):
+    sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
@@ -36,13 +38,29 @@ DISCOVERY_SPEC = importlib.util.spec_from_file_location("ccdm_conversation_disco
 DISCOVERY = importlib.util.module_from_spec(DISCOVERY_SPEC)
 DISCOVERY_SPEC.loader.exec_module(DISCOVERY)
 READINESS_PATH = Path(__file__).with_name("conversation-reminder-readiness.py")
-READINESS_SPEC = importlib.util.spec_from_file_location("ccdm_conversation_readiness", READINESS_PATH)
-READINESS = importlib.util.module_from_spec(READINESS_SPEC)
-READINESS_SPEC.loader.exec_module(READINESS)
 REGISTRY_UPDATE_PATH = Path(__file__).with_name("registry-update.py")
-REGISTRY_UPDATE_SPEC = importlib.util.spec_from_file_location("ccdm_registry_update", REGISTRY_UPDATE_PATH)
-REGISTRY_UPDATE = importlib.util.module_from_spec(REGISTRY_UPDATE_SPEC)
-REGISTRY_UPDATE_SPEC.loader.exec_module(REGISTRY_UPDATE)
+_READINESS_MODULE = None
+_REGISTRY_UPDATE_MODULE = None
+
+
+def _readiness_module():
+    global _READINESS_MODULE
+    if _READINESS_MODULE is None:
+        spec = importlib.util.spec_from_file_location("ccdm_conversation_readiness", READINESS_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _READINESS_MODULE = module
+    return _READINESS_MODULE
+
+
+def _registry_update_module():
+    global _REGISTRY_UPDATE_MODULE
+    if _REGISTRY_UPDATE_MODULE is None:
+        spec = importlib.util.spec_from_file_location("ccdm_registry_update", REGISTRY_UPDATE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _REGISTRY_UPDATE_MODULE = module
+    return _REGISTRY_UPDATE_MODULE
 SCHEMA_VERSION = 8
 # The first reminder follows a qualifying response by an hour; each further
 # ignored reminder waits longer, up to a daily reminder.
@@ -758,7 +776,7 @@ def assignment_changed(project_root: Path, state_dir: Path, name: str) -> dict:
             generation = "gen-" + uuid.uuid4().hex
             projects[name]["assignment_generation"] = generation
             # Only this field changes, under the registry lock every writer shares.
-            REGISTRY_UPDATE.set_project_fields(registry_path, name, {"assignment_generation": generation})
+            _registry_update_module().set_project_fields(registry_path, name, {"assignment_generation": generation})
             try:
                 renewed = usable_assignment(registry, name)
             except (KeyError, ValueError):
@@ -977,8 +995,9 @@ def readiness_report(project_root: Path, state_dir: Path, db: sqlite3.Connection
     projects = registry.get("projects")
     report = {}
     routed = router_prerequisites(registry)
+    readiness_mod = _readiness_module()
     for name in sorted(projects if isinstance(projects, dict) else {}):
-        adapter = READINESS.build_readiness(name, project_root, state_dir)
+        adapter = readiness_mod.build_readiness(name, project_root, state_dir)
         conversation = conversations.get(name)
         history = conversation["reconciliation_status"] if conversation else "untracked"
         observation = observer_channels.get(name, "awaiting-validation") if running else "worker-not-running"
@@ -1037,7 +1056,7 @@ def is_disabled(state_dir: Path) -> bool:
         db.close()
 
 
-def status(state_dir: Path, project_root: Path | None = None) -> dict:
+def status(state_dir: Path, project_root: Path | None = None, *, include_readiness: bool = True) -> dict:
     lock_path = state_dir / "worker.lock"
     running = False
     if lock_path.exists():
@@ -1123,12 +1142,14 @@ def status(state_dir: Path, project_root: Path | None = None) -> dict:
         requested = bool(requested and requested["value"] == "1")
         gate = db.execute("SELECT value FROM settings WHERE key='catch_up_next_at'").fetchone()
         readiness = (readiness_report(project_root, state_dir, db, conversations, observer_channels, running,
-                                      disabled["value"] == "1", requested) if project_root else None)
+                                      disabled["value"] == "1", requested)
+                     if project_root and include_readiness else None)
+        prerequisites_met = (readiness["provider_prerequisites"]["met"] if readiness is not None
+                             else (provider_prerequisites(project_root)["met"] if project_root else False))
         return {"status": "ok", "disabled": disabled["value"] == "1", "worker_running": running,
                 "discovery_requested": requested,
                 "observer_channels": observer_channels,
-                "delivery_enabled": bool(disabled["value"] != "1" and requested and readiness and
-                                         readiness["provider_prerequisites"]["met"]),
+                "delivery_enabled": bool(disabled["value"] != "1" and requested and prerequisites_met),
                 "readiness": readiness, "catch_up_next_at": gate[0] if gate else None,
                 "conversations": conversations, "unresolved_intents": unresolved,
                 "pending_actions": pending, "retired_assignments": retired,
@@ -1780,10 +1801,11 @@ def main() -> int:
     parser.add_argument("--project")
     parser.add_argument("--generation")
     parser.add_argument("--payload")
+    parser.add_argument("--no-readiness", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "status":
-            result = status(args.state_dir, args.project_root)
+            result = status(args.state_dir, args.project_root, include_readiness=not args.no_readiness)
         elif args.command == "preflight":
             result = preflight(args.project_root, args.state_dir)
             if result["status"] == "blocked":

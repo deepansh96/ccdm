@@ -20,6 +20,8 @@ import {
 } from "./support/peer.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   runRouterCli,
   startRouter,
@@ -125,7 +127,7 @@ test("sleeping receiver waking after expiry delivers and marks nothing on B whil
   });
 
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
   };
   await startRouter(workspaceA, { env });
@@ -150,9 +152,9 @@ test("sleeping receiver waking after expiry delivers and marks nothing on B whil
     return (discord.messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(requestId));
   }, () => `Peer Channel request ${requestId}`);
 
-  // Move Discord clock past the 1-minute (500ms) expiry and wake B.
+  // Move Discord clock past the 1-minute expiry and wake B.
   updateState(workspaceA.stateDir, (state) => {
-    state.fixtures.discord.clockNowMs = baseMs + 5_000;
+    state.fixtures.discord.clockNowMs = baseMs + agentScaledMs(5_000);
   });
   await wakeGateway(workspaceB, WIN_BOT_ID, "shardResume");
 

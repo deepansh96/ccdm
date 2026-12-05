@@ -27,7 +27,7 @@ function readState() {
 function writeState(state) {
   if (!stateDir || !stateFile) return;
   const tmp = path.join(stateDir, `.state.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`);
   replaceStateFile(tmp, stateFile);
 }
 
@@ -420,6 +420,16 @@ class Client extends EventEmitter {
   _startPolling() {
     if (this._poller) return;
     const userId = this.user.id;
+    let idleStatKey = null;
+    const currentStatKey = () => {
+      if (!stateFile) return null;
+      try {
+        const st = fs.statSync(stateFile, { bigint: true });
+        return `${st.ino}:${st.size}:${st.mtimeNs}`;
+      } catch {
+        return null;
+      }
+    };
     const isEligible = (entry, sinceSeq) => {
       if (!entry) return false;
       if (entry.excludeUserId === userId) return false;
@@ -432,6 +442,8 @@ class Client extends EventEmitter {
       return entry.seq === undefined || entry.seq > sinceSeq;
     };
     this._poller = setInterval(() => {
+      const preKey = currentStatKey();
+      if (preKey !== null && preKey === idleStatKey) return;
       let delivered = null;
       let deliveredUpdate = null;
       let deliveredReaction = null;
@@ -440,7 +452,10 @@ class Client extends EventEmitter {
       let deliveredInteraction = null;
       updateState((state) => {
         const discord = state.fixtures.discord;
-        if (discord.gatewayDown?.[userId]) return false;
+        if (discord.gatewayDown?.[userId]) {
+          idleStatKey = currentStatKey();
+          return false;
+        }
         const cursor = discord.clientCursors?.[userId] ?? { injectedSinceSeq: 0, botSinceSeq: 0 };
         const queues = [
           { kind: "thread", items: discord.injectedThreads ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
@@ -461,7 +476,11 @@ class Client extends EventEmitter {
             best = { queue, entry, seq };
           }
         }
-        if (!best) return false;
+        if (!best) {
+          idleStatKey = currentStatKey();
+          return false;
+        }
+        idleStatKey = null;
         const { queue, entry } = best;
         (entry.deliveredTo ||= []).push(userId);
         if (queue.injected) entry.delivered = true;

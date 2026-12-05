@@ -13,6 +13,7 @@ import {
 } from "./support/peer.js";
 import { replaceFile } from "./support/platform.js";
 import {
+  agentMinuteMs,
   startRouter,
   waitFor,
   writeProjectKey,
@@ -535,7 +536,7 @@ test("open peer requests share open_requests with local ones and free a slot aft
   await ensureWebhooks(workspaceB, ["beta-win", "no-accept"]);
 
   const timerEnv = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "50",
   };
   await startRouter(workspaceA, { env: timerEnv });

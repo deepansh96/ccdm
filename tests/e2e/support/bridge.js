@@ -771,10 +771,23 @@ export async function waitForFinishedTurns(source, count, timeoutMs = 10000, cod
 }
 
 export async function waitForState(workspace, predicate, timeoutMs = 5000) {
+  const file = path.join(workspace.stateDir, "state.json");
   const deadline = Date.now() + scaledTimeout(timeoutMs);
+  let lastKey = null;
+  let cachedState = null;
   while (Date.now() < deadline) {
-    const state = readState(workspace.stateDir);
-    if (predicate(state)) return state;
+    let key = "missing";
+    try {
+      const st = fs.statSync(file, { bigint: true });
+      key = `${st.ino}:${st.size}:${st.mtimeNs}`;
+    } catch {
+      // State file may not exist yet.
+    }
+    if (key !== lastKey || cachedState === null) {
+      cachedState = readState(workspace.stateDir);
+      lastKey = key;
+    }
+    if (predicate(cachedState)) return cachedState;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for fixture state condition: ${JSON.stringify(readState(workspace.stateDir), null, 2)}`);

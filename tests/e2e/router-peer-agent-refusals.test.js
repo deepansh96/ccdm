@@ -19,6 +19,8 @@ import {
 } from "./support/peer.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   runRouterCli,
   startRouter,
   waitFor,
@@ -70,7 +72,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
   await ensureWebhooks(workspaceA, ["alpha"]);
   await ensureWebhooks(workspaceB, ["beta-win", "no-accept"]);
 
-  const shortMinuteEnv = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" };
+  const shortMinuteEnv = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) };
   await startRouter(workspaceA, { env: shortMinuteEnv });
   await startRouter(workspaceB, { env: shortMinuteEnv });
 
@@ -159,8 +161,8 @@ test("missing Accept on B and offline target on B deliver failed notices with co
     content: buildPeerReplyPart1({ requestId: req1Id, project: "no-accept", text: "ignored late reply" }),
   });
 
-  // Wait past the 1-minute (250ms) timeout, then fence with a live request on A->B to prove nothing extra arrived.
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  // Wait past the 1-minute timeout, then fence with a live request on A->B to prove nothing extra arrived.
+  await new Promise((resolve) => setTimeout(resolve, agentScaledMs(400)));
   writeProjectKey(workspaceB, "beta-win", "beta-win-key");
   const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
   assert.equal(betaWin.hello.type, "hello_ok");

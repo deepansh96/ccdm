@@ -100,9 +100,9 @@ function servicesEnv(context, extra = {}) {
     : routerEnv(context.workspace, extra);
 }
 
-async function service(context, name) {
+async function service(context, name, extraArgs = []) {
   const result = await runScript(context.workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir],
+    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir, ...extraArgs],
     env: servicesEnv(context, context.env),
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
@@ -122,7 +122,7 @@ async function waitForStatus(context, predicate, description = "reminder status"
   const deadline = Date.now() + timeoutMs;
   let last;
   while (Date.now() < deadline) {
-    last = await service(context, "status");
+    last = await service(context, "status", ["--no-readiness"]);
     if (predicate(last)) return last;
     await new Promise((resolve) => setTimeout(resolve, 75));
   }
@@ -1004,7 +1004,7 @@ test("cross-machine Agent Messages in a Codex channel isolate request, reply, fa
   writeProjectKey(workspaceB, "beta-win", "beta-win-codex-key");
 
   const peerRouterEnv = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
   };
   await startRouter(workspace, { env: peerRouterEnv });

@@ -331,11 +331,11 @@ test("the backoff follows its window, its cap and the uptime reset", () => {
 
 test("thirty minutes of uptime ends a crash loop in the running host", async () => {
   const workspace = createRouterWorkspace();
-  // At 60x real time: fails six times, then stays up 31 scaled minutes, then fails.
+  // At 600x real time: fails six times, then stays up 31 scaled minutes, then fails.
   const daemon = fakeDaemon(workspace, `
 const count = fs.statSync(runs).size;
-if (count >= 7) setTimeout(() => process.exit(4), 31000); else process.exit(3);`);
-  startHost(workspace, writeConfig(workspace, daemon), 60);
+if (count >= 7) setTimeout(() => process.exit(4), 3100); else process.exit(3);`);
+  startHost(workspace, writeConfig(workspace, daemon), 600);
 
   await waitFor("the crash loop", () => restartDelays(workspace).length >= 6, scaledTimeout(30000));
   assert.deepEqual(restartDelays(workspace).slice(0, 6), [10, 10, 10, 10, 10, 20]);

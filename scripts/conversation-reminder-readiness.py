@@ -12,7 +12,9 @@ import subprocess
 import sys
 
 
-sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
+_TEST_STATE = os.environ.get("CCDM_TEST_STATE")
+if not (_TEST_STATE and os.path.abspath(__file__).startswith(os.path.dirname(_TEST_STATE))):
+    sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)

@@ -51,6 +51,12 @@ test("workspace copies Git-visible source files and excludes local-only artifact
     assert.ok(!fs.existsSync(path.join(workspace.repoDir, artifact)), `${artifact} leaked into workspace`);
   }
   assert.ok(fs.existsSync(path.join(workspace.repoDir, "setup.sh")));
+  assert.ok(fs.existsSync(path.join(workspace.repoDir, ".mex", "AGENTS.md")));
+  assert.ok(fs.existsSync(path.join(workspace.repoDir, "tests", "e2e", "support", "preload.cjs")));
+  assert.ok(!fs.existsSync(path.join(workspace.repoDir, "docs", "media", "ccdm-walkthrough.mp4")));
+
+  const full = createWorkspace({ includeAllFiles: true });
+  assert.ok(fs.existsSync(path.join(full.repoDir, ".mex", "ROUTER.md")));
 });
 
 test("state store reloads from disk and records fixture helpers", () => {
@@ -216,6 +222,7 @@ test("the workspace env on win32 isolates the profile and temp dirs and keeps wh
 
   assert.deepEqual(env, {
     APPDATA: "C:\\w\\home\\AppData\\Roaming",
+    CCDM_PYTHON: PYTHON,
     CCDM_TEST_STATE: dirs.stateDir,
     ComSpec: "C:\\Windows\\system32\\cmd.exe",
     HOME: dirs.homeDir,
@@ -240,6 +247,7 @@ test("the workspace env on POSIX is only the isolated values and the Python guar
   const dirs = { fixtureDir: "/w/fixtures", homeDir: "/w/home", root: "/src", stateDir: "/w/state", tmpDir: "/w/tmp" };
   for (const platform of ["linux", "darwin"]) {
     assert.deepEqual(runnerInternals.workspaceEnv({ ...dirs, hostEnv: { SystemRoot: "unused" }, platform }), {
+      CCDM_PYTHON: PYTHON,
       CCDM_TEST_STATE: dirs.stateDir,
       HOME: dirs.homeDir,
       NODE_OPTIONS: "",

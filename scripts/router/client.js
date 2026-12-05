@@ -44,7 +44,7 @@
 const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const net = require("node:net");
-const { envMs, requestTimeoutMs } = require("./deadlines.js");
+const { defaultTimeoutMs, envMs, requestTimeoutMs } = require("./deadlines.js");
 const { readIpcSecret, verifyServerProof } = require("../platform/ipc.js");
 const { routerEndpoint, stateDir } = require("./paths.js");
 
@@ -71,11 +71,13 @@ function endpointResolver(endpoint) {
 }
 
 class RouterClient extends EventEmitter {
-  constructor({ endpoint, socketPath, project, key, role = "project", listener = true, timeoutMs = 10000,
+  constructor({ endpoint, socketPath, project, key, role = "project", listener = true, timeoutMs,
     reconnect = role !== "status", beforeHello = null, threadId = null, provider = null, capabilities = null,
     env = process.env } = {}) {
     super();
     this.resolveEndpoint = endpointResolver(endpoint ?? socketPath ?? routerEndpoint);
+    this.env = env;
+    timeoutMs = timeoutMs ?? defaultTimeoutMs(env);
     Object.assign(this, { project, key, role, listener, timeoutMs, reconnect, beforeHello, threadId, provider,
       capabilities, backoff: reconnectBackoff(env) });
     this.socket = null;
@@ -252,7 +254,7 @@ class RouterClient extends EventEmitter {
 
   // Without an explicit `timeoutMs`, large reads and exports get a longer
   // per-op budget (deadlines.js); every other op keeps the client's default.
-  request(op, args = {}, { timeoutMs = requestTimeoutMs(op, args, this.timeoutMs) } = {}) {
+  request(op, args = {}, { timeoutMs = requestTimeoutMs(op, args, this.timeoutMs, { env: this.env }) } = {}) {
     if (!this.ready || this.socket.destroyed) return Promise.reject(routerError("router_unavailable", "not connected"));
     const id = crypto.randomUUID();
     // The Router drops work still unsent at this deadline, so a request that

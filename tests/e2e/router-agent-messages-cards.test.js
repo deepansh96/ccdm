@@ -796,5 +796,8 @@ test("review hardening: token-safe routeKey, surrogate-safe emoji overflow, boun
     const text = extractMessageText(updated);
     return text.includes("Contended click body") && text.includes("[counterpart](");
   }, () => `expanded card with counterpart link after deferred update: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`);
-  assert.equal(beta.events.some((e) => e.event === "agent_message" && e.kind === "request"), true);
+  await waitFor(
+    () => beta.events.some((e) => e.event === "agent_message" && e.kind === "request"),
+    () => `beta request delivery: ${JSON.stringify(beta.events)}`,
+  );
 });

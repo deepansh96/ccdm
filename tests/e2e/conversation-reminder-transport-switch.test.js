@@ -91,10 +91,10 @@ async function pooledHistory(context) {
   });
 }
 
-async function waitForStatus(context, predicate) {
+async function waitForStatus(context, predicate, { readiness = false } = {}) {
   for (let attempt = 0; attempt < 300; attempt++) {
-    const current = await service(context, "status");
-    if (predicate(current)) return current;
+    const current = await service(context, "status", ["--no-readiness"]);
+    if (predicate(current)) return readiness ? service(context, "status") : current;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error(`Timed out waiting for status: ${JSON.stringify(await service(context, "status"))}`);
@@ -137,7 +137,7 @@ test("switching a pool conversation to the Router carries it to the webhook iden
   const running = startWorker(context);
 
   // Until the generation changes, nothing is sent and status names the fix.
-  const pending = await waitForStatus(context, (current) => current.worker_running);
+  const pending = await waitForStatus(context, (current) => current.worker_running, { readiness: true });
   assert.deepEqual([pending.conversations.demo.identity, pending.conversations.demo.reminder_message_id],
     ["pool:bot", "pool-reminder"]);
   assert.ok(pending.readiness.projects.demo.blockers.includes(

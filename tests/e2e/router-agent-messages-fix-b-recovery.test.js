@@ -11,6 +11,8 @@ import test from "node:test";
 import { injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   killRouter,
   routerRegistry,
@@ -455,7 +457,7 @@ test("new launch after restart: records still post, nothing from before the new 
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -494,7 +496,7 @@ test("new launch after restart: records still post, nothing from before the new 
   const expNotice = await waitFor(
     () => demo2.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqAId && e.outcome === "expired"),
     () => `demo2 expired notice: ${JSON.stringify(demo2.events)}`,
-    6000,
+    agentScaledMs(6000),
   );
   assert.equal(expNotice.target.project, "beta");
   await fenceOwnerMessage(workspace, betaNew, "beta-channel", "fence-beta-new-no-req");

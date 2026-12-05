@@ -39,9 +39,12 @@ if (process.platform === "win32") {
 }
 
 const resolvedPython = resolvePython();
+const resolvedPythonExecutable = resolvedPython && !path.isAbsolute(resolvedPython)
+  ? (printedExecutable(resolvedPython, []) ?? resolvedPython)
+  : resolvedPython;
 // A workspace child has only fixtures on PATH, so finding nothing is not fatal
 // here; preflight reports it for a real run.
-export const PYTHON = resolvedPython ?? "python";
+export const PYTHON = resolvedPythonExecutable ?? "python";
 
 // The Git for Windows directory holding sh.exe and the coreutils. Its bin\ front
 // is avoided on purpose: that one puts Git's own curl and friends ahead of the

@@ -11,6 +11,7 @@ import { PYTHON } from "./support/platform.js";
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   listenAsRouter,
   proofReply,
@@ -504,7 +505,7 @@ test("an Agent Reply and an expiry notice each arrive with their own header as p
     ],
   });
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "300" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(300) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");
@@ -568,7 +569,7 @@ test("while paused, an Agent Request is held and a request that expired while he
     ],
   });
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "beta", "beta-key");
   const beta = await connectAgentProject(workspace, "beta", "beta-key");

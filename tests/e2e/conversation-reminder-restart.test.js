@@ -145,7 +145,7 @@ test("missed owner activity and provider replay are applied before any catch-up 
   const settled = await waitForStatus(workspace, context, current =>
     names.filter(name => name !== "denied").every(name =>
       current.conversations[name]?.reconciliation_status === "ready") &&
-    current.conversations.denied?.reconciliation_status === "suspended-discovery-history");
+    current.conversations.denied?.reconciliation_status === "suspended-discovery-history", { readiness: true });
   const summary = Object.fromEntries(names.map(name => [name,
     [settled.conversations[name].state, settled.conversations[name].discovery?.basis]]));
   assert.deepEqual(summary, {
