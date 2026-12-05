@@ -33,7 +33,7 @@ npm test
 npm run test:e2e
 ```
 
-Both run `tests/run-e2e.mjs`, which runs test files in parallel (`CCDM_E2E_JOBS`, default CPU count minus 2; see Runner Settings and Reports below), longest first by the previous run's timings. A file that fails under parallel load is rerun alone; if it then passes it is reported as `FLAKY` and the run still succeeds. Pass test files to run only those. `npm run test:serial` runs one file at a time:
+Both run `tests/run-e2e.mjs`, which runs test files in parallel (`CCDM_E2E_JOBS`, default CPU count minus 1 on macOS and Linux; see Runner Settings and Reports below), longest first: by this machine's previous run (`ccdm-e2e-timings.json` in the temp dir), else by the committed `tests/e2e/timings.json`, with a file neither knows started first. A file that fails is queued for one rerun as soon as it ends, in duration order among the files still waiting, so reruns share the worker pool instead of running one by one at the end; if the rerun passes, the file is reported as `FLAKY` and the run still succeeds. Pass test files to run only those. `npm run test:serial` runs one file at a time:
 
 ```sh
 node --test --test-concurrency=1 tests/e2e/**/*.test.js
@@ -47,11 +47,11 @@ Harness deadlines (`waitFor`, `waitForState`, the `runProcess` kill timer) are m
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CCDM_E2E_JOBS` | POSIX: CPU count minus 2, at least 2. Windows: CPU count minus 2, between 1 and 8 | Parallel test files. |
+| `CCDM_E2E_JOBS` | POSIX: CPU count minus 1, at least 2. Windows: CPU count minus 2, between 1 and 8 | Parallel test files. |
 | `CCDM_E2E_FILE_TIMEOUT_MS` | POSIX: none. Windows: `600000` (10 min) | Per-file deadline; `0` turns it off. A file past it is killed and reported as `TIMED OUT`. Only the process the runner started for that file is killed, with its children: its process group on POSIX (SIGTERM, then SIGKILL after 5 s), its process tree on Windows (`taskkill /T /F`). Timed-out files are not rerun. |
 | `CCDM_E2E_REPORT_DIR` | unset | Writes one TAP file per test file (`tests__e2e__<name>.test.js.tap`) and `summary.json`: per file its label, status, exit code, signal, tests, pass, fail, skipped, duration, timed out, crashed, rerun, flaky and workspace dirs, plus totals. Use an empty directory. |
 | `CCDM_E2E_KEEP_FAILED` | unset | `1` keeps the TAP output and workspace dirs of every file that did not pass, and prints them as `# kept workspace:`. Without `CCDM_E2E_REPORT_DIR` the TAP files go to a new `ccdm-e2e-report-*` temp dir, printed as `# report:`. |
-| `CCDM_E2E_NO_RERUN` | POSIX: unset (rerun on). Windows: `1` | `1` skips the rerun-alone step; `0` turns it back on. |
+| `CCDM_E2E_NO_RERUN` | POSIX: unset (rerun on). Windows: `1` | `1` skips the rerun step; `0` turns it back on. |
 
 Each file ends as passed, failed, crashed or timed out, and the summary counts each apart. A file is crashed when it was killed by a signal, printed no `# tests` line, or exited or threw outside a test: `node --test` reports that as a `not ok` named after the file with `exitCode:` or `signal:` in its YAML block, and exits 1 with `# fail 1`, so the exit code alone cannot tell.
 
@@ -354,19 +354,26 @@ Without the Live Gate the test is reported skipped before it creates anything. `
 
 ## CI Behavior
 
-GitHub Actions runs on `push` and `pull_request`. Every job uses Local Fakes and needs no live Discord, Claude, Codex, Keychain, OAuth, or npm-network credentials. `tests/e2e/ci-contract.test.js` asserts each job's shape.
+GitHub Actions runs on pushes to `main`, on every `pull_request`, nightly (`schedule`, 04:00 UTC) and on demand (`workflow_dispatch`). A new push to a pull request cancels that PR's run in progress (`concurrency` group `e2e-<PR number or ref>`); runs on `main`, nightly and manual runs are never cancelled. Every job uses Local Fakes and needs no live Discord, Claude, Codex, Keychain, OAuth, or npm-network credentials, and every step uses only actions published under `actions/`. `tests/e2e/ci-contract.test.js` asserts each job's shape, and breaks each rule on purpose to prove it is checked.
 
 | Job | Runs on | What it does | Can fail the PR |
 | --- | --- | --- | --- |
-| `local-fake-e2e` | Linux, Node 22, Python 3.11 | Full suite, with `npm ci --omit=optional` | Yes |
-| `windows-e2e` | Windows, Node 22 and 24, Python 3.11, three shards each | Full suite, split by test file; uploads each shard's per-file report from `CCDM_E2E_REPORT_DIR` | Yes, every shard |
-| `macos-e2e` | macOS, Node 22, `/usr/bin/python3` 3.9 | Python floor checks, then the full suite, with `npm ci --omit=optional` | Yes |
+| `changes` | Linux | Decides whether a pull request changes only documentation | Yes |
+| `docs-only-e2e` | Linux, Node 22, Python 3.11 | Documentation-only PRs: the documentation and contract tests | Yes |
+| `local-fake-e2e` | Linux, Node 22, Python 3.11, two shards | Full suite, split by test file, with `npm ci --omit=optional` | Yes, every shard |
+| `windows-e2e` | Windows, Python 3.11, five shards; Node 24 on pull requests, Node 22 and 24 otherwise | Full suite, split by test file | Yes, every shard |
+| `macos-e2e` | macOS, Node 22, `/usr/bin/python3` 3.9, two shards | Python floor checks, then the full suite split by test file, with `npm ci --omit=optional` | Yes, every shard |
+| `e2e-result` | Linux | One check that passes only when every job above passed or was skipped | Yes |
 
-The Linux and macOS jobs fail if `koffi` or another native Windows package is installed.
+The Linux and macOS jobs fail if `koffi` or another native Windows package is installed. Every sharded job uploads each shard's per-file report from `CCDM_E2E_REPORT_DIR` (`local-fake-e2e-report-shard-1`, `windows-e2e-report-node-24-shard-1`, `macos-e2e-report-shard-1` and so on).
 
-`windows-e2e` runs the whole suite on Windows on both Node versions, so a PR must pass every Local Fake test on Windows as it must on Linux and macOS. The job is a matrix of Node 22 and 24 by shard 1, 2 and 3, six checks named `windows-e2e (Node 22, shard 1)` and so on, each stopped at 45 minutes (`timeout-minutes: 45`). Run whole, the suite exceeded 55 minutes on one Windows runner, over the cap; each shard runs a third of the files. The split is by test file and needs no list: every `tests/e2e/**/*.test.js`, sorted by path, goes to shard `(i mod 3) + 1`, where `i` is its index. A new test file joins a shard on its own. `ci-contract.test.js` runs the job's own split for each shard and fails if a file is in no shard or in two. To change the number of shards, change `SHARDS` and the matrix's `shard` list together.
+`changes` diffs the pull request's merge commit against its first parent (`git diff --name-only HEAD^1 HEAD`, from a `fetch-depth: 2` checkout). When every changed file is under `docs/` or `.mex/` or ends in `.md`, the run is documentation-only: `docs-only-e2e` runs `documentation-audit.test.js`, `ci-contract.test.js`, `checkout-contract.test.js` and every other test file that reads a tracked Markdown file, and the three full-suite jobs are skipped. Any other change, an empty diff, and every push, nightly or manual run take the full suite. `ci-contract.test.js` runs the job's own script against sample file lists, and fails if a test file that reads a tracked Markdown file is missing from `docs-only-e2e`. Because the jobs that run differ from run to run, protect the branch with the `e2e-result` check rather than the per-shard checks.
 
-Each shard leaves `CCDM_E2E_JOBS` at the runner's Windows default (`cpus - 2`, two files at a time on a 4-vCPU runner; forcing four saturated the runner and caused timeouts) with the Windows per-file deadline of 10 minutes, and turns the rerun-alone step on (`CCDM_E2E_NO_RERUN=0`), so it handles an intermittent failure the way the Linux and macOS jobs do: a file that fails in the parallel pass is rerun once, alone, and one that then passes is printed as `=== FLAKY` and recorded with `flaky: true` in `summary.json`, and the job stays green. Reruns run one after another after the parallel pass, each with the per-file deadline again, and the runner has no cap on how many files it reruns. A file that timed out is not rerun.
+On pull requests, `windows-e2e` runs Node 24 while Linux and macOS run Node 22, so every PR covers both Node versions; pushes to `main`, the nightly run, manual runs and pull requests labelled `ci:full` run Windows on both Node 22 and Node 24. The label is read when the run starts: add `ci:full` before pushing, or start the workflow by hand on the branch (`workflow_dispatch`), which always runs both. The checks are named `windows-e2e (Node 24, shard 1)` and so on, each stopped at 45 minutes (`timeout-minutes: 45`).
+
+`tests/shard.mjs` splits the suite by test file and needs no list: `node tests/shard.mjs <shard> <shards>` prints the files of one shard. Files with a duration in `tests/e2e/timings.json` are packed longest first, each into the shard with the least total so far; files without one, such as a new test file, are dealt round-robin by path after them. Every `tests/e2e/**/*.test.js` lands in exactly one shard; `ci-contract.test.js` runs `tests/shard.mjs` for every shard of every job and fails if a file is in no shard or in two. To change a job's number of shards, change its `SHARDS` and its matrix's `shard` list together. `timings.json` holds a default duration per file (`files`) and per-platform durations (`platforms.win32` and so on) that win on that platform. To refresh it, download a green run's report artifacts and run `node tests/shard.mjs --update-timings <dir>...`; it averages each platform's `summary.json` files and keeps the slowest platform as the default. `tests/run-e2e.mjs` reads the same file, so a fresh CI runner starts the slowest files first.
+
+Linux and macOS shards leave `CCDM_E2E_JOBS` at the POSIX default (CPU count minus 1: three files at a time on a 4-vCPU Linux runner, two on a 3-vCPU macOS runner). Each Windows shard leaves `CCDM_E2E_JOBS` at the runner's Windows default (`cpus - 2`, two files at a time on a 4-vCPU runner; forcing four saturated the runner and caused timeouts) with the Windows per-file deadline of 10 minutes, and turns the rerun step on (`CCDM_E2E_NO_RERUN=0`), so it handles an intermittent failure the way the Linux and macOS jobs do: a file that fails is queued for one rerun as soon as it ends, and one that then passes is printed as `=== FLAKY` and recorded with `flaky: true` in `summary.json`, and the job stays green. A rerun joins the files still waiting in duration order, with the per-file deadline again, and the runner has no cap on how many files it reruns. A file that timed out is not rerun.
 
 Every test skipped on Windows has an entry in `tests/e2e/windows-skip-budget.json` (see Running on Windows) with a `category` from a closed list: `darwin-only`, `posix-signals`, `tmux-backend`, `posix-pair`, `windows-refused-d2` and `posix-only-behaviour`. `ci-contract.test.js` fails if that list grows or an entry has another category or none. A skip that fits none of them is a test that has to run on Windows: fix it in the slice that owns the feature, do not widen the budget.
 

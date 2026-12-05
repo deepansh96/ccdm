@@ -1,24 +1,28 @@
 #!/usr/bin/env node
 // Runs the E2E suite with test files in parallel processes. Every test runs in
 // its own isolated workspace, so files can run side by side. Files are started
-// longest-first (from the previous run's timings) so one slow file doesn't
-// finish last on its own. A file that fails under parallel load is rerun alone;
-// if it then passes, it is reported as flaky and the run still succeeds.
+// longest-first (from the previous run's timings on this machine, else the
+// committed tests/e2e/timings.json) so one slow file doesn't finish last on its
+// own. A file that fails is queued for one rerun at once, in duration order
+// among the files still waiting; if the rerun passes, the file is reported as
+// flaky and the run still succeeds.
 //
 // Usage: node tests/run-e2e.mjs [test files…]   (defaults to tests/e2e/**/*.test.js)
 // Environment (see "Run Commands" in tests/e2e/README.md):
-//   CCDM_E2E_JOBS             parallel files (POSIX: CPU count - 2, at least 2;
+//   CCDM_E2E_JOBS             parallel files (POSIX: CPU count - 1, at least 2;
 //                             Windows: CPU count - 2, between 1 and 8)
 //   CCDM_E2E_FILE_TIMEOUT_MS  per-file deadline; 0 = none (POSIX default: none;
 //                             Windows default: 600000)
 //   CCDM_E2E_REPORT_DIR       write one TAP file per test file and summary.json
 //   CCDM_E2E_KEEP_FAILED=1    keep the TAP output and workspaces of files that did not pass
-//   CCDM_E2E_NO_RERUN=1|0     skip (1) or do (0) the rerun-alone step (Windows default: skip)
+//   CCDM_E2E_NO_RERUN=1|0     skip (1) or do (0) the rerun step (Windows default: skip)
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { readCommittedTimings } from "./shard.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WIN = process.platform === "win32";
@@ -34,7 +38,7 @@ export function runnerSettings(env = process.env, platform = process.platform,
   parallelism = os.availableParallelism()) {
   const win = platform === "win32";
   const jobs = Number(env.CCDM_E2E_JOBS)
-    || (win ? Math.max(1, Math.min(8, parallelism - 2)) : Math.max(2, parallelism - 2));
+    || (win ? Math.max(1, Math.min(8, parallelism - 2)) : Math.max(2, parallelism - 1));
   let fileTimeoutMs = win ? 600000 : 0;
   if (env.CCDM_E2E_FILE_TIMEOUT_MS !== undefined && env.CCDM_E2E_FILE_TIMEOUT_MS !== "") {
     fileTimeoutMs = Number(env.CCDM_E2E_FILE_TIMEOUT_MS);
@@ -72,6 +76,20 @@ function readTimings(file) {
   } catch {
     return {};
   }
+}
+
+// Longest first: this machine's last timing for a file, else the committed one.
+// Unknown files count as slow so they start early; ties keep path order.
+export function startOrder(labels, local, committed) {
+  const expected = label => local[label] ?? committed[label] ?? 1e9;
+  return [...labels].sort((a, b) => expected(b) - expected(a) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// Where a rerun joins the waiting queue: before the first waiting file that is
+// expected to take less time than it, so the queue stays longest first.
+export function rerunPosition(waitingDurations, durationMs) {
+  const index = waitingDurations.findIndex(ms => ms < durationMs);
+  return index < 0 ? waitingDurations.length : index;
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -276,10 +294,16 @@ async function main() {
   const timingsFile = path.join(os.tmpdir(), "ccdm-e2e-timings.json");
   const started = Date.now();
   const timings = readTimings(timingsFile);
+  // Durations committed with the suite, so a fresh CI runner still starts the
+  // slowest files first.
+  const committed = readCommittedTimings();
   const live = new Set();
-  // Unknown files count as slow so they start early.
-  const queue = testFiles(process.argv.slice(2))
-    .sort((a, b) => (timings[labelOf(b)] ?? 1e9) - (timings[labelOf(a)] ?? 1e9));
+  const byLabel = new Map(testFiles(process.argv.slice(2)).map(file => [labelOf(file), file]));
+  const expectedMs = label => timings[label] ?? committed[label] ?? 1e9;
+  // Each entry is { file, ms }: ms is the expected duration, which keeps the
+  // queue longest first when a rerun joins it.
+  const queue = startOrder([...byLabel.keys()], timings, committed)
+    .map(label => ({ file: byLabel.get(label), ms: expectedMs(label) }));
   const results = new Map();
   const attempts = [];
   let interrupted = null;
@@ -314,27 +338,31 @@ async function main() {
     attempts.push(result);
     if (settings.reportDir) writeTap(settings.reportDir, result);
   };
+  // A file that fails or crashes is queued for one rerun as soon as it ends, so
+  // reruns share the worker pool with the files still waiting instead of
+  // running one by one after them. A file that hangs would only hang again, so
+  // timed-out files are not rerun.
+  const flaky = [];
+  const rerun = new Set();
+  const firstAttempts = new Map();
   await Promise.all(Array.from({ length: Math.min(settings.jobs, queue.length) }, async () => {
     while (queue.length && !interrupted) {
-      const result = await runFile(queue.shift(), settings, live);
+      const { file } = queue.shift();
+      const result = await runFile(file, settings, live);
       record(result);
       results.set(result.file, result);
+      if (interrupted) break;
+      const first = firstAttempts.get(result.file);
+      if (first) {
+        if (result.status === "passed") flaky.push(first);
+      } else if (settings.rerun && (result.status === "failed" || result.status === "crashed")) {
+        firstAttempts.set(result.file, result);
+        rerun.add(result.file);
+        queue.splice(rerunPosition(queue.map(entry => entry.ms), result.ms), 0, { file: result.file, ms: result.ms });
+      }
     }
   }));
   if (interrupted) return;
-
-  // A file that hangs would only hang again, so timed-out files are not rerun.
-  const flaky = [];
-  const rerun = new Set();
-  if (settings.rerun) {
-    for (const first of [...results.values()].filter(result => result.status === "failed" || result.status === "crashed")) {
-      const again = await runFile(first.file, settings, live);
-      record(again);
-      rerun.add(first.file);
-      if (again.status === "passed") flaky.push(first);
-      results.set(first.file, again);
-    }
-  }
 
   try {
     fs.writeFileSync(timingsFile, JSON.stringify({ ...timings,
@@ -413,7 +441,7 @@ async function main() {
   }
   for (const result of flaky) {
     const names = result.output.match(/^\s*not ok \d+ - .*$/gm) ?? [];
-    console.log(`\n=== FLAKY (failed in parallel, passed alone): ${result.label}\n${names.join("\n")}`);
+    console.log(`\n=== FLAKY (failed, then passed on rerun): ${result.label}\n${names.join("\n")}`);
   }
   const options = [
     settings.fileTimeoutMs > 0 ? `timeout ${settings.fileTimeoutMs} ms` : "",

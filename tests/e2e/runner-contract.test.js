@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { runnerSettings, windowsTreeToStop } from "../run-e2e.mjs";
+import { rerunPosition, runnerSettings, startOrder, windowsTreeToStop } from "../run-e2e.mjs";
 import { sendCtrlBreak, spawnWithCtrlBreak } from "./support/platform.js";
 import { createWorkspace, runNodeEntrypoint, runScript } from "./support/runner.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
@@ -94,7 +94,9 @@ const starts = (dirs, name) => (fs.existsSync(dirs.log) ? fs.readFileSync(dirs.l
 test("runner defaults follow the platform and every setting can be overridden", () => {
   for (const platform of ["linux", "darwin"]) {
     assert.deepEqual(runnerSettings({}, platform, 16),
-      { jobs: 14, fileTimeoutMs: 0, rerun: true, keepFailed: false, reportDir: null });
+      { jobs: 15, fileTimeoutMs: 0, rerun: true, keepFailed: false, reportDir: null });
+    assert.equal(runnerSettings({}, platform, 4).jobs, 3);
+    assert.equal(runnerSettings({}, platform, 3).jobs, 2);
     assert.equal(runnerSettings({}, platform, 2).jobs, 2);
     assert.equal(runnerSettings({}, platform, 1).jobs, 2);
   }
@@ -115,6 +117,21 @@ test("runner defaults follow the platform and every setting can be overridden", 
     assert.equal(runnerSettings({ CCDM_E2E_REPORT_DIR: "report" }, platform, 4).reportDir, path.resolve("report"));
   }
   assert.throws(() => runnerSettings({ CCDM_E2E_FILE_TIMEOUT_MS: "soon" }, "linux", 4), /CCDM_E2E_FILE_TIMEOUT_MS/);
+});
+
+test("files start longest first by this machine's timings, then the committed ones, unknown files first", () => {
+  const local = { "a": 5, "b": 50 };
+  const committed = { "a": 500, "c": 100, "d": 1 };
+  assert.deepEqual(startOrder(["a", "b", "c", "d", "f", "e"], local, committed), ["e", "f", "c", "b", "a", "d"]);
+  assert.deepEqual(startOrder(["b", "a"], {}, {}), ["a", "b"]);
+});
+
+test("a rerun joins the waiting queue where its duration keeps it longest first", () => {
+  assert.equal(rerunPosition([90, 50, 10], 60), 1);
+  assert.equal(rerunPosition([90, 50, 10], 100), 0);
+  assert.equal(rerunPosition([90, 50, 10], 50), 2);
+  assert.equal(rerunPosition([90, 50, 10], 5), 3);
+  assert.equal(rerunPosition([], 5), 0);
 });
 
 test("the Windows tree kill stops only the spawned process and children no older than their parent", () => {
@@ -227,7 +244,7 @@ test("CCDM_E2E_KEEP_FAILED=1 keeps a failed file's TAP output and workspace, and
   assert.match(fs.readFileSync(path.join(report, tapFile("fail")), "utf8"), /^not ok 2 - runner fixture fails an assert$/m);
 });
 
-test("CCDM_E2E_NO_RERUN switches the rerun-alone step, which is off by default only on Windows", async t => {
+test("CCDM_E2E_NO_RERUN switches the rerun step, which is off by default only on Windows", async t => {
   const cases = [
     [{ CCDM_E2E_NO_RERUN: "1" }, 1],
     [{ CCDM_E2E_NO_RERUN: "0" }, 2],
@@ -244,6 +261,31 @@ test("CCDM_E2E_NO_RERUN switches the rerun-alone step, which is off by default o
       assert.match(run.stdout, new RegExp(`^# files 1 · parallel ${jobs}( ·|$)`, "m"));
     }
   }
+});
+
+test("a failed file is rerun while other files still run, and one that then passes is reported as flaky", async t => {
+  const dirs = nestedRunDir(t);
+  const run = await runRunner(dirs, [fixture("slow"), fixture("flaky")], {
+    CCDM_E2E_JOBS: "2",
+    CCDM_E2E_NO_RERUN: "0",
+    CCDM_E2E_REPORT_DIR: dirs.report,
+    CCDM_RUNNER_FIXTURE_SLOW_MS: "4000",
+  });
+
+  assert.equal(run.code, 0, run.stderr || run.stdout);
+  const log = fs.readFileSync(dirs.log, "utf8").split("\n").filter(Boolean);
+  assert.equal(starts(dirs, "flaky"), 2, log.join());
+  assert.ok(log.lastIndexOf("flaky") < log.indexOf("slow done"), `the rerun waited for the slow file: ${log.join()}`);
+  assert.match(run.stdout, new RegExp(`^=== FLAKY \\(failed, then passed on rerun\\): ${label("flaky")}$`, "m"));
+
+  const summary = JSON.parse(fs.readFileSync(path.join(dirs.report, "summary.json"), "utf8"));
+  assert.deepEqual({ files: summary.totals.files, passed: summary.totals.passed, flaky: summary.totals.flaky }, { files: 2, passed: 2, flaky: 1 });
+  const byLabel = Object.fromEntries(summary.files.map(file => [file.label, file]));
+  assert.deepEqual([byLabel[label("flaky")].status, byLabel[label("flaky")].rerun, byLabel[label("flaky")].flaky], ["passed", true, true]);
+  assert.equal(byLabel[label("flaky")].workspaces.length, 2, "both attempts' workspaces are listed");
+  assert.deepEqual([byLabel[label("slow")].status, byLabel[label("slow")].rerun, byLabel[label("slow")].flaky], ["passed", false, false]);
+  assert.deepEqual(fs.readdirSync(dirs.report).filter(name => name.endsWith(".tap")).sort(), [tapFile("flaky"), tapFile("slow")]);
+  assert.deepEqual(leftoverWorkspaces(dirs.tmp), []);
 });
 
 test("createWorkspace announces its workspace on stderr and keeps it under CCDM_E2E_KEEP_FAILED=1", async () => {
