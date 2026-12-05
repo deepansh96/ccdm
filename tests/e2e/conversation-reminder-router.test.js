@@ -53,9 +53,9 @@ function reminderRouterWorkspace() {
   };
 }
 
-async function service(context, name, extra = {}) {
+async function service(context, name, extra = {}, extraArgs = []) {
   const result = await runScript(context.workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir],
+    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir, ...extraArgs],
     env: routerEnv(context.workspace, context.env), ...extra,
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
@@ -73,7 +73,7 @@ function startWorker(context) {
 
 async function waitForStatus(context, predicate, attempts = 400) {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const current = await service(context, "status");
+    const current = await service(context, "status", {}, ["--no-readiness"]);
     if (predicate(current)) return current;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

@@ -9,6 +9,7 @@ import test from "node:test";
 import { injectDiscordReaction } from "./support/bridge.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createPeerWorkspace,
   createRouterWorkspace,
   routerRegistry,
@@ -284,7 +285,7 @@ test("refused, expired, and failed requests appear in log with their code or out
     "thread-archived": { type: 11, parentId: "beta-channel", name: "old-task", archived: true },
   });
   const router = await routerWithWebhooks(workspace, ["demo", "beta", "offline", "gamma"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "150" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(150) },
   });
   const demo = await connectProject(workspace, "demo");
   const beta = await connectProject(workspace, "beta");

@@ -474,7 +474,7 @@ test("a project's gemini_account runs agy under that account's home, with the re
   const accountHome = path.join(workspace.tmpRoot, "agy-work-home");
   fs.mkdirSync(accountHome);
   withGeminiAccounts(workspace, { "agy-main": "~", "agy-work": accountHome });
-  agyPlan(workspace, { sessionIds: [SESSION_ID], turns: [{ reply: "from work" }] });
+  agyPlan(workspace, { checkShellHome: true, sessionIds: [SESSION_ID], turns: [{ reply: "from work" }] });
   await routerWithWebhooks(workspace, ["demo"]);
   const started = await startGemini(workspace);
   assert.equal(started.exitCode, 0, started.stderr || started.stdout);

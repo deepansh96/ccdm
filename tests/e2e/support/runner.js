@@ -109,13 +109,76 @@ function rejectForbiddenSourceArtifacts(files) {
   }
 }
 
-function copySourceFiles(root, repoDir, files) {
+const COPYFILE_FICLONE = fs.constants.COPYFILE_FICLONE ?? 0;
+let ficloneSupported = COPYFILE_FICLONE !== 0;
+
+function defaultWorkspaceFile(file) {
+  if (file.startsWith("docs/") || file.startsWith("skills/") || file.startsWith(".github/")) return false;
+  if (file.startsWith(".mex/")) return file === ".mex/AGENTS.md";
+  if (file.startsWith("tests/e2e/") && file.endsWith(".test.js")) return file === "tests/e2e/live-smoke.test.js";
+  return true;
+}
+
+let cachedSource = null;
+function resolvedSource() {
+  if (cachedSource) return cachedSource;
+  const root = sourceRoot();
+  const files = gitSourceFiles(root);
+  rejectForbiddenSourceArtifacts(files);
+  const allEntries = [];
+  const allDirs = new Set();
+  const defaultEntries = [];
+  const defaultDirs = new Set();
+  const pyHash = createHash("sha256");
   for (const file of files) {
     const source = path.join(root, file);
-    if (!fs.existsSync(source)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(source);
+    } catch {
+      continue;
+    }
+    const relDir = path.dirname(file);
+    const entry = { file, relDir, source, mode: stat.mode };
+    allEntries.push(entry);
+    if (relDir !== ".") allDirs.add(relDir);
+    if (defaultWorkspaceFile(file)) {
+      defaultEntries.push(entry);
+      if (relDir !== ".") defaultDirs.add(relDir);
+    }
+    if (file.startsWith("scripts/") && file.endsWith(".py")) {
+      pyHash.update(file).update("\0").update(fs.readFileSync(source)).update("\0");
+    }
+  }
+  cachedSource = {
+    root,
+    pyDigest: pyHash.digest("hex").slice(0, 16),
+    all: { dirs: [...allDirs], entries: allEntries },
+    trimmed: { dirs: [...defaultDirs], entries: defaultEntries },
+  };
+  return cachedSource;
+}
+
+function copyFileFast(source, destination) {
+  if (ficloneSupported) {
+    try {
+      fs.copyFileSync(source, destination, COPYFILE_FICLONE);
+      return;
+    } catch (error) {
+      if (error?.code === "ENOTSUP" || error?.code === "ENOSYS" || error?.code === "EINVAL" || error?.code === "EXDEV") {
+        ficloneSupported = false;
+      }
+    }
+  }
+  fs.copyFileSync(source, destination);
+}
+
+function copySourceEntries(repoDir, { dirs, entries }) {
+  for (const relDir of dirs) {
+    fs.mkdirSync(path.join(repoDir, relDir), { recursive: true });
+  }
+  for (const { file, source, mode } of entries) {
     const destination = path.join(repoDir, file);
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    const { mode } = fs.statSync(source);
     // A hard link shares the source's XProtect scan; a fresh copy of an
     // executable is scanned again on its first exec, which serializes
     // parallel test files. Workspaces only add, replace, or remove files.
@@ -125,7 +188,7 @@ function copySourceFiles(root, repoDir, files) {
         continue;
       } catch { /* Fall back to a copy, e.g. across volumes. */ }
     }
-    fs.copyFileSync(source, destination);
+    copyFileFast(source, destination);
     fs.chmodSync(destination, mode);
   }
 }
@@ -148,6 +211,9 @@ function shellQuote(value) {
 
 function hostCommandPath(name) {
   if (name === "python3" || name === "python") {
+    if (path.isAbsolute(PYTHON) && fs.existsSync(PYTHON)) {
+      return PYTHON;
+    }
     const python = spawnSync(PYTHON, ["-c", "import sys; print(sys.executable)"], {
       encoding: "utf8",
       windowsHide: true,
@@ -364,6 +430,23 @@ function normalizeState(value) {
   };
 }
 
+let cachedStateSnapshot = { mtimeMs: -1, size: -1, state: null };
+
+function readStateUnmutated() {
+  let stat;
+  try {
+    stat = fs.statSync(stateFile);
+  } catch {
+    return initialState();
+  }
+  if (cachedStateSnapshot.state && stat.mtimeMs === cachedStateSnapshot.mtimeMs && stat.size === cachedStateSnapshot.size) {
+    return cachedStateSnapshot.state;
+  }
+  const parsed = normalizeState(JSON.parse(fs.readFileSync(stateFile, "utf8")));
+  cachedStateSnapshot = { mtimeMs: stat.mtimeMs, size: stat.size, state: parsed };
+  return parsed;
+}
+
 function readState() {
   if (!fs.existsSync(stateFile)) {
     return initialState();
@@ -373,17 +456,21 @@ function readState() {
 
 function writeState(nextState) {
   fs.mkdirSync(stateDir, { recursive: true });
+  const normalized = normalizeState(nextState);
   const tmp = path.join(stateDir, \`.state.\${process.pid}.\${Date.now()}.tmp\`);
-  fs.writeFileSync(tmp, \`\${JSON.stringify(normalizeState(nextState), null, 2)}\\n\`);
+  fs.writeFileSync(tmp, \`\${JSON.stringify(normalized)}\\n\`);
   replaceStateFile(tmp, stateFile);
+  cachedStateSnapshot = { mtimeMs: -1, size: -1, state: null };
+  return normalized;
 }
 
 function updateState(updater) {
+  let result;
   withStateLock(stateDir, () => {
     const current = readState();
-    writeState(updater(current) || current);
+    result = writeState(updater(current) || current);
   });
-  return readState();
+  return result;
 }
 
 function normalizeSessionTarget(value) {
@@ -633,7 +720,7 @@ function runRouterClaudeHost() {
   const waitingSince = Date.now();
   let sessionSeen = false;
   const waitForAccept = setInterval(() => {
-    const state = readState();
+    const state = readStateUnmutated();
     const session = state.fixtures.tmux.sessions[sessionName];
     if (!session) {
       if (sessionSeen || Date.now() - waitingSince > recordedWithinMs) process.exit(0);
@@ -687,7 +774,7 @@ function runRouterClaudeHost() {
     // (such as UserPromptSubmit or a subagent Stop) on demand.
     const pollHooks = setInterval(() => {
       if (!conversationId) return;
-      if (!(readState().fixtures.claude.pendingHooks || []).some((item) => item.conversationId === conversationId)) return;
+      if (!(readStateUnmutated().fixtures.claude.pendingHooks || []).some((item) => item.conversationId === conversationId)) return;
       let matching = [];
       updateState((state) => {
         matching = [];
@@ -733,7 +820,7 @@ function runRouterClaudeHost() {
     let turns = runHooks("SessionStart", { source: "startup" });
     let turnHeld = false;
     const midTurnQueue = [];
-    const isHeld = () => Boolean(conversationId) && (readState().fixtures.claude.holdTurnsIn || []).includes(conversationId);
+    const isHeld = () => Boolean(conversationId) && (readStateUnmutated().fixtures.claude.holdTurnsIn || []).includes(conversationId);
     const consumeTurnRelease = () => {
       if (!conversationId) return false;
       if (!(readState().fixtures.claude.releaseTurns || []).includes(conversationId)) return false;
@@ -898,15 +985,62 @@ function runPgrep() {
   process.exit(rows.length > 0 ? 0 : 1);
 }
 
+let win32CmdApi = null;
+function win32CommandLineOf(pid) {
+  if (!win32CmdApi) {
+    const koffi = require("koffi");
+    const k32 = koffi.load("kernel32.dll");
+    const ntdll = koffi.load("ntdll.dll");
+    const HANDLE = koffi.pointer("CCDM_FIXTURE_CMD_HANDLE", koffi.opaque());
+    const UnicodeString = koffi.struct({
+      Length: "uint16_t",
+      MaximumLength: "uint16_t",
+      Buffer: "void *",
+    });
+    win32CmdApi = {
+      koffi,
+      UnicodeString,
+      OpenProcess: k32.func("__stdcall", "OpenProcess", HANDLE, ["uint32_t", "int", "uint32_t"]),
+      CloseHandle: k32.func("__stdcall", "CloseHandle", "int", [HANDLE]),
+      NtQueryInformationProcess: ntdll.func("__stdcall", "NtQueryInformationProcess", "int32_t",
+        [HANDLE, "int32_t", "void *", "uint32_t", koffi.out(koffi.pointer("uint32_t"))]),
+    };
+  }
+  const handle = win32CmdApi.OpenProcess(0x1000, 0, pid);
+  if (!handle) return null;
+  let mem = null;
+  try {
+    const needed = [0];
+    if (win32CmdApi.NtQueryInformationProcess(handle, 60, null, 0, needed) !== -1073741820 || !needed[0]) return null;
+    mem = win32CmdApi.koffi.alloc("uint8_t", needed[0]);
+    if (win32CmdApi.NtQueryInformationProcess(handle, 60, mem, needed[0], needed) < 0) return null;
+    const header = win32CmdApi.koffi.decode(mem, win32CmdApi.UnicodeString);
+    if (!header.Buffer || !header.Length) return null;
+    const text = Buffer.from(win32CmdApi.koffi.decode(header.Buffer, "uint8_t", header.Length)).toString("utf16le").trim();
+    return text || null;
+  } finally {
+    if (mem) win32CmdApi.koffi.free(mem);
+    win32CmdApi.CloseHandle(handle);
+  }
+}
+
 // PID to command line, for those of \`pids\` still running.
 function commandLinesOf(pids) {
   const found = new Map();
-  if (process.platform === "win32" && pids.length > 0) {
+  const livePids = pids.filter((pid) => Number.isInteger(pid) && pid > 0 && isAlive(pid));
+  if (livePids.length === 0) return found;
+  if (process.platform === "win32") {
+    try {
+      for (const pid of livePids) {
+        const cmd = win32CommandLineOf(pid);
+        if (cmd) found.set(pid, cmd);
+      }
+      return found;
+    } catch {
+      // Fall back to WMI below if koffi cannot be loaded.
+    }
     const powershell = path.join(process.env.SystemRoot || "C:\\\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const filter = pids.map((pid) => \`ProcessId=\${pid}\`).join(" OR ");
-    // A WMI query by type name, not Get-CimInstance. Under a workspace's empty
-    // profile PowerShell has no module cache, and on a CI runner finding that
-    // cmdlet's module outlasted the 60 seconds below, so nothing was signalled.
+    const filter = livePids.map((pid) => \`ProcessId=\${pid}\`).join(" OR ");
     const script = \`[Console]::OutputEncoding=[Text.Encoding]::UTF8;foreach ($row in ([wmisearcher]'SELECT ProcessId, CommandLine FROM Win32_Process WHERE \${filter}').Get()) { [string]$row.ProcessId + ' ' + $row.CommandLine }\`;
     const result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: 60000, windowsHide: true });
     for (const line of String(result.stdout || "").split(/\\r?\\n/)) {
@@ -916,9 +1050,10 @@ function commandLinesOf(pids) {
     return found;
   }
   const ps = fs.existsSync("/bin/ps") ? "/bin/ps" : "ps";
-  for (const pid of pids) {
-    const result = spawnSync(ps, ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 15000, windowsHide: true });
-    if (result.status === 0) found.set(pid, result.stdout.trim());
+  const result = spawnSync(ps, ["-ww", "-o", "pid=,command=", "-p", livePids.join(",")], { encoding: "utf8", timeout: 15000, windowsHide: true });
+  for (const line of String(result.stdout || "").split(/\\r?\\n/)) {
+    const match = /^\\s*(\\d+)\\s+(.*)$/.exec(line);
+    if (match && match[2].trim()) found.set(Number(match[1]), match[2].trim());
   }
   return found;
 }
@@ -1643,7 +1778,33 @@ exec ${shellQuote(resolvedTarget)} "$@"
   );
 }
 
-function buildFixtures(fixtureDir, runtimeDir, exclude, hostPaths) {
+function precompilePythonScripts(fixtureDir, source) {
+  const pyStaging = path.join(fixtureDir, ".pycache", "scripts");
+  const pyEntries = source.all.entries.filter(({ file }) => file.startsWith("scripts/") && file.endsWith(".py"));
+  for (const { file, source: srcPath } of pyEntries) {
+    const dest = path.join(fixtureDir, ".pycache", file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    copyFileFast(srcPath, dest);
+  }
+  const compile = spawnSync(
+    PYTHON,
+    [
+      "-c",
+      "import compileall, py_compile, sys; compileall.compile_dir(sys.argv[1], quiet=2, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)",
+      pyStaging,
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (compile.status !== 0) {
+    fs.rmSync(path.join(fixtureDir, ".pycache"), { recursive: true, force: true });
+    return;
+  }
+  for (const { file } of pyEntries) {
+    fs.rmSync(path.join(fixtureDir, ".pycache", file), { force: true });
+  }
+}
+
+function buildFixtures(fixtureDir, runtimeDir, exclude, hostPaths, source) {
   fs.mkdirSync(fixtureDir, { recursive: true });
   createFixtureRuntime(fixtureDir);
   // Test-only seam: fails once the staging dir has content, on every OS.
@@ -1672,6 +1833,9 @@ function buildFixtures(fixtureDir, runtimeDir, exclude, hostPaths) {
       createHostWrapper(fixtureDir, name, target, launcher);
     }
   }
+  if (!exclude.has("python") && !exclude.has("python3")) {
+    precompilePythonScripts(fixtureDir, source);
+  }
 }
 
 let hostPathsCache = null;
@@ -1685,7 +1849,7 @@ function resolvedHostPaths() {
 // test files behind that scan. Build each distinct fixture set once, keyed by
 // its content, and give each workspace a directory of links to it.
 const sharedFixtureDirs = new Map();
-function sharedFixtureDir(exclude) {
+function sharedFixtureDir(exclude, source) {
   const key = [...exclude].sort().join(",");
   if (sharedFixtureDirs.has(key)) return sharedFixtureDirs.get(key);
   const hostPaths = resolvedHostPaths();
@@ -1694,14 +1858,14 @@ function sharedFixtureDir(exclude) {
     .update(fs.readFileSync(new URL("./state-lock.cjs", import.meta.url)))
     .update(fs.readFileSync(new URL("./session-fixture.js", import.meta.url)))
     .update(fs.readFileSync(new URL("./fixture-shim.cs", import.meta.url)))
-    .update(JSON.stringify([process.execPath, key, hostPaths]))
+    .update(JSON.stringify([process.execPath, PYTHON, source.pyDigest, key, hostPaths]))
     .digest("hex")
     .slice(0, 16);
   const dir = path.join(os.tmpdir(), `ccdm-e2e-fixtures-${digest}`);
   if (!fs.existsSync(path.join(dir, ".complete"))) {
     const staging = fs.mkdtempSync(`${dir}.staging-`);
     try {
-      buildFixtures(staging, dir, exclude, hostPaths);
+      buildFixtures(staging, dir, exclude, hostPaths, source);
       fs.writeFileSync(path.join(staging, ".complete"), "");
     } catch (error) {
       fs.rmSync(staging, { recursive: true, force: true });
@@ -1725,19 +1889,58 @@ function linkOrCopy(source, destination) {
   try {
     fs.linkSync(source, destination);
   } catch (error) {
-    if (error.code !== "EMLINK") throw error;
-    fs.copyFileSync(source, destination);
+    if (error.code !== "EMLINK" && error.code !== "EXDEV") throw error;
+    copyFileFast(source, destination);
   }
 }
 
-function createFixtures(fixtureDir, options = {}) {
-  const shared = sharedFixtureDir(new Set(options.excludeFixtures ?? []));
+const pycacheEntriesByShared = new Map();
+function sharedPycacheEntries(shared) {
+  if (pycacheEntriesByShared.has(shared)) return pycacheEntriesByShared.get(shared);
+  const root = path.join(shared, ".pycache");
+  if (!fs.existsSync(root)) {
+    const empty = { dirs: [], files: [] };
+    pycacheEntriesByShared.set(shared, empty);
+    return empty;
+  }
+  const dirs = new Set();
+  const files = [];
+  const walk = (rel) => {
+    for (const entry of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
+      const childRel = rel ? path.join(rel, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        walk(childRel);
+      } else if (entry.name.endsWith(".pyc")) {
+        dirs.add(path.dirname(childRel));
+        files.push({ rel: childRel, src: path.join(root, childRel) });
+      }
+    }
+  };
+  walk("");
+  const found = { dirs: [...dirs], files };
+  pycacheEntriesByShared.set(shared, found);
+  return found;
+}
+
+function copyPythonBytecode(shared, repoDir) {
+  const { dirs, files } = sharedPycacheEntries(shared);
+  for (const dir of dirs) {
+    fs.mkdirSync(path.join(repoDir, dir), { recursive: true });
+  }
+  for (const { rel, src } of files) {
+    linkOrCopy(src, path.join(repoDir, rel));
+  }
+}
+
+function createFixtures(fixtureDir, options = {}, source = resolvedSource()) {
+  const shared = sharedFixtureDir(new Set(options.excludeFixtures ?? []), source);
   fs.mkdirSync(fixtureDir, { recursive: true });
   for (const name of fs.readdirSync(shared)) {
-    if (name === ".complete") continue;
+    if (name.startsWith(".")) continue;
     if (WIN) linkOrCopy(path.join(shared, name), path.join(fixtureDir, name));
     else fs.symlinkSync(path.join(shared, name), path.join(fixtureDir, name));
   }
+  return shared;
 }
 
 function nodePath(root) {
@@ -1902,6 +2105,7 @@ function stopHeldChildSync(child) {
 function workspaceEnv({ root, homeDir, tmpDir, stateDir, discordStateDir, fixtureDir, platform = process.platform, hostEnv = process.env }) {
   const env = {
     ...(discordStateDir ? { CCDM_TEST_DISCORD_STATE: discordStateDir } : {}),
+    CCDM_PYTHON: PYTHON,
     CCDM_TEST_STATE: stateDir,
     HOME: homeDir,
     NODE_OPTIONS: "",
@@ -1948,9 +2152,8 @@ async function removeWorkspaceRoot(root) {
 }
 
 export const createWorkspace = Object.freeze(function createWorkspace(options = {}) {
-  const root = sourceRoot();
-  const files = gitSourceFiles(root);
-  rejectForbiddenSourceArtifacts(files);
+  const source = resolvedSource();
+  const { root } = source;
 
   // Registered before anything exists, so a throw below leaves nothing behind after cleanup().
   let tmpRoot;
@@ -1958,13 +2161,15 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
   let stateDir;
   let workspaceJob;
   const sweepWorkspaceProcessesAsync = async () => {
-    for (const row of workspaceLivePids(tmpRoot, realTmpRoot)) {
+    const live = workspaceLivePids(tmpRoot, realTmpRoot);
+    for (const row of live) {
       if (row.pgid === row.pid) {
         await terminateProcessGroup(row.pid, 5000);
       } else {
         await terminateSinglePid(row.pid, 5000);
       }
     }
+    return live.length > 0;
   };
   const teardownWorkspaceSync = () => {
     if (tmpRoot === undefined) return;
@@ -2020,8 +2225,9 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
     } catch {
       // Workspace removal should still proceed if fixture cleanup cannot read state.
     }
+    let hadLiveWorkspaceProcesses = false;
     if (!WIN) {
-      await sweepWorkspaceProcessesAsync();
+      hadLiveWorkspaceProcesses = await sweepWorkspaceProcessesAsync();
     }
     // With CCDM_E2E_KEEP_FAILED=1 the runner decides, once it knows the file's result.
     if (process.env.CCDM_E2E_KEEP_FAILED !== "1") {
@@ -2032,7 +2238,7 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
         writeTeardownLog(`ccdm-e2e-teardown workspace still exists after cleanup: ${tmpRoot}\n`);
       }
     }
-    if (!WIN) {
+    if (!WIN && hadLiveWorkspaceProcesses) {
       for (const survivor of workspaceLivePids(tmpRoot, realTmpRoot)) {
         writeTeardownLog(`ccdm-e2e-teardown live process after cleanup: pid ${survivor.pid} (${tmpRoot})\n`);
       }
@@ -2059,11 +2265,12 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
     if (dir) fs.mkdirSync(dir, { recursive: true });
   }
 
-  copySourceFiles(root, repoDir, files);
+  copySourceEntries(repoDir, options.includeAllFiles ? source.all : source.trimmed);
   // The fixture runtime finds the checkout at <tmpRoot>/repo.
   if (options.repoDirName) fs.symlinkSync(repoDir, path.join(tmpRoot, "repo"), "junction");
   assertWorkspaceClean(repoDir);
-  createFixtures(fixtureDir, options);
+  const shared = createFixtures(fixtureDir, options, source);
+  copyPythonBytecode(shared, repoDir);
   if (WIN) {
     workspaceJob = createWorkspaceJob(fixtureDir, { killWaitMs: scaledTimeout(3000), launcherWaitMs: scaledTimeout(4000) });
   }
@@ -2086,6 +2293,9 @@ export const createWorkspace = Object.freeze(function createWorkspace(options = 
 
 function buildEnv(workspace, extraEnv = {}) {
   const env = { ...workspace.env, ...extraEnv };
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) delete env[key];
+  }
   // A test's own PYTHONPATH must not take away the os.kill(pid, 0) guard.
   if (WIN && extraEnv.PYTHONPATH && workspace.env.PYTHONPATH) {
     env.PYTHONPATH = `${workspace.env.PYTHONPATH}${path.delimiter}${extraEnv.PYTHONPATH}`;
@@ -2148,7 +2358,20 @@ function runProcess(workspace, command, args, options = {}) {
         stdout,
       };
       recordCommandInvocation(result, { stateDir: workspace.stateDir });
-      result.diagnostics = buildCommandDiagnostics(result, workspace);
+      Object.defineProperty(result, "diagnostics", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const built = buildCommandDiagnostics(result, workspace);
+          Object.defineProperty(result, "diagnostics", {
+            configurable: true,
+            enumerable: true,
+            value: built,
+            writable: true,
+          });
+          return built;
+        },
+      });
       resolve(result);
     });
   });

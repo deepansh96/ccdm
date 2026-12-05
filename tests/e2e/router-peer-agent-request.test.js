@@ -11,6 +11,8 @@ import {
 } from "./support/peer.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   runRouterCli,
   startRouter,
@@ -629,7 +631,7 @@ test("unanswered peer request expires at its expiry instant with ⚠️ and expi
   const workspace = createRouterWorkspace(peerRegistry());
   writeProjectKey(workspace, "alpha", "alpha-key");
   await ensureWebhooks(workspace, ["alpha"]);
-  await startRouter(workspace, { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400" } });
+  await startRouter(workspace, { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400) } });
 
   const alpha = await connectAgentProject(workspace, "alpha", "alpha-key");
   const sent = await alpha.request("agent_request", {
@@ -659,7 +661,7 @@ test("unanswered peer request expires at its expiry instant with ⚠️ and expi
   assert.equal(ack.ok, true, JSON.stringify(ack));
 
   // Wait past another minute unit and fence to verify expiry happens only once.
-  await new Promise((resolve) => setTimeout(resolve, 450));
+  await new Promise((resolve) => setTimeout(resolve, agentScaledMs(450)));
   await fenceOwnerMessage(workspace, alpha, "alpha-channel", "fence-expire");
 
   const notices = alpha.events.filter((e) => e.event === "agent_message" && e.request_id === requestId);

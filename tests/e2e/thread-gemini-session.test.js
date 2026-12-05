@@ -252,7 +252,7 @@ test("a restarted Gemini thread sends no turn of its own: its preamble rides alo
 
 test("a project's plain model goes only to threads of its own provider, and /model shows a Gemini model's own level", () => {
   const scripts = path.resolve("scripts");
-  const out = execFileSync(PYTHON, ["-c", `import json, sys
+  const out = execFileSync(PYTHON, ["-B", "-c", `import json, sys
 sys.path.insert(0, sys.argv[1])
 from thread_supervisor import config, model_info, registry
 none = dict.fromkeys(("provider", "account", "model", "effort"))
@@ -296,7 +296,7 @@ test("a Gemini thread with --account runs agy under that account's home, resumes
   const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
   registry.gemini_accounts = { "agy-main": "~", "agy-work": accountHome };
   fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
-  agyPlan(workspace, { sessionIds: [SESSION_ID], turns: [{ reply: "first" }, { reply: "resumed" }] });
+  agyPlan(workspace, { checkShellHome: true, sessionIds: [SESSION_ID], turns: [{ reply: "first" }, { reply: "resumed" }] });
   await supervised(workspace);
   requestThread(workspace, { account: "agy-work" });
   await threadRow(workspace, (row) => row.account === "agy-work");

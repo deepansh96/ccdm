@@ -77,8 +77,8 @@ const readPlan = () => {
 };
 
 log({ event: "spawn", argv: args, cwd: process.cwd(), home: os.homedir() });
-// The home the agent's shell commands would see, under zsh and bash.
-if (args[0] === "acp") {
+// The home the agent's shell commands would see, under zsh and bash, when requested.
+if (args[0] === "acp" && readPlan().checkShellHome) {
   const { execFileSync } = require("node:child_process");
   const shellHome = (shell) => {
     try {

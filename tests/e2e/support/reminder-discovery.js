@@ -57,9 +57,9 @@ export function seedHistory(workspace, history, extra = {}) {
   });
 }
 
-export async function command(workspace, stateDir, name, extra = {}) {
+export async function command(workspace, stateDir, name, extra = {}, extraArgs = []) {
   const result = await runScript(workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", workspace.repoDir, "--state-dir", stateDir], env: routerEnv(workspace), ...extra,
+    args: [name, "--project-root", workspace.repoDir, "--state-dir", stateDir, ...extraArgs], env: routerEnv(workspace), ...extra,
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   return JSON.parse(result.stdout);
@@ -100,10 +100,30 @@ export function waitForFixture(workspace, predicate) {
   return waitForState(workspace, predicate, 20000);
 }
 
-export async function waitForStatus(workspace, stateDir, predicate, attempts = 160) {
+export async function waitForStatus(workspace, stateDir, predicate, attempts = 160, options = {}) {
+  if (typeof attempts === "object" && attempts !== null) {
+    options = attempts;
+    attempts = 160;
+  }
+  const { readiness = false } = options;
+  let pollReadiness = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const current = await command(workspace, stateDir, "status");
-    if (predicate(current)) return current;
+    let current = await command(workspace, stateDir, "status", {}, pollReadiness ? [] : ["--no-readiness"]);
+    let matched = false;
+    try {
+      matched = Boolean(predicate(current));
+    } catch (error) {
+      if (!pollReadiness && error instanceof TypeError) {
+        pollReadiness = true;
+        current = await command(workspace, stateDir, "status");
+        matched = Boolean(predicate(current));
+      } else {
+        throw error;
+      }
+    }
+    if (matched) {
+      return readiness && !pollReadiness ? command(workspace, stateDir, "status") : current;
+    }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`Timed out waiting for status: ${JSON.stringify(await command(workspace, stateDir, "status"))}`);

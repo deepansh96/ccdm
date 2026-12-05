@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 
-sys.dont_write_bytecode = True
+_TEST_STATE = os.environ.get("CCDM_TEST_STATE")
+if not (_TEST_STATE and os.path.abspath(__file__).startswith(os.path.dirname(_TEST_STATE))):
+    sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ccdmlib.platform import commands  # noqa: E402

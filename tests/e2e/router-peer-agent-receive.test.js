@@ -22,6 +22,7 @@ import {
 } from "./support/peer.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   connectRoot,
   killRouter,
   runRouterCli,
@@ -904,7 +905,7 @@ test("unanswered peer request on B gets ⚠️ on B's record at expiry with no n
   await ensureWebhooks(workspaceA, ["alpha"]);
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
-  const fastEnv = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" };
+  const fastEnv = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) };
   await startRouter(workspaceA, { env: fastEnv });
   await startRouter(workspaceB, { env: fastEnv });
 

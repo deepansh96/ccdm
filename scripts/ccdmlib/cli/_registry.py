@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -28,7 +29,9 @@ class NoChange(Exception):
 
 
 def load_registry_update() -> Any:
-    sys.dont_write_bytecode = True
+    test_state = os.environ.get("CCDM_TEST_STATE")
+    if not (test_state and os.path.abspath(__file__).startswith(os.path.dirname(test_state))):
+        sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("ccdm_registry_update", str(_REGISTRY_UPDATE_SCRIPT))
     if spec is None or spec.loader is None:
         fail(f"could not load {_REGISTRY_UPDATE_SCRIPT}")

@@ -202,7 +202,7 @@ test("a CCDM_PYTHON is used as given: one that is missing fails rather than fall
 
 test("with no Python on PATH the entry says so", async () => {
   const workspace = createWorkspace({ excludeFixtures: ["python", "python3"] });
-  const result = await ccdm(workspace, ["--help"]);
+  const result = await ccdm(workspace, ["--help"], { CCDM_PYTHON: undefined });
   assert.equal(result.exitCode, 127, result.stderr);
   assert.match(result.stderr, /No usable Python was found/);
 });

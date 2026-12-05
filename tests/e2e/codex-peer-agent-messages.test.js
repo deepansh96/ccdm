@@ -27,6 +27,7 @@ import {
 import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   routerEnv,
   runRouterCli,
   seedThreads,
@@ -650,7 +651,7 @@ test("peer refusal starts a turn headed beta-win @ win failed naming not_accepte
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
   const fastTiming = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
     CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "50",
   };
@@ -770,7 +771,7 @@ test("while a Codex session is paused, peer requests are held without ⏳, expir
   await ensureWebhooks(workspaceB, ["beta-win"]);
 
   const fastTiming = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
   };
   await startRouter(workspaceA, { env: fastTiming });

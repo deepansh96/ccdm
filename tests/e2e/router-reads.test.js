@@ -228,21 +228,24 @@ function largeHistory(total = 10_000) {
   }));
 }
 
-// Each page of history takes as long as a real Discord round trip, so the
-// 100 pages of a 10,000-message read outlast a short op's 10 s default deadline.
-const PAGE_DELAY_MS = 120;
+// Shorten a short op's default deadline via CCDM_ROUTER_DEFAULT_DEADLINE_MS so
+// 100 pages at 15 ms/page still outlast it without sleeping for 12 s; the next
+// test verifies the production 10 s default directly.
+const SHORT_DEADLINE_MS = 1_000;
+const PAGE_DELAY_MS = 15;
 
 test("a 10,000-message read at realistic page latency completes within its deadline", async () => {
   const workspace = createRouterWorkspace();
   seedHistory(workspace, "demo-channel", largeHistory());
   updateState(workspace.stateDir, (state) => { state.fixtures.discord.historyPageDelayMs = PAGE_DELAY_MS; });
-  await routerWithWebhooks(workspace, ["demo"]);
-  const demo = await connectSession(workspace, "demo", "demo-key");
+  const deadlineEnv = { CCDM_ROUTER_DEFAULT_DEADLINE_MS: String(SHORT_DEADLINE_MS) };
+  await routerWithWebhooks(workspace, ["demo"], { env: deadlineEnv });
+  const demo = await connectSession(workspace, "demo", "demo-key", { env: deadlineEnv });
 
   const started = Date.now();
   const result = await demo.client.request("read_last_x_messages_in_channel", { channel_id: "demo-channel", count: 10_000 });
 
-  assert.ok(Date.now() - started > 10_000, `the read took ${Date.now() - started}ms, not past the short-op default`);
+  assert.ok(Date.now() - started > SHORT_DEADLINE_MS, `the read took ${Date.now() - started}ms, not past the short-op default`);
   assert.equal(result.count, 10_000);
   const lines = fs.readFileSync(result.path, "utf8").trimEnd().split("\n");
   assert.equal(lines.length, 10_000);
@@ -254,15 +257,16 @@ test("a 10,000-message export at realistic page latency completes within its dea
   const workspace = createRouterWorkspace();
   seedHistory(workspace, "demo-channel", largeHistory());
   updateState(workspace.stateDir, (state) => { state.fixtures.discord.historyPageDelayMs = PAGE_DELAY_MS; });
-  await routerWithWebhooks(workspace, ["demo"]);
-  const demo = await connectSession(workspace, "demo", "demo-key");
+  const deadlineEnv = { CCDM_ROUTER_DEFAULT_DEADLINE_MS: String(SHORT_DEADLINE_MS) };
+  await routerWithWebhooks(workspace, ["demo"], { env: deadlineEnv });
+  const demo = await connectSession(workspace, "demo", "demo-key", { env: deadlineEnv });
 
   const started = Date.now();
   const result = await demo.client.request("export_message_range", {
     channel_id: "demo-channel", start_message_id: "10001", end_message_id: "20000",
   });
 
-  assert.ok(Date.now() - started > 10_000, `the export took ${Date.now() - started}ms, not past the short-op default`);
+  assert.ok(Date.now() - started > SHORT_DEADLINE_MS, `the export took ${Date.now() - started}ms, not past the short-op default`);
   const ids = fs.readFileSync(result.path, "utf8").match(/^Message ID: \d+$/gm);
   assert.equal(ids.length, 10_000);
   assert.equal(ids[0], "Message ID: 10001");

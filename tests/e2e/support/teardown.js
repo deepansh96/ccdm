@@ -125,6 +125,56 @@ export function createWorkspaceJob(fixtureDir, { launcherWaitMs, killWaitMs }) {
   };
 }
 
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const PROCESS_COMMAND_LINE_INFORMATION = 60;
+const STATUS_INFO_LENGTH_MISMATCH = -1073741820; // 0xC0000004 as signed int32
+
+let win32CmdApi = null;
+
+function win32CommandLineApi() {
+  if (win32CmdApi) return win32CmdApi;
+  const koffi = createRequire(import.meta.url)("koffi");
+  const k32 = koffi.load("kernel32.dll");
+  const ntdll = koffi.load("ntdll.dll");
+  const HANDLE = koffi.pointer("CCDM_E2E_CMD_HANDLE", koffi.opaque());
+  const UnicodeString = koffi.struct({
+    Length: "uint16_t",
+    MaximumLength: "uint16_t",
+    Buffer: "void *",
+  });
+  win32CmdApi = {
+    koffi,
+    UnicodeString,
+    OpenProcess: k32.func("__stdcall", "OpenProcess", HANDLE, ["uint32_t", "int", "uint32_t"]),
+    CloseHandle: k32.func("__stdcall", "CloseHandle", "int", [HANDLE]),
+    NtQueryInformationProcess: ntdll.func("__stdcall", "NtQueryInformationProcess", "int32_t",
+      [HANDLE, "int32_t", "void *", "uint32_t", koffi.out(koffi.pointer("uint32_t"))]),
+  };
+  return win32CmdApi;
+}
+
+function win32CommandLineOf(pid) {
+  const api = win32CommandLineApi();
+  const handle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!handle) return null;
+  let mem = null;
+  try {
+    const needed = [0];
+    const probe = api.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, null, 0, needed);
+    if (probe !== STATUS_INFO_LENGTH_MISMATCH || !needed[0]) return null;
+    mem = api.koffi.alloc("uint8_t", needed[0]);
+    const status = api.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, mem, needed[0], needed);
+    if (status < 0) return null;
+    const header = api.koffi.decode(mem, api.UnicodeString);
+    if (!header.Buffer || !header.Length) return null;
+    const text = Buffer.from(api.koffi.decode(header.Buffer, "uint8_t", header.Length)).toString("utf16le").trim();
+    return text || null;
+  } finally {
+    if (mem) api.koffi.free(mem);
+    api.CloseHandle(handle);
+  }
+}
+
 function windowsPowerShell() {
   // By absolute path, so nothing on PATH can stand in for it.
   return process.env.SystemRoot
@@ -144,12 +194,20 @@ function commandLineLookup(pid) {
 // The command line of a running process, or null when it has gone or cannot be read.
 function commandLineOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "win32") {
+    try {
+      return win32CommandLineOf(pid);
+    } catch {
+      // Fall back to WMI below if koffi cannot be loaded.
+    }
+  }
   const [command, args] = commandLineLookup(pid);
   const result = spawnSync(command, args, { encoding: "utf8", timeout: 15000, windowsHide: true });
   return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null;
 }
 
 function isRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -214,6 +272,7 @@ export function workspaceLivePids(marker, realMarker = null) {
 // recorded PID is signalled only when its command line holds the workspace's
 // marker (its tmpRoot path). A live process that fails the check is logged.
 export function workspaceOwnsPid(pid, marker) {
+  if (!isRunning(pid)) return false;
   const commandLine = commandLineOf(pid);
   if (commandLine?.includes(marker)) return true;
   if (isRunning(pid)) {

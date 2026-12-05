@@ -99,13 +99,36 @@ export async function stopWorker(workspace, context, running) {
 // `worker`, when given, is the running service's result promise. A timeout then
 // also says when the wait began and ended, whether the worker had ended by then,
 // and the worker's log (it is asked to stop for it) and the Router's.
-export async function waitForStatus(workspace, context, predicate, attempts = 200, worker = null) {
+export async function waitForStatus(workspace, context, predicate, attempts = 200, worker = null, options = {}) {
+  if (typeof attempts === "object" && attempts !== null && typeof attempts.then !== "function") {
+    options = attempts;
+    attempts = 200;
+  } else if (typeof worker === "object" && worker !== null && typeof worker.then !== "function") {
+    options = worker;
+    worker = null;
+  }
+  const { readiness = false } = options;
   const began = new Date().toISOString();
   let ended = null;
   worker?.then(result => { ended = { at: new Date().toISOString(), result }; });
+  let pollReadiness = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const current = await command(workspace, context, "status");
-    if (predicate(current)) return current;
+    let current = await command(workspace, context, "status", pollReadiness ? [] : ["--no-readiness"]);
+    let matched = false;
+    try {
+      matched = Boolean(predicate(current));
+    } catch (error) {
+      if (!pollReadiness && error instanceof TypeError) {
+        pollReadiness = true;
+        current = await command(workspace, context, "status");
+        matched = Boolean(predicate(current));
+      } else {
+        throw error;
+      }
+    }
+    if (matched) {
+      return readiness && !pollReadiness ? command(workspace, context, "status") : current;
+    }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   const last = JSON.stringify(await command(workspace, context, "status"));

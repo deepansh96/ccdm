@@ -15,6 +15,7 @@ import {
 } from "./support/bridge.js";
 import {
   OWNER_ID,
+  agentMinuteMs,
   createRouterWorkspace,
   routerEnv,
   routerRegistry,
@@ -564,7 +565,7 @@ test("Claude channel server stays alive when an Agent Message turn fails and its
 test("Codex /clear keeps acknowledged queued Agent Reply and live Agent Request, drops ordinary owner messages and expired requests", async () => {
   const workspace = makeWorkspace("codex");
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "demo", "demo-key");
   writeProjectKey(workspace, "beta", "beta-key");
@@ -718,7 +719,7 @@ test("Codex /clear keeps acknowledged queued Agent Reply and live Agent Request,
 test("Gemini /clear keeps acknowledged queued Agent Reply and live Agent Request, drops ordinary owner messages and expired requests", async () => {
   const workspace = makeWorkspace("gemini");
   await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
   writeProjectKey(workspace, "demo", "demo-key");
   writeProjectKey(workspace, "beta", "beta-key");

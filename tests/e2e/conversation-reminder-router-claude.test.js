@@ -9,6 +9,7 @@ import { runScript } from "./support/runner.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  agentMinuteMs,
   createPeerWorkspace,
   createRouterWorkspace,
   rawRouterSocket,
@@ -55,9 +56,9 @@ function reminderRouterWorkspace() {
   };
 }
 
-async function service(context, name, extra = {}) {
+async function service(context, name, extra = {}, extraArgs = []) {
   const result = await runScript(context.workspace, "scripts/conversation-reminder-service.py", {
-    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir],
+    args: [name, "--project-root", context.workspace.repoDir, "--state-dir", context.stateDir, ...extraArgs],
     env: routerEnv(context.workspace, context.env), ...extra,
   });
   assert.equal(result.exitCode, 0, result.stderr || result.stdout);
@@ -73,7 +74,7 @@ function readiness(context) {
 
 async function waitForStatus(context, predicate, attempts = 400) {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const current = await service(context, "status");
+    const current = await service(context, "status", {}, ["--no-readiness"]);
     if (predicate(current)) return current;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -309,7 +310,7 @@ test("an Agent Message exchange between two Claude channel sessions leaves remin
   updateState(workspace.stateDir, (state) => {
     state.fixtures.discord.history = { "demo-channel": [], "beta-channel": [] };
   });
-  await routerWithWebhooks(workspace, ["demo", "beta"], { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500" } });
+  await routerWithWebhooks(workspace, ["demo", "beta"], { env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500) } });
   await startProjectSession(context, "demo");
   await startProjectSession(context, "beta");
 
@@ -778,7 +779,7 @@ test("cross-machine Agent Messages in a Claude channel isolate request, reply, f
     assert.equal(res.exitCode, 0, res.stderr || res.stdout);
   }
   const peerRouterEnv = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "500",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(500),
     CCDM_ROUTER_AGENT_MESSAGE_EXPIRY_GUARD_MS: "100",
   };
   await startRouter(workspace, { env: peerRouterEnv });

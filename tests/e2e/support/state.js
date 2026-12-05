@@ -125,17 +125,18 @@ function initialState() {
 }
 
 function normalizeState(value) {
+  const base = initialState();
   return {
-    ...initialState(),
+    ...base,
     ...value,
     schemaVersion: STATE_SCHEMA_VERSION,
     commands: value?.commands ?? [],
     diagnostics: {
-      ...initialState().diagnostics,
+      ...base.diagnostics,
       ...(value?.diagnostics ?? {}),
     },
     fixtures: {
-      ...initialState().fixtures,
+      ...base.fixtures,
       ...(value?.fixtures ?? {}),
       claude: {
         ...(value?.fixtures?.claude ?? {}),
@@ -153,7 +154,7 @@ function normalizeState(value) {
         stdioInvocations: value?.fixtures?.codex?.stdioInvocations ?? [],
       },
       discord: {
-        ...initialState().fixtures.discord,
+        ...base.fixtures.discord,
         ...(value?.fixtures?.discord ?? {}),
         attachmentFetches: value?.fixtures?.discord?.attachmentFetches ?? [],
         attachments: value?.fixtures?.discord?.attachments ?? {},
@@ -247,10 +248,11 @@ export function writeState(nextState, explicitStateDir) {
   const dir = stateDir(explicitStateDir);
   fs.mkdirSync(dir, { recursive: true });
   const file = stateFile(dir);
+  const normalized = normalizeState(nextState);
   const tmp = path.join(dir, `.state.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(normalizeState(nextState), null, 2)}\n`);
+  fs.writeFileSync(tmp, `${JSON.stringify(normalized)}\n`);
   replaceStateFile(tmp, file);
-  return readState(dir);
+  return normalized;
 }
 
 // Read-modify-write under the cross-process state lock. Harness helpers that
@@ -309,10 +311,12 @@ export function recordState(explicitStateDir, updater) {
 }
 
 export function recordCommandInvocation(invocation, options = {}) {
+  const { env: _env, stdout: _stdout, stderr, ...rest } = invocation;
   return recordState(options.stateDir, (state) => {
     state.commands.push({
       at: new Date().toISOString(),
-      ...invocation,
+      ...rest,
+      stderr: typeof stderr === "string" ? (stderr.length > 4096 ? stderr.slice(-4096) : stderr) : "",
     });
     return state;
   });

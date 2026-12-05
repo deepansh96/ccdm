@@ -423,7 +423,11 @@ def _verified_command_line(pid: int) -> Tuple[str, Sequence[str]]:
 def _windows_listeners(matches: Callable[[str, Sequence[str]], bool]) -> List[Tuple[int, str]]:
     own_pid = os.getpid()
     found = []
-    for process in proc.find(lambda candidate: candidate.pid >= _LOWEST_USER_PID and candidate.pid != own_pid):
+    for process in proc.find(
+        lambda candidate: candidate.pid >= _LOWEST_USER_PID
+        and candidate.pid != own_pid
+        and _program_of(candidate.name) in _LISTENER_PROGRAMS
+    ):
         started, argv = _verified_command_line(process.pid)
         if started and matches(process.name, argv):
             found.append((process.pid, started))

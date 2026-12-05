@@ -22,6 +22,8 @@ import { collectProcess, injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
+  agentMinuteMs,
+  agentScaledMs,
   createRouterWorkspace,
   killRouter,
   routerEnv,
@@ -187,7 +189,7 @@ test("G4: a late reply during a ledger outage does not cancel expiry retry; rest
     agent_message_limits: { open_requests: 1 },
   });
   const router = await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "250" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(250) },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -219,7 +221,7 @@ test("G4: a late reply during a ledger outage does not cancel expiry retry; rest
   await waitFor(
     () => router.stdout.includes("agent_message_ledger_failed type=expired"),
     () => `expected expiry ledger failure in stdout:\n${router.stdout}\n${router.stderr}`,
-    5000,
+    agentScaledMs(5000),
   );
 
   // A late reply arrives during the outage -> refused with ledger_unavailable.
@@ -240,7 +242,7 @@ test("G4: a late reply during a ledger outage does not cancel expiry retry; rest
   const notice = await waitFor(
     () => demo.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqId),
     () => `demo expiry notice after G4 retry: ${JSON.stringify(demo.events)}\nstdout:\n${router.stdout}`,
-    5000,
+    agentScaledMs(5000),
   );
   assert.equal(notice.outcome, "expired");
 
@@ -265,7 +267,7 @@ test("G4: a route-mismatch reply during a ledger outage does not cancel the open
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
   const router = await routerWithWebhooks(workspace, ["demo", "beta"], {
-    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "350", CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "50" },
+    env: { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(350), CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "50" },
   });
 
   const demo = await connectAgentProject(workspace, "demo", "demo-key");
@@ -311,7 +313,7 @@ test("G4: a route-mismatch reply during a ledger outage does not cancel the open
   const notice = await waitFor(
     () => demo.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqId),
     () => `demo expiry notice after route-mismatch outage: ${JSON.stringify(demo.events)}`,
-    5000,
+    agentScaledMs(5000),
   );
   assert.equal(notice.outcome, "expired");
 });
@@ -321,7 +323,7 @@ test("G5(a): failed sender post during a ledger outage holds the failure notice 
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -353,7 +355,7 @@ test("G5(a): failed sender post during a ledger outage holds the failure notice 
   await waitFor(
     () => router.stdout.includes("agent_message_ledger_failed type=failed"),
     () => `expected failed ledger append log:\n${router.stdout}\n${router.stderr}`,
-    5000,
+    agentScaledMs(5000),
   );
 
   // Sender gets NO failure notice during the outage.
@@ -365,7 +367,7 @@ test("G5(a): failed sender post during a ledger outage holds the failure notice 
   const failNotice = await waitFor(
     () => demo1.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === reqId),
     () => `demo1 failure notice after ledger restored: ${JSON.stringify(demo1.events)}`,
-    5000,
+    agentScaledMs(5000),
   );
   assert.equal(failNotice.outcome, "failed");
   assert.equal((await demo1.request("agent_message_ack", { delivery_id: failNotice.delivery_id })).ok, true);
@@ -389,7 +391,7 @@ test("G5(b): failed sender post during a ledger outage followed by a Router rest
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
-  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "400" };
+  const env = { CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(400) };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
 
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -418,7 +420,7 @@ test("G5(b): failed sender post during a ledger outage followed by a Router rest
   await waitFor(
     () => router.stdout.includes("agent_message_ledger_failed type=failed"),
     () => `expected failed ledger append log:\n${router.stdout}\n${router.stderr}`,
-    5000,
+    agentScaledMs(5000),
   );
 
   // Sender gets NO failure notice before restart.
@@ -469,7 +471,7 @@ test("G6: with a gateway that never becomes ready after restart, a recovered ope
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
   }));
   const env = {
-    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: "300",
+    CCDM_ROUTER_AGENT_MESSAGE_MINUTE_MS: agentMinuteMs(300),
     CCDM_ROUTER_HELLO_READY_WAIT_MS: "300",
   };
   let router = await routerWithWebhooks(workspace, ["demo", "beta"], { env });
@@ -588,7 +590,7 @@ test("G6: deferred recovery posting retries once the Discord gateway becomes rea
   const reqEv = await waitFor(
     () => beta2.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === reqId),
     () => `beta2 deferred request after gateway ready: ${JSON.stringify(beta2.events)}`,
-    5000,
+    agentScaledMs(5000),
   );
   assert.equal(reqEv.text, "Retry posting when gateway becomes ready");
   await waitFor(

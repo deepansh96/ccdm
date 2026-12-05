@@ -224,7 +224,7 @@ test("restart-root --provider gemini resolves root_gemini_account, --account, an
   registry.root_gemini_account = "agy-root";
   fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
 
-  agyPlan(workspace, { sessionIds: [SESSION_ID, SESSION_ID, SESSION_ID] });
+  agyPlan(workspace, { checkShellHome: true, sessionIds: [SESSION_ID, SESSION_ID, SESSION_ID] });
   await routerWithWebhooks(workspace, ["demo"]);
 
   const fromRegistry = await restartRootGemini(workspace);
