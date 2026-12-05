@@ -677,3 +677,90 @@ test("guest-enabled project: owner turn bypasses approval, guest message/reactio
   const malformed = readState(workspaceA.stateDir).fixtures.discord.malformedRequests ?? [];
   assert.deepEqual(malformed, []);
 });
+
+test("offline owner message does not clear guest taint, and a failed interaction callback still dispatches approved request via PATCH fallback", async () => {
+  const workspace = createRouterWorkspace({
+    discord_user_id: OWNER_ID,
+    guild_id: "guild-id",
+    root_channels: ["root-channel"],
+    agent_message_policy: { allow_all_local: true, allow_all_peers: false },
+    projects: {
+      guestproj: {
+        channel_id: "guestproj-channel",
+        type: "claude",
+        transport: "router",
+        guest_user_ids: ["guest-1"],
+      },
+      beta: {
+        channel_id: "beta-channel",
+        type: "codex",
+        transport: "router",
+      },
+    },
+  });
+  await routerWithWebhooks(workspace, ["guestproj", "beta"]);
+
+  // Send an owner message while guestproj is offline (gets 💤) -> must NOT clear guest taint!
+  injectDiscordMessage(workspace, {
+    id: "owner-offline-msg",
+    channelId: "guestproj-channel",
+    content: "Hey while offline",
+    author: { id: OWNER_ID, username: "owner", bot: false },
+  });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.reactions ?? [])
+      .some((r) => r.channelId === "guestproj-channel" && r.messageId === "owner-offline-msg"),
+    () => "offline 💤 reaction on owner message",
+  );
+
+  const guestproj = await connectAgentProject(workspace, "guestproj", "guestproj-key");
+  const beta = await connectAgentProject(workspace, "beta", "beta-key");
+
+  // Sending now must still require owner approval because the offline owner message was dropped.
+  const req = await guestproj.request("agent_request", {
+    target: "beta",
+    text: "Check after offline owner msg",
+    idempotency_key: "fallback-req-1",
+  });
+  assert.equal(req.ok, true, JSON.stringify(req));
+  assert.equal(req.result.status, "pending_approval");
+  const card = await waitFor(
+    () => findApprovalCard(workspace.stateDir, "guestproj-channel", req.result.request_id),
+    () => "approval card after offline owner message",
+  );
+  const [approveBtn] = approvalButtons(card);
+
+  // Script a 404 failure on the interaction callback (simulating expired >3s interaction token).
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.restFailures = [
+      {
+        method: "POST",
+        path: "/api/v10/interactions/int-expired-cb/tok-expired-cb/callback",
+        status: 404,
+        body: { code: 10062, message: "Unknown interaction" },
+      },
+    ];
+  });
+  injectDiscordInteraction(workspace, {
+    id: "int-expired-cb",
+    token: "tok-expired-cb",
+    channelId: "guestproj-channel",
+    messageId: card.id,
+    customId: approveBtn.custom_id,
+    user: { id: OWNER_ID, username: "owner" },
+  });
+
+  // Even though callback returned 404, Router falls back to editBotCard (PATCH) AND delivers the request to beta!
+  const delivered = await waitFor(
+    () => beta.events.find((e) => e.event === "agent_message" && e.request_id === req.result.request_id),
+    () => `beta delivery after callback fallback: ${JSON.stringify(beta.events)}`,
+  );
+  assert.equal(delivered.text, "Check after offline owner msg");
+
+  const updatedCard = await waitFor(() => {
+    const msg = findMessageById(workspace.stateDir, card.id);
+    return msg?.components?.[0]?.accent_color === ACCENT_REQUEST ? msg : null;
+  }, () => "approval card updated via PATCH fallback");
+  assert.equal(approvalButtons(updatedCard).length, 0);
+  assert.match(extractMessageText(updatedCard), /Approved/i);
+});

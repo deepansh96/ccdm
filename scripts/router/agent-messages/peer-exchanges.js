@@ -672,6 +672,7 @@ function createPeerExchanges({
     const accepted = Boolean(
       targetRoute
       && !targetRoute.remote
+      && targetRoute.project !== "root"
       && (targetRoute.agent_message_accepts?.has(acceptKey) || table?.agentMessagePolicy?.allow_all_peers),
     );
     if (!accepted) {

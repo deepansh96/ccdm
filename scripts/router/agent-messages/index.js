@@ -2757,6 +2757,9 @@ function createAgentMessages({
           if (approval) {
             approval.state = record.decision;
             if (record.delivery_id) approval.delivery_id = record.delivery_id;
+            approval.decision_code = record.code ?? null;
+            approval.decision_reason = record.reason ?? null;
+            approval.decision_at_ms = atMs;
           }
           break;
         }
@@ -3074,16 +3077,29 @@ function createAgentMessages({
     }
 
     for (const approval of pendingApprovals.values()) {
-      if (approval.state !== "pending") continue;
-      if (approval.expires_at_ms <= startNow) {
-        expirePendingApproval(approval)
-          .catch(error => log?.(`agent_message_approval_expire_failed id=${approval.request_id} error=${error.message}`));
-      } else {
-        if (!approval.card) {
-          withDeadline(null, () => publishApprovalCard(approval))
-            .catch(error => log?.(`agent_message_approval_post_failed id=${approval.request_id} error=${error.message}`));
+      if (approval.state === "pending") {
+        if (approval.expires_at_ms <= startNow) {
+          expirePendingApproval(approval)
+            .catch(error => log?.(`agent_message_approval_expire_failed id=${approval.request_id} error=${error.message}`));
+        } else {
+          if (!approval.card) {
+            withDeadline(null, () => publishApprovalCard(approval))
+              .catch(error => log?.(`agent_message_approval_post_failed id=${approval.request_id} error=${error.message}`));
+          }
+          scheduleApprovalExpiry(approval);
         }
-        scheduleApprovalExpiry(approval);
+        continue;
+      }
+      if (
+        (approval.state === "denied" || approval.state === "expired" || approval.state === "failed")
+        && approval.delivery_id
+        && (approval.decision_at_ms ?? 0) >= retentionCutoff
+        && !deliveries.has(approval.delivery_id)
+        && !ackedDeliveryIds.has(approval.delivery_id)
+        && !droppedDeliveryIds.has(approval.delivery_id)
+      ) {
+        recoverApprovalDecision(approval)
+          .catch(error => log?.(`agent_message_approval_recover_failed id=${approval.request_id} error=${error.message}`));
       }
     }
   }
@@ -3197,28 +3213,83 @@ function createAgentMessages({
   async function publishApprovalCard(approval) {
     if (closed || approval.state !== "pending" || approval.card) return;
     if (!(await waitForGatewayReady(recoveryReadyWaitMs()))) return;
-    if (closed || approval.state !== "pending" || approval.card) return;
-    if (await isThreadArchived(approval.from)) return;
-    const card = buildApprovalCard({
-      label: formatConversationLabel(approval.to),
-      requestId: approval.request_id,
-      text: approval.text,
-      requestedBy: approval.requested_by,
-      status: "pending",
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed || approval.state !== "pending" || approval.card) return;
+      if (await isThreadArchived(approval.from)) return;
+      const card = buildApprovalCard({
+        label: formatConversationLabel(approval.to),
+        requestId: approval.request_id,
+        text: approval.text,
+        requestedBy: approval.requested_by,
+        status: "pending",
+      });
+      const posted = await postRecord(context, {
+        mode: "bot",
+        channelId: approval.from.conversation_id,
+        card,
+      });
+      approval.card = { channel_id: posted.channel_id, message_id: posted.message_id };
+      await appendBestEffort({
+        type: "post",
+        request_id: approval.request_id,
+        kind: "approval",
+        side: "sender",
+        channel_id: posted.channel_id,
+        message_id: posted.message_id,
+      });
     });
-    const posted = await postRecord(context, {
-      mode: "bot",
-      channelId: approval.from.conversation_id,
-      card,
-    });
-    approval.card = { channel_id: posted.channel_id, message_id: posted.message_id };
-    await appendBestEffort({
-      type: "post",
-      request_id: approval.request_id,
-      kind: "approval",
-      side: "sender",
-      channel_id: posted.channel_id,
-      message_id: posted.message_id,
+  }
+
+  async function updateApprovalCard(interaction, approval, card) {
+    try {
+      await respondInteractionUpdate(interaction, card);
+    } catch (error) {
+      log?.(`agent_message_approval_interaction_update_failed id=${approval.request_id} error=${error.message}`);
+      if (approval.card) {
+        await withDeadline(null, () => editBotCard(context, {
+          channelId: approval.card.channel_id,
+          messageId: approval.card.message_id,
+          card,
+        })).catch(editError => log?.(`agent_message_approval_edit_failed id=${approval.request_id} error=${editError.message}`));
+      }
+    }
+  }
+
+  async function recoverApprovalDecision(approval) {
+    if (closed) return;
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed) return;
+      const label = formatConversationLabel(approval.to);
+      const outcome = approval.state === "expired" ? "expired" : "failed";
+      const code = approval.decision_code
+        ?? (approval.state === "denied" ? "owner_denied"
+          : approval.state === "expired" ? "approval_expired" : "request_failed");
+      const text = approval.state === "denied"
+        ? `Owner denied Agent Request ${approval.request_id} to ${label}.`
+        : approval.state === "expired"
+          ? `Agent Request ${approval.request_id} to ${label} expired without owner approval.`
+          : `Agent Request ${approval.request_id} to ${label} could not be sent after approval: ${approval.decision_reason ?? code}.`;
+      if (approval.card && await waitForGatewayReady(recoveryReadyWaitMs())) {
+        const card = buildApprovalCard({
+          label,
+          requestId: approval.request_id,
+          text: approval.text,
+          requestedBy: approval.requested_by,
+          status: approval.state,
+          ...(approval.state === "failed" && code ? { detail: code } : {}),
+        });
+        await withDeadline(null, () => editBotCard(context, {
+          channelId: approval.card.channel_id,
+          messageId: approval.card.message_id,
+          card,
+        })).catch(error => log?.(`agent_message_approval_edit_failed id=${approval.request_id} error=${error.message}`));
+      }
+      await sendNotice({ ...approval, sender_post: approval.card }, {
+        deliveryId: approval.delivery_id,
+        outcome,
+        code,
+        text,
+      });
     });
   }
 
@@ -3335,7 +3406,7 @@ function createAgentMessages({
           requestedBy: approval.requested_by,
           status: "denied",
         });
-        await respondInteractionUpdate(interaction, deniedCard);
+        await updateApprovalCard(interaction, approval, deniedCard);
         await sendNotice({ ...approval, sender_post: approval.card }, {
           deliveryId,
           outcome: "failed",
@@ -3346,9 +3417,15 @@ function createAgentMessages({
         return;
       }
 
-      // Owner approved: re-validate sender route, target grant/policy, and liveness.
+      // Owner approved: re-validate sender route, channel identity, target grant/policy, and liveness.
       const senderRoute = latestTable.projects.get(approval.from.project) ?? null;
-      const syntheticRoute = senderRoute
+      const senderValid = Boolean(
+        senderRoute
+        && !senderRoute.remote
+        && senderRoute.project !== "root"
+        && senderRoute.channel_id === approval.from_channel_id,
+      );
+      const syntheticRoute = senderValid
         ? {
             ...senderRoute,
             ...(approval.from.thread_id
@@ -3367,9 +3444,15 @@ function createAgentMessages({
         discord: context.discord,
         session: { route: syntheticRoute ?? { project: approval.from.project, channel_id: approval.from.conversation_id } },
       };
-      const resolved = senderRoute
+      const resolved = senderValid
         ? await resolveTarget(approveCtx, senderRoute, approval.raw_target)
-        : { ok: false, code: "not_granted", message: `unknown project: ${approval.from.project}` };
+        : {
+            ok: false,
+            code: "not_granted",
+            message: senderRoute
+              ? `sender project ${approval.from.project} is no longer on this channel`
+              : `unknown project: ${approval.from.project}`,
+          };
 
       let failCode = null;
       let failMessage = null;
@@ -3403,7 +3486,7 @@ function createAgentMessages({
           status: "failed",
           detail: failCode,
         });
-        await respondInteractionUpdate(interaction, failedCard);
+        await updateApprovalCard(interaction, approval, failedCard);
         await sendNotice({ ...approval, sender_post: approval.card }, {
           deliveryId,
           outcome: "failed",
@@ -3495,7 +3578,7 @@ function createAgentMessages({
         requestedBy: approval.requested_by,
         status: "approved",
       });
-      await respondInteractionUpdate(interaction, approvedCard);
+      await updateApprovalCard(interaction, approval, approvedCard);
 
       exchange.postReady = withDeadline(null, () => publishRequest(exchange, {
         guildId: latestTable.guildId,

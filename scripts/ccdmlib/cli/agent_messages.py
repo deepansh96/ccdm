@@ -365,7 +365,11 @@ def _policy(args: argparse.Namespace) -> int:
         has_label = _own_label(registry) is not None
         raw_peers = registry.get("peers")
         has_peers = isinstance(raw_peers, dict) and len(raw_peers) > 0
-        has_peer_channel = _is_non_empty_str(registry.get("peer_channel_id"))
+        raw_peer_channel = registry.get("peer_channel_id")
+        has_peer_channel = (
+            (isinstance(raw_peer_channel, int) and not isinstance(raw_peer_channel, bool))
+            or _is_non_empty_str(raw_peer_channel)
+        )
         missing_peer_setup = not (has_label and has_peers and has_peer_channel)
         if updated == current and ("agent_message_policy" in registry or any(updated.values())):
             raise NoChange()

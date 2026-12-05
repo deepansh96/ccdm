@@ -102,10 +102,13 @@ async function serve() {
   async function routeThreadMessage(message, thread) {
     const routed = classifyMessage(table, message, thread);
     if (routed) attachments.remember(routed.event);
-    if (routed?.thread && routed.event?.event === "message") {
-      server.noteConversationHumanInput(thread.thread_id, routed.event.author, { isMessage: true });
-    }
     const delivered = Boolean(routed?.thread) && server.deliverThread(thread.thread_id, routed.event);
+    if (routed?.thread && routed.event?.event === "message") {
+      // Guest input always taints; owner input only clears taint when actually delivered to a live session.
+      if (!routed.event.author?.is_owner || delivered) {
+        server.noteConversationHumanInput(thread.thread_id, routed.event.author, { isMessage: true });
+      }
+    }
     const supervised = server.deliverSupervisor(supervisedMessage(table, message, thread, delivered));
     if (!routed || delivered) return;
     if (routed.root) {
@@ -137,10 +140,16 @@ async function serve() {
         if (!server.deliverSupervisor(routed.event)) await markOffline(routed.route.channel_id, message.id);
         return;
       }
+      const delivered = routed.root
+        ? server.deliverRoot(routed.event)
+        : server.deliver(routed.route.project, routed.event);
       if (!routed.root && routed.event?.event === "message") {
-        server.noteConversationHumanInput(routed.route.channel_id, routed.event.author, { isMessage: true });
+        // Guest input always taints; owner input only clears taint when actually delivered to a live session.
+        if (!routed.event.author?.is_owner || delivered) {
+          server.noteConversationHumanInput(routed.route.channel_id, routed.event.author, { isMessage: true });
+        }
       }
-      if (routed.root ? server.deliverRoot(routed.event) : server.deliver(routed.route.project, routed.event)) return;
+      if (delivered) return;
       // A project without `webhook_id` is not migrated yet and may still be
       // served by its old pool bot, so its message is dropped without a mark.
       if (!routed.root && !routed.route.webhook_id) return;
