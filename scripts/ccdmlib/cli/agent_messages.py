@@ -448,6 +448,12 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
             return "post invalid kind or side"
         if not _is_non_empty_str(record.get("channel_id")):
             return "post missing channel_id"
+        if "text" in record and not isinstance(record["text"], str):
+            return "post invalid text"
+        if "label" in record and not _is_non_empty_str(record["label"]):
+            return "post invalid label"
+        if "not_delivered_code" in record and not _is_non_empty_str(record["not_delivered_code"]):
+            return "post invalid not_delivered_code"
         return None
     if rec_type == "post_chunk":
         if not _is_non_empty_str(record.get("request_id")):

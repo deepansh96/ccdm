@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -28,6 +29,9 @@ import {
 import { startFakeHost } from "./support/session-fixture.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 import {
   startThreadSupervisor,
   supervisorStatus,
@@ -160,7 +164,7 @@ function releaseOneTurn(workspace, conversationId) {
 function waitForReceiverPost(workspace, channelId, requestId) {
   return waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((msg) => msg.channelId === channelId && msg.content.includes(requestId)),
+      .some((msg) => msg.channelId === channelId && extractMessageText(msg).includes(requestId)),
     () => `receiver post for ${requestId} in ${channelId}: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`,
     10000,
   );
@@ -594,7 +598,7 @@ test("in a Claude channel session, a request expiring while held is dropped, a h
   );
   const outExpiringPost = await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .find((m) => m.channelId === "demo-channel" && m.content.includes(outReqExpiring.request_id)),
+      .find((m) => m.channelId === "demo-channel" && extractMessageText(m).includes(outReqExpiring.request_id)),
     () => "sender post for outReqExpiring",
     10000,
   );
@@ -1052,7 +1056,7 @@ test("in a Claude thread session, a request expiring while held is dropped and t
   );
   const outPost = await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .find((m) => m.channelId === THREAD_ID && m.content.includes(outThreadReq.request_id)),
+      .find((m) => m.channelId === THREAD_ID && extractMessageText(m).includes(outThreadReq.request_id)),
     () => "thread outgoing sender post",
     10000,
   );

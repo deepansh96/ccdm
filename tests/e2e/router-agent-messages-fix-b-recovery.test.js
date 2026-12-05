@@ -3,6 +3,7 @@
 // or a failed post-acceptance ledger append.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +26,9 @@ import {
   writeThreadKey,
 } from "./support/router.js";
 import { runScript } from "./support/runner.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
@@ -225,8 +229,8 @@ test("reply side: Router killed after agent_reply succeeds but before records or
   const betaReplyMsg = replyMsgs.find((m) => m.channelId === "beta-channel");
   const demoReplyMsg = replyMsgs.find((m) => m.channelId === "demo-channel");
   assert.ok(betaReplyMsg && demoReplyMsg, JSON.stringify(replyMsgs));
-  assert.match(betaReplyMsg.content, /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/demo-channel\//);
-  assert.match(demoReplyMsg.content, /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/beta-channel\//);
+  assert.match(extractMessageText(betaReplyMsg), /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/demo-channel\//);
+  assert.match(extractMessageText(demoReplyMsg), /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/beta-channel\//);
   assert.equal(replyEvent.post.message_id, demoReplyMsg.id);
 
   // Both original request posts carry ✅ exactly once.
@@ -313,8 +317,8 @@ test("request side: Router killed after agent_request returns a request ID but b
   const receiverMsg = msgs.find((m) => m.channelId === "beta-channel");
   assert.ok(senderMsg && receiverMsg, JSON.stringify(msgs));
   assert.equal(reqEvent.post.message_id, receiverMsg.id);
-  assert.match(senderMsg.content, /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/beta-channel\//);
-  assert.match(receiverMsg.content, /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/demo-channel\//);
+  assert.match(extractMessageText(senderMsg), /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/beta-channel\//);
+  assert.match(extractMessageText(receiverMsg), /\[counterpart\]\(https:\/\/discord\.com\/channels\/guild-id\/demo-channel\//);
 
   // Fence: no duplicate request delivery or posts.
   await fenceOwnerMessage(workspace, beta2, "beta-channel", "fence-fixb-req-once");
@@ -382,7 +386,7 @@ test("records fully posted before the restart are never posted a second time (bo
   const demoReqPost = msgsAfterReqRecovery.find((m) => m.channelId === "demo-channel");
   const betaReqPost = msgsAfterReqRecovery.find((m) => m.channelId === "beta-channel");
   assert.equal(demoReqPost.id, originalSenderReqId);
-  assert.match(demoReqPost.content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${betaReqPost.id}\\)`));
+  assert.match(extractMessageText(demoReqPost), new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${betaReqPost.id}\\)`));
 
   // 2. Reply side (crash #1 between replier post and receiver post; crash #2 after both reply posts and 1st ✅ mark).
   const demo2 = await connectAgentProject(workspace, "demo", "demo-key");
@@ -419,7 +423,7 @@ test("records fully posted before the restart are never posted a second time (bo
   assert.equal(msgsBeforeReplyKill2.length, 4, JSON.stringify(msgsBeforeReplyKill2));
   assert.equal(msgsBeforeReplyKill2[2].id, originalReplierMsgId);
   assert.match(
-    msgsBeforeReplyKill2[2].content,
+    extractMessageText(msgsBeforeReplyKill2[2]),
     new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${msgsBeforeReplyKill2[3].id}\\)`),
   );
   assert.equal(

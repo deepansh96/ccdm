@@ -22,6 +22,9 @@ import {
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
+const require = createRequire(import.meta.url);
+const { IS_COMPONENTS_V2, extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
+
 const RELOAD_ENV = { CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "20" };
 
 test.afterEach(cleanup);
@@ -802,15 +805,17 @@ test("accepted requests and replies post linked records in both conversations, m
   const senderReqLink = `https://discord.com/channels/guild-id/demo-channel/${senderReqPost.id}`;
   const receiverReqLink = `https://discord.com/channels/guild-id/beta-channel/${receiverReqPost.id}`;
   assert.equal(senderReqPost.username, "demo-claude · 42%");
+  assert.equal(senderReqPost.flags, IS_COMPONENTS_V2);
   assert.equal(
-    senderReqPost.content,
-    `-# ⇄ Agent Request to **beta-codex** · ${reqId} · [counterpart](${receiverReqLink})\nCheck staging health`,
+    extractMessageText(senderReqPost),
+    `-# ⇄ **Agent Request → beta-codex** · ${reqId} · 20 chars · [counterpart](${receiverReqLink})`,
   );
   assert.equal(receiverReqPost.authorization, `Bot ${ROOT_TOKEN}`);
   assert.deepEqual(receiverReqPost.allowedMentions, { parse: [] });
+  assert.equal(receiverReqPost.flags, IS_COMPONENTS_V2);
   assert.equal(
-    receiverReqPost.content,
-    `-# ⇄ Agent Request from **demo-claude** · ${reqId} · [counterpart](${senderReqLink})\nCheck staging health`,
+    extractMessageText(receiverReqPost),
+    `-# ⇄ **Agent Request ← demo-claude** · ${reqId} · 20 chars · [counterpart](${senderReqLink})`,
   );
 
   // Reply posts linked records the other way, reacts ✅ on both request posts, and delivers with `post`.
@@ -837,15 +842,17 @@ test("accepted requests and replies post linked records in both conversations, m
   const replierReplyLink = `https://discord.com/channels/guild-id/beta-channel/${replierReplyPost.id}`;
   const receiverReplyLink = `https://discord.com/channels/guild-id/demo-channel/${receiverReplyPost.id}`;
   assert.equal(replierReplyPost.username, "beta-codex · 25%");
+  assert.equal(replierReplyPost.flags, IS_COMPONENTS_V2);
   assert.equal(
-    replierReplyPost.content,
-    `-# ⇄ Agent Reply to **demo-claude** · ${reqId} · [counterpart](${receiverReplyLink})\nStaging is green`,
+    extractMessageText(replierReplyPost),
+    `-# ⇄ **Agent Reply → demo-claude** · ${reqId} · 16 chars · [counterpart](${receiverReplyLink})`,
   );
   assert.equal(receiverReplyPost.authorization, `Bot ${ROOT_TOKEN}`);
   assert.deepEqual(receiverReplyPost.allowedMentions, { parse: [] });
+  assert.equal(receiverReplyPost.flags, IS_COMPONENTS_V2);
   assert.equal(
-    receiverReplyPost.content,
-    `-# ⇄ Agent Reply from **beta-codex** · ${reqId} · [counterpart](${replierReplyLink})\nStaging is green`,
+    extractMessageText(receiverReplyPost),
+    `-# ⇄ **Agent Reply ← beta-codex** · ${reqId} · 16 chars · [counterpart](${replierReplyLink})`,
   );
 
   // Root reacts ✅ on both request posts.
@@ -894,46 +901,26 @@ test("records over 2000 characters chunk cleanly with links and marks on the fir
   );
 
   const afterRequest = readState(workspace.stateDir).fixtures.discord;
-  const senderReqChunks = afterRequest.messages.filter((message) => message.channelId === "demo-channel" && message.webhookId);
-  const receiverReqChunks = afterRequest.messages.filter((message) => message.channelId === "beta-channel" && !message.webhookId);
-  assert.ok(senderReqChunks.length >= 2, `expected chunked sender request, got ${senderReqChunks.length}`);
-  assert.ok(receiverReqChunks.length >= 2, `expected chunked receiver request, got ${receiverReqChunks.length}`);
-  for (const chunk of [...senderReqChunks, ...receiverReqChunks]) {
-    assert.ok(chunk.content.length <= 2000, `chunk exceeded 2000 chars (${chunk.content.length})`);
-  }
+  const senderReqCards = afterRequest.messages.filter((message) => message.channelId === "demo-channel" && message.webhookId);
+  const receiverReqCards = afterRequest.messages.filter((message) => message.channelId === "beta-channel" && !message.webhookId);
+  assert.equal(senderReqCards.length, 1, `expected 1 collapsed sender request card, got ${senderReqCards.length}`);
+  assert.equal(receiverReqCards.length, 1, `expected 1 collapsed receiver request card, got ${receiverReqCards.length}`);
 
-  // Links and `post` point to the first chunk of each record, and the body text is preserved intact.
-  const senderFirst = senderReqChunks[0];
-  const receiverFirst = receiverReqChunks[0];
+  const senderFirst = senderReqCards[0];
+  const receiverFirst = receiverReqCards[0];
+  assert.equal(senderFirst.flags, IS_COMPONENTS_V2);
+  assert.equal(receiverFirst.flags, IS_COMPONENTS_V2);
   assert.deepEqual(reqEvent.post, { channel_id: "beta-channel", message_id: receiverFirst.id });
-  const senderHeaderLine = senderFirst.content.slice(0, senderFirst.content.indexOf("\n"));
-  const receiverHeaderLine = receiverFirst.content.slice(0, receiverFirst.content.indexOf("\n"));
   assert.equal(
-    senderHeaderLine,
-    `-# ⇄ Agent Request to **beta-codex** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/beta-channel/${receiverFirst.id})`,
+    extractMessageText(senderFirst),
+    `-# ⇄ **Agent Request → beta-codex** · ${reqId} · ${longRequestText.length} chars · [counterpart](https://discord.com/channels/guild-id/beta-channel/${receiverFirst.id})`,
   );
   assert.equal(
-    receiverHeaderLine,
-    `-# ⇄ Agent Request from **demo-claude** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/demo-channel/${senderFirst.id})`,
+    extractMessageText(receiverFirst),
+    `-# ⇄ **Agent Request ← demo-claude** · ${reqId} · ${longRequestText.length} chars · [counterpart](https://discord.com/channels/guild-id/demo-channel/${senderFirst.id})`,
   );
-  const stripHeader = (chunk) => chunk.content.slice(chunk.content.indexOf("\n") + 1);
-  for (const chunks of [senderReqChunks, receiverReqChunks]) {
-    for (const [index, chunk] of chunks.entries()) {
-      assert.ok(chunk.content.startsWith("-# ⇄ Agent "), `chunk ${index + 1} missing prefix`);
-      if (index > 0) {
-        assert.equal(
-          chunk.content.slice(0, chunk.content.indexOf("\n")),
-          `-# ⇄ Agent Request · ${reqId} · part ${index + 1}/${chunks.length}`,
-        );
-      }
-    }
-  }
-  const senderBody = senderReqChunks.map(stripHeader).join("");
-  const receiverBody = receiverReqChunks.map(stripHeader).join("");
-  assert.equal(senderBody, longRequestText);
-  assert.equal(receiverBody, longRequestText);
 
-  // Reply over 2000 characters also chunks, links on first chunks, and marks only the first request chunks ✅.
+  // Reply over 2000 characters also posts as one collapsed card per side and marks both request cards ✅.
   const longReplyText = `${"c".repeat(1500)}\n${"d".repeat(1200)}`;
   const replied = await beta.request("agent_reply", {
     request_id: reqId,
@@ -949,14 +936,11 @@ test("records over 2000 characters chunk cleanly with links and marks on the fir
   );
 
   const afterReply = readState(workspace.stateDir).fixtures.discord;
-  const replierReplyChunks = afterReply.messages.filter((message) => message.channelId === "beta-channel" && message.webhookId);
-  const receiverReplyChunks = afterReply.messages.filter((message) => message.channelId === "demo-channel" && !message.webhookId);
-  assert.ok(replierReplyChunks.length >= 2, `expected chunked replier reply, got ${replierReplyChunks.length}`);
-  assert.ok(receiverReplyChunks.length >= 2, `expected chunked receiver reply, got ${receiverReplyChunks.length}`);
-  for (const chunk of [...replierReplyChunks, ...receiverReplyChunks]) {
-    assert.ok(chunk.content.length <= 2000, `reply chunk exceeded 2000 chars (${chunk.content.length})`);
-  }
-  assert.deepEqual(replyEvent.post, { channel_id: "demo-channel", message_id: receiverReplyChunks[0].id });
+  const replierReplyCards = afterReply.messages.filter((message) => message.channelId === "beta-channel" && message.webhookId);
+  const receiverReplyCards = afterReply.messages.filter((message) => message.channelId === "demo-channel" && !message.webhookId);
+  assert.equal(replierReplyCards.length, 1, `expected 1 replier reply card, got ${replierReplyCards.length}`);
+  assert.equal(receiverReplyCards.length, 1, `expected 1 receiver reply card, got ${receiverReplyCards.length}`);
+  assert.deepEqual(replyEvent.post, { channel_id: "demo-channel", message_id: receiverReplyCards[0].id });
 
   const checkMarks = (afterReply.reactions ?? []).filter((reaction) => reaction.emoji === encodeURIComponent("✅"));
   assert.deepEqual(checkMarks, [
@@ -1126,7 +1110,10 @@ test("a reply whose record cannot be posted is still delivered and still marks b
   assert.equal(replyEventA.text, "Answer A");
   assert.equal(replyEventA.post.channel_id, "demo-channel");
   const receiverPostA = readState(workspace.stateDir).fixtures.discord.messages.find((m) => m.id === replyEventA.post.message_id);
-  assert.equal(receiverPostA.content, `-# ⇄ Agent Reply from **beta-codex** · ${sentA.result.request_id}\nAnswer A`);
+  assert.equal(
+    extractMessageText(receiverPostA),
+    `-# ⇄ **Agent Reply ← beta-codex** · ${sentA.result.request_id} · 8 chars`,
+  );
 
   // Case B: receiver-side bot record fails (500); reply still delivers with post: null and ✅ marks land.
   const sentB = await demo.request("agent_request", {
@@ -1196,8 +1183,8 @@ test("target_offline posts one ⚠️-marked record in sender conversation only,
   assert.equal(offlineMsg.channelId, "demo-channel");
   assert.equal(offlineMsg.username, "demo-claude · 18%");
   assert.match(
-    offlineMsg.content,
-    /^-# ⇄ Agent Request to \*\*beta-codex\*\* · req-[0-9a-f]{12} · not delivered: target_offline\nAnyone there\?$/,
+    extractMessageText(offlineMsg),
+    /^-# ⇄ \*\*Agent Request → beta-codex\*\* · req-[0-9a-f]{12} · 13 chars · not delivered: target_offline$/,
   );
   assert.deepEqual(offlineState.reactions, [
     { authorization: `Bot ${ROOT_TOKEN}`, channelId: "demo-channel", emoji: encodeURIComponent("⚠️"), messageId: offlineMsg.id },

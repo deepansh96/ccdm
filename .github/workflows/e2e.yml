@@ -2,11 +2,92 @@ name: E2E
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
+
+# A new push to a pull request cancels that PR's run in progress; runs on main,
+# the nightly run and manual runs are never cancelled.
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  local-fake-e2e:
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      # The PR merge commit and both of its parents.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether the pull request changes only documentation
+        id: diff
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          docs_only=false
+          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 > /dev/null; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
+            if [ -s "$RUNNER_TEMP/changed-files.txt" ]; then
+              docs_only=true
+              while IFS= read -r file; do
+                case "$file" in
+                  docs/*|.mex/*|*.md) ;;
+                  *) echo "not documentation: $file"; docs_only=false; break ;;
+                esac
+              done < "$RUNNER_TEMP/changed-files.txt"
+            fi
+          fi
+          echo "docs_only=$docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  docs-only-e2e:
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - run: npm ci --omit=optional
+
+      # Every test file that reads a tracked Markdown file, plus the workflow and checkout contracts.
+      - name: Run the documentation and contract tests
+        run: >-
+          node tests/run-e2e.mjs
+          tests/e2e/agent-messages-fix-f-docs.test.js
+          tests/e2e/checkout-contract.test.js
+          tests/e2e/ci-contract.test.js
+          tests/e2e/documentation-audit.test.js
+          tests/e2e/windows-installer-host.test.js
+          tests/e2e/windows-installer-root-at-logon.test.js
+
+  local-fake-e2e:
+    name: local-fake-e2e (shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -33,23 +114,52 @@ jobs:
             fi
           done
 
+      # Skips the slow `apt-get update` unless the runner's package index is too stale to install from.
       - name: Verify host tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zsh python3 jq
+          sudo apt-get install -y zsh python3 jq || { sudo apt-get update && sudo apt-get install -y zsh python3 jq; }
           command -v zsh
           command -v python3
           command -v jq
 
-      - run: npm test
+      - name: Run this shard of the full suite
+        shell: bash
+        env:
+          # Outside the checkout: workspaces copy every untracked file in it.
+          CCDM_E2E_REPORT_DIR: ${{ runner.temp }}/e2e-report
+          # tests/shard.mjs splits tests/e2e/**/*.test.js by tests/e2e/timings.json.
+          # SHARDS must match the shard list in the matrix.
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 2
+        run: |
+          node tests/shard.mjs "$SHARD" "$SHARDS" > "$RUNNER_TEMP/shard-files.txt"
+          files=()
+          while IFS= read -r file; do files+=("$file"); done < "$RUNNER_TEMP/shard-files.txt"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "shard $SHARD of $SHARDS has no test files" >&2
+            exit 1
+          fi
+          echo "shard $SHARD of $SHARDS: ${#files[@]} test files"
+          node tests/run-e2e.mjs "${files[@]}"
 
       - name: Run custom-discord-setup Python tests
         run: |
           python3 -I custom-discord-setup/harness/test_export.py
           python3 -I custom-discord-setup/agents/test_ccdm_state.py
 
+      # Also after a failure, so the files that did finish can be read.
+      - name: Upload the per-file report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-fake-e2e-report-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/e2e-report
+          if-no-files-found: warn
+
   windows-e2e:
     name: windows-e2e (Node ${{ matrix.node }}, shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: windows-latest
     # Required, like the Linux and macOS jobs. The suite is split by test file so each
     # shard stays well under the cap; tests/e2e/README.md "CI Behavior" has the times.
@@ -57,8 +167,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
-        shard: [1, 2, 3]
+        # Pull requests run Node 24 here while Linux and macOS run Node 22. Pushes to main,
+        # the nightly run, manual runs and pull requests labelled ci:full run both.
+        node: ${{ fromJSON(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full') && '[24]' || '[22, 24]') }}
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
 
@@ -83,32 +195,19 @@ jobs:
           CCDM_PYTHON: ${{ steps.python.outputs.python-path }}
           # Leave CCDM_E2E_JOBS at the runner's Windows default (cpus - 2 = 2 on
           # 4-vCPU runners): forcing 4 saturated the runner and caused timeouts.
-          # Rerun a failed file alone once, as on Linux and macOS (the runner's Windows
+          # Rerun a failed file once, as on Linux and macOS (the runner's Windows
           # default is off). A file that then passes is printed as FLAKY.
           CCDM_E2E_NO_RERUN: "0"
           # Outside the checkout: workspaces copy every untracked file in it.
           CCDM_E2E_REPORT_DIR: ${{ runner.temp }}/e2e-report
-          # Every tests/e2e/**/*.test.js, sorted by path; file i goes to shard (i mod SHARDS) + 1.
+          # tests/shard.mjs splits tests/e2e/**/*.test.js by tests/e2e/timings.json.
           # SHARDS must match the shard list in the matrix.
           SHARD: ${{ matrix.shard }}
-          SHARDS: 3
+          SHARDS: 5
         run: |
-          mapfile -t files < <(node -e '
-            const fs = require("fs");
-            const path = require("path");
-            const shard = Number(process.env.SHARD);
-            const shards = Number(process.env.SHARDS);
-            if (!(Number.isInteger(shards) && shards >= 1 && Number.isInteger(shard) && shard >= 1 && shard <= shards)) {
-              throw new Error(`shard ${process.env.SHARD} of ${process.env.SHARDS} is not a shard`);
-            }
-            const files = fs.readdirSync(path.join("tests", "e2e"), { recursive: true })
-              .map(file => `tests/e2e/${file.split(path.sep).join("/")}`)
-              .filter(file => file.endsWith(".test.js"))
-              .sort();
-            for (const [index, file] of files.entries()) {
-              if (index % shards === shard - 1) console.log(file);
-            }
-          ')
+          node tests/shard.mjs "$SHARD" "$SHARDS" > "$RUNNER_TEMP/shard-files.txt"
+          files=()
+          while IFS= read -r file; do files+=("$file"); done < "$RUNNER_TEMP/shard-files.txt"
           if [ "${#files[@]}" -eq 0 ]; then
             echo "shard $SHARD of $SHARDS has no test files" >&2
             exit 1
@@ -126,8 +225,15 @@ jobs:
           if-no-files-found: warn
 
   macos-e2e:
+    name: macos-e2e (shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CCDM_PYTHON: /usr/bin/python3
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -190,4 +296,56 @@ jobs:
           command -v tmux
           command -v jq
 
-      - run: npm test
+      # /usr/bin comes first on PATH, so `bash` is the Mac's bash 3.2: no mapfile.
+      - name: Run this shard of the full suite
+        shell: bash
+        env:
+          # Outside the checkout: workspaces copy every untracked file in it.
+          CCDM_E2E_REPORT_DIR: ${{ runner.temp }}/e2e-report
+          # tests/shard.mjs splits tests/e2e/**/*.test.js by tests/e2e/timings.json.
+          # SHARDS must match the shard list in the matrix.
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 2
+        run: |
+          node tests/shard.mjs "$SHARD" "$SHARDS" > "$RUNNER_TEMP/shard-files.txt"
+          files=()
+          while IFS= read -r file; do files+=("$file"); done < "$RUNNER_TEMP/shard-files.txt"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "shard $SHARD of $SHARDS has no test files" >&2
+            exit 1
+          fi
+          echo "shard $SHARD of $SHARDS: ${#files[@]} test files"
+          node tests/run-e2e.mjs "${files[@]}"
+
+      # Also after a failure, so the files that did finish can be read.
+      - name: Upload the per-file report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-e2e-report-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/e2e-report
+          if-no-files-found: warn
+
+  # One check that stays named the same whichever jobs ran: green only when every
+  # job above passed or was skipped by the docs-only decision.
+  e2e-result:
+    needs: [changes, docs-only-e2e, local-fake-e2e, windows-e2e, macos-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          echo "changes: $CHANGES; all: $RESULTS"
+          if [ "$CHANGES" != "success" ]; then
+            exit 1
+          fi
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) exit 1 ;;
+            esac
+          done

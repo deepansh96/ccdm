@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -29,6 +30,9 @@ import {
   supervisorStateDir,
   supervisorStatus,
 } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -352,7 +356,7 @@ test("an Agent Request arriving during a Gemini turn queues without steering or 
   const reqId = req.result.request_id;
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "demo-channel" && m.content.includes(reqId)),
+      .some((m) => m.channelId === "demo-channel" && extractMessageText(m).includes(reqId)),
     () => "receiver request record in demo-channel",
     10000,
   );
@@ -438,7 +442,7 @@ test("queued owner messages separated by an Agent Request never batch across the
   const reqId = req.result.request_id;
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "demo-channel" && m.content.includes(reqId)),
+      .some((m) => m.channelId === "demo-channel" && extractMessageText(m).includes(reqId)),
     () => "receiver request record in demo-channel",
     10000,
   );
@@ -602,7 +606,7 @@ test("while paused, an Agent Request is held and a request that expired while he
   await waitFor(
     () => beta.events.some((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === expiringId && e.outcome === "expired")
       && (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-        .some((m) => m.channelId === "demo-channel" && m.content.includes(freshId)),
+        .some((m) => m.channelId === "demo-channel" && extractMessageText(m).includes(freshId)),
     () => `waiting for expiry notice for ${expiringId}: ${JSON.stringify(beta.events)}`,
     10000,
   );
@@ -941,7 +945,7 @@ test("a Gemini thread session lists the three tools, holds an Agent Request unti
 
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === THREAD_ID && m.content.includes(threadReqId)),
+      .some((m) => m.channelId === THREAD_ID && extractMessageText(m).includes(threadReqId)),
     () => "receiver request record in thread",
     10000,
   );
@@ -1020,7 +1024,7 @@ test("a Gemini thread session holds an Agent Request that arrives before its boo
   const reqId = req.result.request_id;
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === THREAD_ID && m.content.includes(reqId)),
+      .some((m) => m.channelId === THREAD_ID && extractMessageText(m).includes(reqId)),
     () => "preboot receiver record posted",
     10000,
   );

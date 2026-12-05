@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -29,6 +30,9 @@ import {
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 import { startThreadSupervisor } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -367,7 +371,7 @@ test("inbound peer request names alpha-claude @ mac with machine mac, waits behi
   // message to prove the peer request is still held while the turn is running.
   await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "beta-win-channel" && m.content.includes(peerReqId)),
+      .some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(peerReqId)),
     () => `win receiver post for ${peerReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
@@ -683,9 +687,13 @@ test("a Claude thread session sends to and receives from the other machine with 
   assert.equal(winReqEvent.from.machine, "mac");
 
   const winRecPost = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-    .find((m) => m.channelId === winThreadId && m.content.includes(outReqId));
+    .find((m) => m.channelId === winThreadId && extractMessageText(m).includes(outReqId));
   assert.ok(winRecPost, JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages));
-  assert.equal(winRecPost.content.startsWith(`-# ⇄ Agent Request from **alpha-claude › fix-login @ mac** · ${outReqId}`), true, winRecPost.content);
+  assert.equal(
+    extractMessageText(winRecPost).startsWith(`-# ⇄ **Agent Request ← alpha-claude › fix-login @ mac** · ${outReqId}`),
+    true,
+    extractMessageText(winRecPost),
+  );
 
   const winReplyRes = await winThread.request("agent_reply", {
     request_id: outReqId,

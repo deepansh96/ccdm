@@ -36,6 +36,9 @@ import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
+
 test.afterEach(cleanup);
 
 test("accepted peer Agent Request crosses from A to B, posts linked root-bot record, marks 📥, and delivers with from.machine", async () => {
@@ -106,8 +109,8 @@ test("accepted peer Agent Request crosses from A to B, posts linked root-bot rec
   assert.equal(receiverPost.webhookId, undefined);
   assert.deepEqual(receiverPost.allowedMentions, { parse: [] });
   assert.equal(
-    receiverPost.content,
-    `-# ⇄ Agent Request from **alpha-claude @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${senderPost.id})\nCheck Windows build status`,
+    extractMessageText(receiverPost),
+    `-# ⇄ **Agent Request ← alpha-claude @ mac** · ${requestId} · 26 chars · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${senderPost.id})`,
   );
 
   // Machine B never posts messages in the Peer Channel (only adds reactions).
@@ -342,7 +345,7 @@ test("B refuses missing Accept, unknown/remote/mismatched targets with 🚫 and 
     (m) => ["beta-win-channel", "no-accept-channel", "remote-proj-channel", "other-win-channel"].includes(m.channelId),
   );
   assert.equal(winProjectPosts.length, 1, JSON.stringify(winProjectPosts));
-  assert.ok(winProjectPosts[0].content.includes(fenceRes.result.request_id));
+  assert.ok(extractMessageText(winProjectPosts[0]).includes(fenceRes.result.request_id));
   assert.deepEqual(
     (discord.messages ?? []).filter((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID),
     [],
@@ -782,7 +785,7 @@ test("duplicate Peer Channel message and second message with the same request ID
   );
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   const dupRecordsOnB = (discord.messages ?? []).filter(
-    (m) => m.channelId === "beta-win-channel" && m.content.includes("req-dup000000001"),
+    (m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes("req-dup000000001"),
   );
   assert.equal(dupRecordsOnB.length, 1, JSON.stringify(dupRecordsOnB));
   assert.deepEqual(reactionsByWinOn(discord, "peer-dup-msg-1"), ["📥"]);
@@ -1173,7 +1176,7 @@ test("a request refused under (peer label, request ID) is never delivered on a l
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   const betaPosts = (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel");
   assert.equal(betaPosts.length, 2, JSON.stringify(betaPosts));
-  assert.equal(betaPosts.some((m) => m.content.includes("req-refusedonce1") || m.content.includes("req-refusedmp001")), false);
+  assert.equal(betaPosts.some((m) => extractMessageText(m).includes("req-refusedonce1") || extractMessageText(m).includes("req-refusedmp001")), false);
   for (const id of [
     "refused-once-msg-1",
     "refused-once-msg-2",
@@ -1401,13 +1404,13 @@ test("a lost response after Discord creates Peer Channel part 1 retries with the
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const senderRec = (discord.messages ?? []).find(
-      (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     const macPeerPosts = (discord.requestLog ?? []).filter(
       (r) => r.method === "POST" && r.path === peerPostPath && r.authorization === `Bot ${MAC_TOKEN}`,
     );
     return senderRec
-      && senderRec.content.includes(`https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/`)
+      && extractMessageText(senderRec).includes(`https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/`)
       && macPeerPosts.length >= 2;
   }, () => `A retry and link edit: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.requestLog)}`);
 
@@ -1588,7 +1591,7 @@ test("a duplicate part 1 that gets past nonce deduplication receives B's outcome
 
     // No second record and no second delivery on B.
     assert.equal(
-      (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId)).length,
+      (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId)).length,
       1,
     );
     assert.equal(
@@ -1833,7 +1836,7 @@ test("a duplicate part 1 arriving after B already expired the request gets ⚠�
   await waitFor(async () => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const bRecord = (discord.messages ?? []).find(
-      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId),
     );
     const hasWarnOnB = bRecord && reactionsByTokenOn(discord, "beta-win-channel", bRecord.id, WIN_TOKEN).includes("⚠️");
     if (!hasWarnOnB) return false;
@@ -1869,14 +1872,14 @@ test("a duplicate part 1 arriving after B already expired the request gets ⚠�
   assert.deepEqual(reactionsByWinOn(discord, copies[1].id), ["⚠️"]);
 
   const senderRecord = (discord.messages ?? []).find(
-    (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+    (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
   );
   assert.ok(senderRecord);
   assert.ok(reactionsByTokenOn(discord, "alpha-channel", senderRecord.id, MAC_TOKEN).includes("⚠️"));
 
   // No second record or delivery on B.
   assert.equal(
-    (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId)).length,
+    (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId)).length,
     1,
   );
   assert.equal(
@@ -2021,7 +2024,7 @@ test("multi-part request duplicate part 1 survives B restart before 📥 or refu
     assert.deepEqual(reactionsByWinOn(discordAfterRestart, copy2.id), ["📥"]);
     assert.equal(
       (discordAfterRestart.messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId) && !extractMessageText(m).includes("· part "),
       ).length,
       1,
     );
@@ -2058,7 +2061,7 @@ test("multi-part request duplicate part 1 survives B restart before 📥 or refu
     assert.deepEqual(reactionsByWinOn(discordFinal, copy2.id), ["📥", "⚠️"]);
     assert.equal(
       (discordFinal.messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId) && !m.content.includes("· part "),
+        (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId) && !extractMessageText(m).includes("· part "),
       ).length,
       1,
     );
@@ -2461,9 +2464,9 @@ test("duplicate part 1 arriving past expires_at_ms while B's timely reply is in 
       if (copies.length < 2) return null;
       const second = copies[1];
       const senderRec = (discord.messages ?? []).find(
-        (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+        (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
       );
-      const linked = senderRec?.content.includes(`/${PEER_CHANNEL_ID}/${second.id}`);
+      const linked = extractMessageText(senderRec).includes(`/${PEER_CHANNEL_ID}/${second.id}`);
       const deliveredToB = (discord.gatewayBotMessages ?? []).some(
         (m) => m.id === second.id && (m.deliveredTo ?? []).includes(WIN_BOT_ID),
       );
@@ -2531,10 +2534,10 @@ test("duplicate part 1 arriving past expires_at_ms while B's timely reply is in 
   assert.deepEqual(reactionsByWinOn(discordFinal, copies[1].id), ["📥"]);
 
   const senderRec = (discordFinal.messages ?? []).find(
-    (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+    (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
   );
   const receiverRec = (discordFinal.messages ?? []).find(
-    (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+    (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId),
   );
   assert.ok(senderRec);
   assert.ok(receiverRec);

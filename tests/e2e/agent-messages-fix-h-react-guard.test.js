@@ -70,8 +70,7 @@ test("react refuses adding or removing ✅/⚠️ (and ⚠ without VS16) on any 
   const beta = await connectAgentProject(workspace, "beta");
   const root = await connectRoot(workspace, "root-key");
 
-  // Send a multi-chunk Agent Request so both sender-side (webhook) and receiver-side (root bot)
-  // records have a first chunk and a continuation chunk.
+  // Send a long Agent Request (2600+ chars); each side posts one collapsed Components V2 card.
   const longRequestText = `${"A".repeat(1400)}\n${"B".repeat(1200)}`;
   const sent = await demo.request("agent_request", {
     target: "beta",
@@ -90,8 +89,8 @@ test("react refuses adding or removing ✅/⚠️ (and ⚠ without VS16) on any 
   const afterRequest = readState(workspace.stateDir).fixtures.discord;
   const senderReqChunks = afterRequest.messages.filter((m) => m.channelId === "demo-channel" && m.webhookId);
   const receiverReqChunks = afterRequest.messages.filter((m) => m.channelId === "beta-channel" && !m.webhookId);
-  assert.equal(senderReqChunks.length, 2, `expected 2 sender request chunks, got ${senderReqChunks.length}`);
-  assert.equal(receiverReqChunks.length, 2, `expected 2 receiver request chunks, got ${receiverReqChunks.length}`);
+  assert.equal(senderReqChunks.length, 1, `expected 1 sender request card, got ${senderReqChunks.length}`);
+  assert.equal(receiverReqChunks.length, 1, `expected 1 receiver request card, got ${receiverReqChunks.length}`);
 
   // Protected outcome marks: ✅, ⚠️ (with VS16), and ⚠ (without VS16).
   const protectedMarks = ["✅", "⚠️", "\u26a0", "\u2705\ufe0f"];
@@ -166,11 +165,11 @@ test("react refuses adding or removing ✅/⚠️ (and ⚠ without VS16) on any 
     { authorization: `Bot ${ROOT_TOKEN}`, channelId: "beta-channel", emoji: encodeURIComponent("✅"), messageId: receiverReqChunks[0].id },
   ]);
 
-  // Reply record chunks (first and later) also refuse ✅ and ⚠️.
+  // Reply record cards also refuse ✅ and ⚠️.
   const replierReplyChunks = afterRemoveAttempts.messages.filter((m) => m.channelId === "beta-channel" && m.webhookId);
   const receiverReplyChunks = afterRemoveAttempts.messages.filter((m) => m.channelId === "demo-channel" && !m.webhookId);
-  assert.equal(replierReplyChunks.length, 2);
-  assert.equal(receiverReplyChunks.length, 2);
+  assert.equal(replierReplyChunks.length, 1);
+  assert.equal(receiverReplyChunks.length, 1);
   for (const chunk of replierReplyChunks) {
     const res = await beta.request("react", { channel_id: "beta-channel", message_id: chunk.id, emoji: "⚠️" });
     assert.equal(res.ok, false);
@@ -191,7 +190,7 @@ test("react refuses adding or removing ✅/⚠️ (and ⚠ without VS16) on any 
   assert.equal(thumbsUpSender.ok, true, JSON.stringify(thumbsUpSender));
   const thumbsUpReceiver = await beta.request("react", {
     channel_id: "beta-channel",
-    message_id: receiverReqChunks[1].id,
+    message_id: receiverReqChunks[0].id,
     emoji: "👍",
   });
   assert.equal(thumbsUpReceiver.ok, true, JSON.stringify(thumbsUpReceiver));
@@ -225,7 +224,7 @@ test("react refuses adding or removing ✅/⚠️ (and ⚠ without VS16) on any 
     finalDiscord.reactions.slice(2).map((r) => [r.channelId, r.messageId, decodeURIComponent(r.emoji)]),
     [
       ["demo-channel", senderReqChunks[0].id, "👍"],
-      ["beta-channel", receiverReqChunks[1].id, "👍"],
+      ["beta-channel", receiverReqChunks[0].id, "👍"],
       ["demo-channel", ordinaryMsgId, "✅"],
       ["demo-channel", ordinaryMsgId, "⚠️"],
     ],

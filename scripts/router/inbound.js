@@ -3,7 +3,7 @@
 // Inbound classification: which Discord events reach a project session or
 // root, and as what. Returns null for anything the Router ignores. A result
 // with `root: true` is for root's session, never the project's.
-const { isAgentMessageRecord } = require("./agent-messages/record-format.js");
+const { extractMessageText, isAgentMessageRecord } = require("./agent-messages/record-format.js");
 
 const COMMANDS = new Set(["/pause", "/unpause", "/compact", "/clear", "/restart"]);
 const CLOSE_COMMAND = "/close";
@@ -156,11 +156,11 @@ function authorClass(table, message, route) {
   const id = String(message.author?.id ?? "");
   if (message.webhookId) {
     if (String(message.webhookId) !== route.webhook_id) return "other";
-    return isAgentMessageRecord(message.content) ? "agent_message" : "project_webhook";
+    return isAgentMessageRecord(message) ? "agent_message" : "project_webhook";
   }
   if (message.author?.bot) {
     if (id !== String(message.client?.user?.id)) return "other";
-    return isAgentMessageRecord(message.content) ? "agent_message" : "root_bot";
+    return isAgentMessageRecord(message) ? "agent_message" : "root_bot";
   }
   if (id === table.ownerId) return "owner";
   return route.guests.includes(id) ? "guest" : "other";
@@ -204,7 +204,7 @@ function observedMessage(table, message, thread = null) {
     ...(thread ? { thread_id: thread.thread_id } : {}),
     author: { id: String(message.author?.id ?? ""), bot: Boolean(message.author?.bot) },
     webhook_id: message.webhookId ? String(message.webhookId) : null,
-    content: String(message.content || ""),
+    content: extractMessageText(message),
     attachment_count: message.attachments?.size ?? 0,
     ts: new Date(message.createdTimestamp).toISOString(),
   };
@@ -243,7 +243,7 @@ async function classifyReaction(table, reaction, user, botId = null, thread = nu
       // can tell its own replies apart.
       message_author_id: authorId,
       message_from_bot: Boolean(botId) && !webhookId && authorId === String(botId),
-      message_content: String(reaction.message.content || ""),
+      message_content: extractMessageText(reaction.message),
       user: author,
       ts: new Date().toISOString(),
     },

@@ -648,6 +648,8 @@ export function injectDiscordMessage(workspace, message = {}) {
       ...(message.channelType !== undefined ? { channelType: message.channelType } : {}),
       ...(message.parentId ? { parentId: message.parentId } : {}),
       content: message.content ?? "hello",
+      ...(message.flags !== undefined ? { flags: message.flags } : {}),
+      ...(message.components ? { components: message.components } : {}),
       delivered: false,
       deliveredTo: [],
       seq,
@@ -697,6 +699,40 @@ export function injectDiscordReaction(workspace, reaction = {}) {
       user,
     });
   });
+}
+
+export function injectDiscordInteraction(workspace, interaction = {}) {
+  const targetStateDir = workspace.discordStateDir ?? workspace.stateDir;
+  let record;
+  updateState(targetStateDir, (state) => {
+    const seq = nextEventSeq(state);
+    const id = interaction.id ?? `interaction-${Date.now()}-${seq}`;
+    const token = interaction.token ?? `interaction-token-${seq}`;
+    record = {
+      id,
+      token,
+      applicationId: interaction.applicationId ?? "fixture-bot-user-id",
+      type: interaction.type ?? 3,
+      componentType: interaction.componentType ?? 2,
+      customId: interaction.customId ?? "",
+      channelId: interaction.channelId ?? "channel-id",
+      ...(interaction.channelType !== undefined ? { channelType: interaction.channelType } : {}),
+      ...(interaction.parentId ? { parentId: interaction.parentId } : {}),
+      messageId: interaction.messageId ?? "message-id",
+      user: {
+        bot: false,
+        id: "owner-id",
+        username: "Owner",
+        ...(interaction.user ?? {}),
+      },
+      delivered: false,
+      deliveredTo: [],
+      seq,
+    };
+    state.fixtures.discord.injectedInteractions ||= [];
+    state.fixtures.discord.injectedInteractions.push(record);
+  });
+  return record;
 }
 
 // A bridge's output so far: what a bridge the test started has printed, or the

@@ -64,11 +64,11 @@ function authorClass(ctx, message, route) {
   const id = String(message.author?.id ?? "");
   if (message.webhook_id) {
     if (String(message.webhook_id) !== route.webhook_id) return "other";
-    return isAgentMessageRecord(message.content) ? "agent_message" : "project_webhook";
+    return isAgentMessageRecord(message) ? "agent_message" : "project_webhook";
   }
   if (message.author?.bot) {
     if (id !== String(ctx.bot?.id)) return "other";
-    return isAgentMessageRecord(message.content) ? "agent_message" : "root_bot";
+    return isAgentMessageRecord(message) ? "agent_message" : "root_bot";
   }
   if (id === ctx.table.ownerId) return "owner";
   return (route.guests ?? []).includes(id) ? "guest" : "other";

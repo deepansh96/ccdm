@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -27,6 +28,9 @@ import {
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -102,7 +106,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const senderRecord = (discord.messages ?? []).find(
-      (m) => m.channelId === "alpha-channel" && m.content.includes(req1Id),
+      (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(req1Id),
     );
     return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
   }, () => `⚠️ on A sender record for ${req1Id}`);
@@ -129,7 +133,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const senderRecord = (discord.messages ?? []).find(
-      (m) => m.channelId === "alpha-channel" && m.content.includes(req2Id),
+      (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(req2Id),
     );
     return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
   }, () => `⚠️ on A sender record for ${req2Id}`);
@@ -203,7 +207,7 @@ test("missing Accept on B and offline target on B deliver failed notices with co
   const discordAfter = readState(workspaceA.stateDir).fixtures.discord;
   const refusedPostsOnB = (discordAfter.messages ?? []).filter(
     (m) => ["beta-win-channel", "no-accept-channel"].includes(m.channelId)
-      && (m.content.includes(req1Id) || m.content.includes(req2Id)),
+      && (extractMessageText(m).includes(req1Id) || extractMessageText(m).includes(req2Id)),
   );
   assert.deepEqual(refusedPostsOnB, []);
 });
@@ -267,7 +271,7 @@ test("every refusal mark in the wire table placed by the recorded peer bot on pa
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
       const senderRecord = (discord.messages ?? []).find(
-        (m) => m.channelId === "alpha-channel" && m.content.includes(requestId),
+        (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId),
       );
       return senderRecord && reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN).includes("⚠️");
     }, () => `⚠️ on A sender record for ${requestId} (${emoji})`);
@@ -415,7 +419,7 @@ test("A ignores refusal marks from owner, third bot, other peer bot, own bot, co
   );
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   const senderRecord = (discord.messages ?? []).find(
-    (m) => m.channelId === "alpha-channel" && m.content.includes(reqId),
+    (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(reqId),
   );
   assert.ok(senderRecord);
   const senderMarks = reactionsByTokenOn(discord, null, senderRecord.id, MAC_TOKEN);
@@ -703,10 +707,11 @@ test("a second request with a known request ID and a different sender or text ge
   );
   const discordBeforeReply = readState(workspaceA.stateDir).fixtures.discord;
   const betaRequestPosts = (discordBeforeReply.messages ?? []).filter(
-    (m) => m.channelId === "beta-win-channel" && m.content.includes("req-collide0001"),
+    (m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes("req-collide0001"),
   );
   assert.equal(betaRequestPosts.length, 1, JSON.stringify(betaRequestPosts));
-  assert.ok(betaRequestPosts[0].content.includes("original request body"));
+  assert.ok(extractMessageText(betaRequestPosts[0]).includes("alpha-claude @ mac"));
+  assert.ok(extractMessageText(betaRequestPosts[0]).includes("21 chars"));
 
   const replyRes = await betaWin.request("agent_reply", {
     request_id: "req-collide0001",

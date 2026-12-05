@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -29,6 +30,9 @@ import {
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -103,7 +107,7 @@ test("sleeping receiver catches up on gateway resume before expiry with 📥, on
   assert.ok(winFetchesAfterWake[0].after, `catch-up read must use an after cursor: ${JSON.stringify(winFetchesAfterWake[0])}`);
 
   const bRecords = (discord.messages ?? []).filter(
-    (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+    (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId),
   );
   assert.equal(bRecords.length, 1, `expected one record on B: ${JSON.stringify(bRecords)}`);
   const bDeliveries = betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === requestId);
@@ -178,7 +182,7 @@ test("sleeping receiver waking after expiry delivers and marks nothing on B whil
   const discordBeforeExpiry = readState(workspaceA.stateDir).fixtures.discord;
   assert.deepEqual(reactionsByTokenOn(discordBeforeExpiry, PEER_CHANNEL_ID, peerPart1.id, WIN_TOKEN), []);
   assert.equal(
-    (discordBeforeExpiry.messages ?? []).some((m) => m.channelId === "beta-win-channel" && m.content.includes(requestId)),
+    (discordBeforeExpiry.messages ?? []).some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(requestId)),
     false,
   );
 
@@ -248,8 +252,8 @@ test("sleeping sender catches up on shardResume and shardReady when B replies in
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(reqId1));
-    const aRep = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(reqId1));
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(reqId1));
+    const aRep = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(reqId1));
     return aReq && aRep && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("✅");
   }, () => `A posted receiver-side reply record and marked ✅ for ${reqId1}`);
 
@@ -371,8 +375,8 @@ test("stopped and restarted Router A catches up a waiting reply on startup and d
   // Router A catches up on startup, marks ✅ and posts the receiver-side record before alpha reconnects.
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
-    const aRep = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
+    const aRep = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId));
     return aReq && aRep && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("✅");
   }, () => `Router A caught up reply on startup`);
 
@@ -407,7 +411,7 @@ test("stopped and restarted Router A catches up a waiting reply on startup and d
   const replyEvents = alphaReconnected.events.filter((e) => e.event === "agent_message" && e.request_id === requestId);
   assert.equal(replyEvents.length, 1);
   const aReplyRecords = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-    .filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+    .filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId));
   assert.equal(aReplyRecords.length, 1);
 });
 
@@ -504,7 +508,7 @@ test("sleeping sender finds peer refusal mark on resume while ignoring marks pla
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq1 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(reqId1));
+    const aReq1 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(reqId1));
     return aReq1 && reactionsByTokenOn(discord, "alpha-channel", aReq1.id, MAC_TOKEN).includes("⚠️");
   }, () => `⚠️ placed on sender-side record for ${reqId1}`);
 
@@ -631,12 +635,12 @@ test("a message seen live and again in catch-up, and two resumes in a row, deliv
 
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   assert.equal(
-    (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId)).length,
+    (discord.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId)).length,
     1,
     "B must have exactly one request record",
   );
   assert.equal(
-    (discord.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId)).length,
+    (discord.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId)).length,
     1,
     "A must have exactly one reply record",
   );
@@ -858,7 +862,7 @@ test("multi-page window reads all pages in timestamp order while ignoring pre-wi
   }
   for (const ignoredReqId of ["req-too-old", "req-owner-spoof", "req-third-bot-spoof", "req-webhook-spoof"]) {
     assert.equal(
-      (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && m.content.includes(ignoredReqId)),
+      (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(ignoredReqId)),
       false,
       `ignored message ${ignoredReqId} must produce no record`,
     );

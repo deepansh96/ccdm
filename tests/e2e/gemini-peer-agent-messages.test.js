@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -30,6 +31,9 @@ import {
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 import { startThreadSupervisor } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -405,7 +409,7 @@ test("inbound peer request waits behind an active Gemini turn without steering o
 
   await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "beta-win-channel" && m.content.includes(peerReqId)),
+      .some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(peerReqId)),
     () => `win receiver post for ${peerReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
@@ -563,7 +567,7 @@ test("queued owner messages separated by a peer Agent Request never batch across
 
   await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "beta-win-channel" && m.content.includes(peerReqId)),
+      .some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(peerReqId)),
     () => `win receiver post for ${peerReqId}`,
     15000,
   );
@@ -819,8 +823,8 @@ test("while a Gemini session is paused, peer requests are held without ⏳, expi
   await waitFor(
     () => {
       const messages = readState(workspaceA.stateDir).fixtures.discord.messages ?? [];
-      return messages.some((m) => m.channelId === "beta-win-channel" && m.content.includes(expiringId))
-        && messages.some((m) => m.channelId === "beta-win-channel" && m.content.includes(freshId))
+      return messages.some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(expiringId))
+        && messages.some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(freshId))
         && alpha.events.some((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === expiringId && e.outcome === "expired");
     },
     () => `waiting for peer expiry notice for ${expiringId}: ${JSON.stringify(alpha.events)}`,
@@ -934,14 +938,14 @@ test("a Gemini thread session holds an inbound peer request during bootstrap, ex
   // Receiver record lands in MAC_THREAD_ID while bootstrap holds the prompt (no overlap).
   const macRecPost = await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .find((m) => m.channelId === MAC_THREAD_ID && m.content.includes(inReqId)),
+      .find((m) => m.channelId === MAC_THREAD_ID && extractMessageText(m).includes(inReqId)),
     () => `mac thread receiver post for ${inReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
   assert.equal(
-    macRecPost.content.startsWith(`-# ⇄ Agent Request from **beta-win-claude › win-fix @ win** · ${inReqId}`),
+    extractMessageText(macRecPost).startsWith(`-# ⇄ **Agent Request ← beta-win-claude › win-fix @ win** · ${inReqId}`),
     true,
-    macRecPost.content,
+    extractMessageText(macRecPost),
   );
   assert.equal(promptTexts(threadAgyDir).length, 1);
 
@@ -989,12 +993,12 @@ test("a Gemini thread session holds an inbound peer request during bootstrap, ex
   assert.equal(outReqEvent.from.machine, "mac");
 
   const winRecPost = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-    .find((m) => m.channelId === winThreadId && m.content.includes(outReqId));
+    .find((m) => m.channelId === winThreadId && extractMessageText(m).includes(outReqId));
   assert.ok(winRecPost, JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages));
   assert.equal(
-    winRecPost.content.startsWith(`-# ⇄ Agent Request from **alpha-gemini › fix-login @ mac** · ${outReqId}`),
+    extractMessageText(winRecPost).startsWith(`-# ⇄ **Agent Request ← alpha-gemini › fix-login @ mac** · ${outReqId}`),
     true,
-    winRecPost.content,
+    extractMessageText(winRecPost),
   );
 
   // win's thread answers mac's Gemini thread; reply starts a prompt naming win-fix @ win.
