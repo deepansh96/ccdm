@@ -3061,7 +3061,7 @@ async function finalFixesW6(browser) {
     await context.close();
   }
 
-  // ---- Part 3: Narrow header crowding order with PinnedChannels (c1 model -> c2 icon -> c3 NN%; status dot always stays) ----
+  // ---- Part 3: Narrow header crowding order with PinnedChannels (c2 icon -> c3 NN%; model/effort/account always visible & wraps to row 2 cleanly) ----
   {
     const pinsState = {
       version: 2,
@@ -3073,22 +3073,25 @@ async function finalFixesW6(browser) {
       groups: [],
     };
     const {context, page, errors} = await open(browser, {
-      viewport: {width: 1020, height: 760},
+      viewport: {width: 1180, height: 760},
       withPins: true,
       bootPinsFirst: true,
       selected: "201",
       store: {PinnedChannels: {state: pinsState}, AgentsPanel: {state: {collapsed: true}}},
-      wait: 300,
+      wait: 700,
     });
     const crowd = await page.evaluate(() => {
       const s = document.querySelector(".ap-strip");
       const mod = s.querySelector(".ap-strip-model");
       const wbTxt = s.querySelector(".ap-wb-txt");
       const wbIco = s.querySelector(".ap-wb-ico");
-      const pc = document.querySelector(".pc-root");
-      const r = n => { const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height)}; };
+      const pcRow = document.querySelector(".pc-row.pc-on");
+      const hdr = document.querySelector('section[class*="title_"]');
+      const ch = document.querySelector('div[class*="children_"]');
+      const r = n => { if (!n) return null; const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height), bottom: Math.round(b.bottom)}; };
       return {
         cls: s.className,
+        role: s.getAttribute("role"),
         hasStatusEl: !!s.querySelector(".ap-strip-st, .ap-strip-dot, .ap-strip-word"),
         modDisplay: getComputedStyle(mod).display,
         modWhiteSpace: getComputedStyle(mod).whiteSpace,
@@ -3097,16 +3100,72 @@ async function finalFixesW6(browser) {
         wbTxtDisplay: getComputedStyle(wbTxt).display,
         wbIcoRect: r(wbIco),
         stripRect: r(s),
-        pinsRect: r(pc),
+        pinsRect: r(pcRow),
+        hdrRect: r(hdr),
+        childrenRect: r(ch),
       };
     });
-    check("W6 header crowding (1020 px + pins): Where was I compacts to icon (c2), model/effort/account stays visible and wraps, no status/dot, zero pin overlap",
-      !crowd.hasStatusEl && crowd.modDisplay !== "none" && crowd.modWhiteSpace === "normal" &&
-      crowd.modText.includes("claude") && crowd.modRect.width > 0 && crowd.modRect.height > 0 &&
-      crowd.cls.includes("ap-strip-c2") && crowd.wbTxtDisplay === "none" && crowd.wbIcoRect.width > 0 &&
-      !overlap(crowd.stripRect, crowd.pinsRect),
+    check("W6 header crowding (1180 px + pins): title stays 1 row, header <= 120px, model stays visible, real .pc-row.pc-on visible with zero overlap",
+      !crowd.hasStatusEl && crowd.role === "group" && crowd.modDisplay !== "none" && crowd.modWhiteSpace === "normal" &&
+      crowd.modText.includes("claude") && crowd.modRect.width >= 80 && crowd.modRect.height > 0 &&
+      crowd.wbIcoRect.width > 0 && crowd.childrenRect && crowd.childrenRect.height <= 40 &&
+      crowd.hdrRect && crowd.hdrRect.height <= 120 &&
+      crowd.pinsRect && crowd.pinsRect.width > 0 && !overlap(crowd.stripRect, crowd.pinsRect),
       JSON.stringify(crowd));
+
+    // Where was I card clears grown header completely (no header overlap)
+    await page.locator(".ap-strip .ap-where-btn").click();
+    await page.waitForTimeout(120);
+    const whereClear = await page.evaluate(() => {
+      const hdr = document.querySelector('section[class*="title_"]').getBoundingClientRect();
+      const w = document.querySelector(".ap-where").getBoundingClientRect();
+      return {hdrBottom: Math.round(hdr.bottom), whereTop: Math.round(w.top)};
+    });
+    check("W6 grown header: Where was I card sits cleanly below header bottom",
+      whereClear.whereTop >= whereClear.hdrBottom, JSON.stringify(whereClear));
     check("no page errors (W6 narrow header crowding)", errors.length === 0, errors.join("; "));
+    await context.close();
+  }
+
+  // ---- Part 4: Narrow docked mode (1180 px attached) wraps cleanly to row 2 (no 500px blowup) and recovers on detach ----
+  {
+    const {context, page, errors} = await open(browser, {
+      viewport: {width: 1180, height: 760},
+      selected: "204",
+      store: {AgentsPanel: {state: {collapsed: false, mode: "attached"}}},
+      wait: 300,
+    });
+    const docked = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const mod = s.querySelector(".ap-strip-model");
+      const hdr = document.querySelector('section[class*="title_"]');
+      const tb = document.querySelector('[class*="toolbar_"]');
+      const r = n => { const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height)}; };
+      return {cls: s.className, maxW: parseInt(s.style.maxWidth, 10) || 0, hdrRect: r(hdr), stripRect: r(s), modRect: r(mod), tbRect: r(tb)};
+    });
+    check("W6 narrow docked (1180 px): wraps to row 2 cleanly (header <= 120px, readable model width, zero toolbar overlap)",
+      docked.cls.includes("ap-strip-wrapped") && docked.hdrRect.height <= 120 &&
+      docked.modRect.width >= 100 && !overlap(docked.stripRect, docked.tbRect),
+      JSON.stringify(docked));
+
+    // Detach to float -> fitStrip() runs immediately and widens maxWidth (no stale narrow cap)
+    await page.locator('[data-act="mode"]').click();
+    await page.waitForTimeout(200);
+    const detached = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const hdr = document.querySelector('section[class*="title_"]');
+      return {cls: s.className, maxW: parseInt(s.style.maxWidth, 10) || 0, hdrH: Math.round(hdr.getBoundingClientRect().height)};
+    });
+    await page.setViewportSize({width: 1320, height: 760});
+    await page.waitForTimeout(200);
+    const wide = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const hdr = document.querySelector('section[class*="title_"]');
+      return {cls: s.className, hdrH: Math.round(hdr.getBoundingClientRect().height)};
+    });
+    check("W6 dock detach & widen: fitStrip updates immediately on detach and unwraps cleanly at 1320 px",
+      detached.maxW > docked.maxW + 200 && !wide.cls.includes("ap-strip-wrapped") && wide.hdrH <= 60, JSON.stringify({dockedMaxW: docked.maxW, detached, wide}));
+    check("no page errors (W6 narrow docked & detach)", errors.length === 0, errors.join("; "));
     await context.close();
   }
 }
