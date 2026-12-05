@@ -13,7 +13,7 @@ edges:
     condition: when restarting a project the user confirmed
   - target: context/discord-security.md
     condition: when handing a login URL or code to the user
-last_updated: 2026-11-10
+last_updated: 2026-12-05
 ---
 
 # Manage A Claude Home Login
@@ -42,7 +42,7 @@ Run them with the Bash tool from the CCDM checkout.
      hashed Keychain item and a project with no `claude_home` reads the plain one
      (see Gotchas).
    - Windows: both kinds read the same `.credentials.json` in `~/.claude`.
-2. Status only, no mutation: `CLAUDE_CONFIG_DIR=<home> claude auth status`. It
+2. Status only, no mutation: `CLAUDE_CONFIG_DIR=<home> claude auth status`. If creating a brand-new Claude home, ensure `<home>/CLAUDE.md` is symlinked to the machine's global `AGENTS.md` instruction file (on Windows, symlink or hard link/synced copy) before starting sessions. It
    prints `loggedIn`, `authMethod`, `configDirectory` (confirms which home was
    checked), and for claude.ai logins the email, org, and `subscriptionType`.
    For `~/.claude`, also run `claude auth status` without the variable to check

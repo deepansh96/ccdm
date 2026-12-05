@@ -31,6 +31,14 @@ Every registry read-modify-write holds one cross-process lock, the `registry.jso
 
 Never print tokens. Treat missing project `type` as `claude`. Name a session by its exact `screen_name`; `scripts/ccdm` targets it exactly on both OSes. Expand home paths before comparing them.
 
+## Account Home Global Instructions
+
+Whenever a new account home is created for any provider, link the machine's canonical global `AGENTS.md` instruction file into the new home before using it, so every account home automatically loads the global instructions:
+- Claude (`CLAUDE_CONFIG_DIR`): `<claude_home>/CLAUDE.md` → symlink to the global `AGENTS.md`
+- Codex (`CODEX_HOME`): `<codex_home>/AGENTS.md` → symlink to the global `AGENTS.md`
+- Gemini (`HOME` for `agy`): `<gemini_home>/.gemini/AGENTS.md` → symlink to the global `AGENTS.md` (Antigravity CLI loads `$HOME/.gemini/AGENTS.md` and `$HOME/.gemini/GEMINI.md` automatically, not `CLAUDE.md`)
+- Windows: use a symlink where Developer Mode / privilege allows, otherwise a hard link or synced copy. Never copy or expose credentials when linking instructions.
+
 ## Session Host
 
 Every session runs in a session host. `scripts/ccdm` reaches it through one session-host API, so each lifecycle command below is the same on macOS and Windows. Run them with the Bash tool from the CCDM checkout.
