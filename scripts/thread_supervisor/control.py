@@ -171,8 +171,10 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
 
     A provider or account override starts a fresh provider conversation, as
     the same change does through `/config`; model and effort alone keep the
-    current conversation and restart with `--resume`. ``keep_history`` copies
-    a Claude conversation into the new account home and resumes it there.
+    current conversation and restart with `--resume`. ``keep_history`` transfers
+    a Claude conversation into the new account home, verifies the copy, resumes
+    it there, and removes the original transcript once the resumed session is
+    live and re-verified.
     """
     if flags is not None and not isinstance(flags, dict):
         return _error("invalid", "flags must be an object")
@@ -224,9 +226,10 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
     updates = {**changes, "pending_config": None}
     if fresh:
         updates["provider_conversation_id"] = None
+    migration = None
     if keep_history:
         try:
-            history.migrate_claude_history(
+            migration = history.migrate_claude_history(
                 state_dir=context.state_dir,
                 thread_id=row["thread_id"],
                 project_path=project_path,
@@ -236,12 +239,19 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
             )
         except (OSError, history.HistoryMigrationError) as error:
             # The stopped session still belongs to the old account; bring it
-            # back rather than leave a running thread down after a copy failure.
+            # back rather than leave a running thread down after a transfer failure.
             if was_running:
                 boot.start(context, store.thread(context.db, row["thread_id"]), None, starter="")
             return _error("failed", str(error))
         updates["provider_home"] = str(target_home)
     store.update(context.db, row["thread_id"], **updates)
+    if keep_history and migration is not None:
+        try:
+            history.stage_source_cleanup(context.state_dir, row["thread_id"], migration)
+        except OSError:
+            pass
+    elif fresh:
+        history.clear_source_cleanup(context.state_dir, row["thread_id"])
     if fresh or keep_history:
         reminders.emit(context, "conversation_reset", row)
         turns.reset(context, row["thread_id"])
@@ -249,7 +259,7 @@ def restart_thread(context, row, flags: dict | None, keep_history: bool = False)
     if fresh:
         message = f"Settings saved: {listed}. Starting a fresh conversation in this thread."
     elif keep_history:
-        message = f"Settings saved: {listed}. Copying this conversation to the new account and resuming it here."
+        message = f"Settings saved: {listed}. Moving this conversation to the new account and resuming it here."
     else:
         message = f"Settings saved: {listed}. Restarting this thread's session."
     try:

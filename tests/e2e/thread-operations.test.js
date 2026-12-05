@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -339,8 +340,13 @@ test("threads.sh restart can switch a Claude account with its history and resume
   const launch = launches(workspace, THREAD_ID)[1];
   assert.equal(resumeArg(launch), conversationId);
   assert.equal(launch.env.CLAUDE_CONFIG_DIR, path.join(workspace.homeDir, ".claude-work"));
-  assert.equal(fs.readFileSync(source, "utf8"), "{\"source\":\"latest\"}\n");
+  assert.equal(fs.existsSync(source), false, "the original transcript should be removed once resumed live and verified");
   assert.equal(fs.readFileSync(target, "utf8"), "{\"source\":\"latest\"}\n");
+  assert.equal(
+    fs.existsSync(path.join(supervisorStateDir(workspace), "pending-history-cleanups", `${THREAD_ID}.json`)),
+    false,
+    "the pending cleanup marker should be removed after cleanup",
+  );
   const backups = path.join(supervisorStateDir(workspace), "account-switch-backups", THREAD_ID);
   const preserved = fs.readdirSync(backups, { recursive: true })
     .map(entry => path.join(backups, entry.toString()))
@@ -348,7 +354,67 @@ test("threads.sh restart can switch a Claude account with its history and resume
   assert.ok(preserved, "the replaced target transcript should be backed up");
   assert.equal(fs.readFileSync(preserved, "utf8"), "{\"target\":\"stale\"}\n");
   assert.match(notices(workspace, THREAD_ID).at(-1).content,
-    /Settings saved: account work\. Copying this conversation to the new account and resuming it here\./);
+    /Settings saved: account work\. Moving this conversation to the new account and resuming it here\./);
+});
+
+test("history transfer verification keeps source on mismatch, wrong session, or same home, and removes source when target has appended turns", async () => {
+  const workspace = operationsWorkspace();
+  const probe = spawnSync(PYTHON, ["-c", [
+    "import pathlib, sys",
+    "sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / 'scripts'))",
+    "from thread_supervisor import history",
+    "root = pathlib.Path(sys.argv[2])",
+    "state = root / 'state'",
+    "project = str(root / 'proj')",
+    "src_home = root / 'home-a'",
+    "dst_home = root / 'home-b'",
+    "src_home.mkdir(parents=True); dst_home.mkdir(parents=True)",
+    "from ccdmlib.cli._launch import transcript_paths",
+    "def seed(home, sid, text):",
+    "    p = pathlib.Path(transcript_paths(str(home), project, sid)[0])",
+    "    p.parent.mkdir(parents=True, exist_ok=True)",
+    "    p.write_text(text, encoding='utf-8')",
+    "    return p",
+    "# 1. Target with appended turns passes prefix SHA-256 verification and removes source",
+    "s1 = seed(src_home, 'sess-1', '{\"turn\":1}\\n')",
+    "m1 = history.migrate_claude_history(state_dir=state, thread_id='t1', project_path=project, session_id='sess-1', source_home=src_home, target_home=dst_home)",
+    "assert m1['same_file'] is False and s1.is_file(), 'source must stay until live'",
+    "history.stage_source_cleanup(state, 't1', m1)",
+    "t1 = pathlib.Path(m1['target'])",
+    "with t1.open('a', encoding='utf-8') as f: f.write('{\"turn\":2}\\n')",
+    "assert history.finalize_source_cleanup(state, 't1', active_home=str(dst_home), active_session_id='sess-1') is True",
+    "assert not s1.exists() and '{\"turn\":2}' in t1.read_text(encoding='utf-8')",
+    "# 2. Corrupted target keeps source intact",
+    "s2 = seed(src_home, 'sess-2', '{\"turn\":1}\\n')",
+    "m2 = history.migrate_claude_history(state_dir=state, thread_id='t2', project_path=project, session_id='sess-2', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't2', m2)",
+    "pathlib.Path(m2['target']).write_text('{\"corrupted\":true}\\n', encoding='utf-8')",
+    "assert history.finalize_source_cleanup(state, 't2', active_home=str(dst_home), active_session_id='sess-2') is False",
+    "assert s2.is_file()",
+    "# 3. Source modified after transfer keeps source intact",
+    "s3 = seed(src_home, 'sess-3', '{\"turn\":1}\\n')",
+    "m3 = history.migrate_claude_history(state_dir=state, thread_id='t3', project_path=project, session_id='sess-3', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't3', m3)",
+    "s3.write_text('{\"turn\":1}\\n{\"newer\":true}\\n', encoding='utf-8')",
+    "assert history.finalize_source_cleanup(state, 't3', active_home=str(dst_home), active_session_id='sess-3') is False",
+    "assert s3.is_file()",
+    "# 4. Changed home or session id keeps source intact",
+    "s4 = seed(src_home, 'sess-4', '{\"turn\":1}\\n')",
+    "m4 = history.migrate_claude_history(state_dir=state, thread_id='t4', project_path=project, session_id='sess-4', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't4', m4)",
+    "assert history.finalize_source_cleanup(state, 't4', active_home=str(src_home), active_session_id='sess-4') is False",
+    "assert s4.is_file()",
+    "# 5. Same home switch never stages cleanup or deletes source",
+    "s5 = seed(src_home, 'sess-5', '{\"turn\":1}\\n')",
+    "m5 = history.migrate_claude_history(state_dir=state, thread_id='t5', project_path=project, session_id='sess-5', source_home=src_home, target_home=src_home)",
+    "assert m5['same_file'] is True",
+    "history.stage_source_cleanup(state, 't5', m5)",
+    "assert history.finalize_source_cleanup(state, 't5', active_home=str(src_home), active_session_id='sess-5') is False",
+    "assert s5.is_file()",
+    "print('HISTORY_VERIFY_OK')",
+  ].join("\n"), workspace.repoDir, workspace.tmpDir], { encoding: "utf8" });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  assert.match(probe.stdout, /^HISTORY_VERIFY_OK$/m);
 });
 
 test("threads.sh restart --keep-history restores a live session on copy failure and leaves a stopped thread stopped", async () => {
