@@ -309,6 +309,7 @@ const runbookFiles = [
   ".mex/patterns/setup-chatgpt-codex-account.md",
   ".mex/patterns/setup-deepseek-codex.md",
   ".mex/patterns/setup-mimo-codex.md",
+  ".mex/patterns/setup-openrouter-codex.md",
   ".mex/patterns/setup-peer-machines.md",
 ];
 
@@ -617,6 +618,7 @@ test("the Codex home helpers' runbook gives Windows a command and no pending mar
   for (const [file, helper] of [
     [".mex/patterns/setup-deepseek-codex.md", "setup-codex-deepseek.py"],
     [".mex/patterns/setup-mimo-codex.md", "setup-codex-mimo.py"],
+    [".mex/patterns/setup-openrouter-codex.md", "setup-codex-openrouter.py"],
   ]) {
     const source = fs.readFileSync(file, "utf8");
     assert.match(source, new RegExp(`macOS: \`python3 scripts/${escape(helper)} `), `${file} lost its macOS command`);
@@ -625,7 +627,7 @@ test("the Codex home helpers' runbook gives Windows a command and no pending mar
     assert.doesNotMatch(source, /Windows: pending/);
   }
   const setup = fs.readFileSync(".mex/context/setup.md", "utf8");
-  assert.match(setup, /Windows: `python scripts\/setup-codex-mimo\.py [^\n]*`python scripts\/setup-codex-deepseek\.py /);
+  assert.match(setup, /Windows: `python scripts\/setup-codex-mimo\.py [^\n]*`python scripts\/setup-codex-deepseek\.py [^\n]*`python scripts\/setup-codex-openrouter\.py /);
   assert.match(setup, /`scripts\/ccdm transcribe "<audio path>"`/);
   assert.doesNotMatch(setup, /#246/);
 });
