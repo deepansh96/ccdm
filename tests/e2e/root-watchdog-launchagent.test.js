@@ -85,6 +85,7 @@ test("installer renders a secret-free Claude root watchdog LaunchAgent and loads
   assert.equal(agent.WorkingDirectory, repo);
   assert.equal(agent.RunAtLoad, true);
   assert.equal(agent.StartInterval, 45);
+  assert.equal(agent.AbandonProcessGroup, true);
   assert.equal(agent.Umask, 63);
   assert.deepEqual(agent.ProgramArguments.slice(1), [
     path.join(repo, "scripts", "ccdm.py"),
@@ -219,6 +220,19 @@ test("a failing preflight, symlinked state dir, or invalid options refuse instal
   const roRes = await install(workspace, [], { CCDM_ROOT_WATCHDOG_STATE_DIR: roDir });
   assert.equal(roRes.exitCode, 2, roRes.stderr || roRes.stdout);
   assert.match(roRes.stderr, /mode 0500/);
+
+  // A template missing AbandonProcessGroup is refused before loading.
+  const noAbandonWorkspace = rootWorkspace();
+  await routerWithWebhooks(noAbandonWorkspace, ["demo"]);
+  const templateFile = path.join(noAbandonWorkspace.repoDir, "scripts", "com.ccdm.root-watchdog.plist.in");
+  const withoutKey = fs.readFileSync(templateFile, "utf8")
+    .replace("<key>AbandonProcessGroup</key>\n<true/>\n", "");
+  fs.writeFileSync(templateFile, withoutKey);
+  const noAbandon = await install(noAbandonWorkspace);
+  assert.equal(noAbandon.exitCode, 1, noAbandon.stderr || noAbandon.stdout);
+  assert.match(noAbandon.stderr, /AbandonProcessGroup/);
+  assert.deepEqual(readState(noAbandonWorkspace.stateDir).fixtures.launchctl.invocations, []);
+  assert.equal(fs.existsSync(plistPath(noAbandonWorkspace)), false);
 });
 
 test("a failed replacement load restores the previous plist and loaded LaunchAgent", async () => {

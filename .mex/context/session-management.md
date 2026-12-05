@@ -132,7 +132,7 @@ Root restarts itself with `scripts/ccdm restart-root` (root Claude) or `scripts/
 
 `scripts/ccdm root-watchdog` (`check`, `status`, `enable`, `disable`, `preflight`) monitors root against `node scripts/router.js status --json` on both OSes: when the Router gateway is `ready` and no `root` session has been connected for `--grace-period` (default 90 s), `check` invokes `scripts/ccdm restart-root` under a single-instance private file lock, respecting a private `disabled` marker, cooldown, and exponential failure and flap backoff in `<state_root>/root-watchdog/state.json` (reset once root stays connected).
 
-- macOS: `scripts/install-root-watchdog.sh [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--grace-period <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]` validates with read-only preflight and installs the secret-free `com.ccdm.root-watchdog` LaunchAgent (`StartInterval` default 60 s) with rollback on failed `launchctl load`.
+- macOS: `scripts/install-root-watchdog.sh [--provider claude|codex] [--channel <id>] [--interval <seconds>] [--grace-period <seconds>] [--cooldown <seconds>] [--max-backoff <seconds>]` validates with read-only preflight and installs the secret-free `com.ccdm.root-watchdog` LaunchAgent (`StartInterval` default 60 s, `AbandonProcessGroup: true` so `launchd` does not kill detached `tmux` sessions when the job exits) with rollback on failed `launchctl load`. (`com.ccdm.thread-supervisor` and the boot root LaunchAgent in `README.md` also set `AbandonProcessGroup: true` for the same reason.)
 - Windows: pending (#446) — a Task Scheduler wrapper under `scripts/ccdm install-service` is not wired yet; run `scripts/ccdm root-watchdog check` directly or from a user task.
 
 ## Registration

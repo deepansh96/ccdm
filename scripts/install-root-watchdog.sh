@@ -435,6 +435,8 @@ try:
         invalid("ProgramArguments must run the resolved root-watchdog check command")
     if parsed.get("RunAtLoad") is not True or parsed.get("StartInterval") != interval_seconds:
         invalid("the watchdog must run at load and on the configured StartInterval")
+    if parsed.get("AbandonProcessGroup") is not True:
+        invalid("AbandonProcessGroup must be true so launchd does not kill tmux sessions when root-watchdog exits")
     if parsed.get("Umask") != 63:
         invalid("Umask must be 63 (0077)")
     environment = parsed.get("EnvironmentVariables")

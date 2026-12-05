@@ -1172,7 +1172,7 @@ test("the macOS sections of the README are still there", () => {
     assert.ok(lines.includes(heading), `README.md lost "${heading}"`);
   }
   for (const phrase of ["./setup.sh", "scripts/install-router-service.sh", "./restart-root-agent.sh", "brew install tmux",
-    "launchctl load ~/Library/LaunchAgents/com.claude.root-agent.plist"]) {
+    "launchctl load ~/Library/LaunchAgents/com.claude.root-agent.plist", "<key>AbandonProcessGroup</key>"]) {
     assert.ok(operatorReadme.includes(phrase), `README.md lost "${phrase}"`);
   }
 });
