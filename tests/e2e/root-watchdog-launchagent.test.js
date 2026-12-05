@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import nodeTest from "node:test";
@@ -15,7 +15,7 @@ import {
 } from "./support/router.js";
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
-import { cleanup } from "./support/teardown.js";
+import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 const test = suiteTest(nodeTest, import.meta.url);
 
@@ -85,6 +85,45 @@ test("installer renders a secret-free Claude root watchdog LaunchAgent and loads
   assert.equal(agent.WorkingDirectory, repo);
   assert.equal(agent.RunAtLoad, true);
   assert.equal(agent.StartInterval, 45);
+  assert.equal(agent.AbandonProcessGroup, true);
+
+  // Because AbandonProcessGroup keeps launchd from reaping descendants on unload,
+  // SIGTERM to root-watchdog must terminate and reap an in-flight restart-root child.
+  const fakeRoot = path.join(workspace.tmpDir, "sigterm-fake-root");
+  const pidFile = path.join(fakeRoot, "child.pid");
+  fs.mkdirSync(path.join(fakeRoot, "scripts"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeRoot, "scripts", "ccdm.py"),
+    `import os, pathlib, time\ntmp = pathlib.Path(${JSON.stringify(`${pidFile}.tmp`)})\ntmp.write_text(str(os.getpid()), encoding="utf-8")\nos.replace(tmp, ${JSON.stringify(pidFile)})\ntime.sleep(60)\n`,
+  );
+  const runnerScript = [
+    "import pathlib, sys",
+    `sys.path.insert(0, ${JSON.stringify(path.join(workspace.repoDir, "scripts"))})`,
+    "from ccdmlib.cli import root_watchdog",
+    `root_watchdog._run_restart_root(pathlib.Path(${JSON.stringify(fakeRoot)}), "claude", None)`,
+  ].join("\n");
+  const parent = spawn(PYTHON, ["-c", runnerScript], { stdio: ["ignore", "pipe", "pipe"] });
+  let childPid = null;
+  registerTeardownCallback(() => {
+    try { parent.kill("SIGKILL"); } catch {}
+    if (childPid) {
+      try { process.kill(childPid, "SIGKILL"); } catch {}
+    }
+  });
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !fs.existsSync(pidFile)) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(fs.existsSync(pidFile), "fake restart-root child never started");
+  childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  parent.kill("SIGTERM");
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("parent did not exit after SIGTERM")), 8000);
+    parent.once("exit", (code) => { clearTimeout(timer); resolve(code); });
+  });
+  assert.equal(exitCode, 143, "watchdog should exit 128+SIGTERM after terminating child");
+  assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" }, "restart-root child must not be orphaned");
   assert.equal(agent.Umask, 63);
   assert.deepEqual(agent.ProgramArguments.slice(1), [
     path.join(repo, "scripts", "ccdm.py"),
@@ -219,6 +258,19 @@ test("a failing preflight, symlinked state dir, or invalid options refuse instal
   const roRes = await install(workspace, [], { CCDM_ROOT_WATCHDOG_STATE_DIR: roDir });
   assert.equal(roRes.exitCode, 2, roRes.stderr || roRes.stdout);
   assert.match(roRes.stderr, /mode 0500/);
+
+  // A template missing AbandonProcessGroup is refused before loading.
+  const noAbandonWorkspace = rootWorkspace();
+  await routerWithWebhooks(noAbandonWorkspace, ["demo"]);
+  const templateFile = path.join(noAbandonWorkspace.repoDir, "scripts", "com.ccdm.root-watchdog.plist.in");
+  const withoutKey = fs.readFileSync(templateFile, "utf8")
+    .replace("<key>AbandonProcessGroup</key>\n<true/>\n", "");
+  fs.writeFileSync(templateFile, withoutKey);
+  const noAbandon = await install(noAbandonWorkspace);
+  assert.equal(noAbandon.exitCode, 1, noAbandon.stderr || noAbandon.stdout);
+  assert.match(noAbandon.stderr, /AbandonProcessGroup/);
+  assert.deepEqual(readState(noAbandonWorkspace.stateDir).fixtures.launchctl.invocations, []);
+  assert.equal(fs.existsSync(plistPath(noAbandonWorkspace)), false);
 });
 
 test("a failed replacement load restores the previous plist and loaded LaunchAgent", async () => {

@@ -27,6 +27,8 @@
 <true/>
 <key>StartInterval</key>
 <integer>__INTERVAL_SECONDS__</integer>
+<key>AbandonProcessGroup</key>
+<true/>
 <key>Umask</key>
 <integer>63</integer>
 <key>EnvironmentVariables</key>

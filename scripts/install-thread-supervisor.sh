@@ -178,6 +178,8 @@ try:
         invalid("ProgramArguments must run the resolved supervised worker")
     if parsed.get("RunAtLoad") is not True or parsed.get("KeepAlive") != {"SuccessfulExit": False}:
         invalid("the worker must start at load and relaunch only after an unsuccessful exit")
+    if parsed.get("AbandonProcessGroup") is not True:
+        invalid("AbandonProcessGroup must be true so launchd does not kill tmux sessions if the supervisor stops")
     environment = parsed.get("EnvironmentVariables")
     if not isinstance(environment, dict) or set(environment) != allowed_environment:
         invalid("EnvironmentVariables must contain only the node path, PATH, and the Router state directory")

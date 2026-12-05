@@ -1111,6 +1111,8 @@ cat > ~/Library/LaunchAgents/com.claude.root-agent.plist << 'EOF'
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>StandardOutPath</key>
     <string>/tmp/claude-root-agent.log</string>
     <key>StandardErrorPath</key>
@@ -1133,6 +1135,7 @@ launchctl list | grep claude        # verify
 Replace `/path/to/ccdm` and `/Users/YOU` with your own paths. To unload: `launchctl unload ~/Library/LaunchAgents/com.claude.root-agent.plist`.
 
 - The launcher exits non-zero while the Router is not answering, which can happen right after login. The `KeepAlive` and `ThrottleInterval` keys make launchd retry every 30 seconds until one launch succeeds.
+- `AbandonProcessGroup` must be `true`: if no `tmux` server is running yet at login, `tmux` starts inside the LaunchAgent's process group, and without `AbandonProcessGroup` macOS `launchd` kills `tmux` and `root_agent` the instant the launcher script exits `0`. (`scripts/install-root-watchdog.sh` and `scripts/install-thread-supervisor.sh` set `AbandonProcessGroup` to `true` for the same reason.)
 - To start root as Codex, point `ProgramArguments` at `restart-root-codex-agent.sh`.
 - Project sessions are not started automatically. After a reboot, message root with `start <project>` for each.
 - This LaunchAgent starts a detached tmux session; it does not supervise root afterwards. A successful launchd exit does not prove root is still connected. Check `node scripts/router.js status` for a live root listener when Discord is online but messages get 💤.
