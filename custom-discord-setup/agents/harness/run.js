@@ -94,7 +94,7 @@ const rect = (page, sel) => page.evaluate(s => {
 function staticChecks() {
   const code = SRC.replace(/const CSS = `[\s\S]*?`;/, "");
   const css = (SRC.match(/const CSS = `([\s\S]*?)`;/) || [])[1] || "";
-  check("metadata: @name AgentsPanel @version 1.5.2", /@name AgentsPanel\b/.test(SRC) && /@version 1\.5\.2\b/.test(SRC));
+  check("metadata: @name AgentsPanel @version 1.5.3", /@name AgentsPanel\b/.test(SRC) && /@version 1\.5\.3\b/.test(SRC));
   check("source: no innerHTML / outerHTML / insertAdjacentHTML / document.write", !/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(code));
   check("source: no network APIs", !/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|BdApi\.Net|https?:\/\/(?!www\.w3\.org)/.test(code));
   check("source: only fs and path via require()", [...code.matchAll(/\brequire\(["']([^"']+)["']\)/g)].map(m => m[1]).sort().join(",") === "fs,path");
@@ -496,20 +496,37 @@ async function stripAndCompactRules(browser) {
     const s = document.querySelector(".ap-strip");
     if (!s) return null;
     const ctx = s.querySelector(".ap-ctx");
+    const mod = s.querySelector(".ap-strip-model");
+    const logo = mod ? mod.querySelector("svg.ap-strip-logo") : null;
+    const txt = mod ? mod.querySelector(".ap-strip-model-txt") : null;
+    const lr = logo ? logo.getBoundingClientRect() : null;
+    const tr = txt ? txt.getBoundingClientRect() : null;
     return {
       kind: s.getAttribute("data-kind"),
       status: s.getAttribute("data-status"),
       hasStatusEl: !!s.querySelector(".ap-strip-st, .ap-strip-dot, .ap-strip-word"),
-      model: s.querySelector(".ap-strip-model") ? s.querySelector(".ap-strip-model").textContent : null,
+      model: mod ? mod.textContent : null,
+      modelTitle: mod ? mod.title : null,
+      modelAria: mod ? mod.getAttribute("aria-label") : null,
+      logoProvider: logo ? logo.getAttribute("data-provider") : null,
+      logoWidth: lr ? Math.round(lr.width) : 0,
+      logoHeight: lr ? Math.round(lr.height) : 0,
+      logoDeltaY: lr && tr ? Math.abs((lr.top + lr.height / 2) - (tr.top + tr.height / 2)) : null,
+      logoShapes: logo ? logo.querySelectorAll("path, circle").length : 0,
+      logoHasGrad: logo ? !!logo.querySelector("linearGradient") : false,
       ctxClass: ctx ? ctx.className : null,
       ctxPct: ctx ? ctx.querySelector(".ap-ctx-pct").textContent : null,
     };
   });
 
-  // 204: working, full model label (no status text/dot), green 52%
+  // 204: working (claude), inline Claude SVG logo, drops redundant 'claude ·' prefix, keeps provider in tooltip/aria, green 52%
   let s = await stripInfo();
-  check("strip (working): no status/dot, full model label, green 52%",
-    s && !s.hasStatusEl && s.status === "working" && s.model === "claude · opus-4-5 · high · work-max" && s.ctxClass.includes("ap-ctx-ok") && s.ctxPct === "52%", JSON.stringify(s));
+  check("strip (working, claude): inline Claude SVG logo aligned, drops 'claude ·' prefix, keeps provider in title/aria, green 52%",
+    s && !s.hasStatusEl && s.status === "working" &&
+    s.logoProvider === "claude" && s.logoWidth === 14 && s.logoHeight === 14 && s.logoShapes >= 2 && s.logoDeltaY <= 2 &&
+    s.model === "opus-4-5 · high · work-max" &&
+    s.modelTitle === "claude · opus-4-5 · high · work-max" && s.modelAria === "claude · opus-4-5 · high · work-max" &&
+    s.ctxClass.includes("ap-ctx-ok") && s.ctxPct === "52%", JSON.stringify(s));
 
   // Item 11: clicking context bar while WORKING inserts "queue compact using tmux send keys" without sending!
   await page.locator(".ap-strip .ap-ctx").click();
@@ -535,11 +552,24 @@ async function stripAndCompactRules(browser) {
   check("compact click while not working inserts '/compact' without sending",
     comp.last && comp.last.text === "/compact" && comp.sends === 0, JSON.stringify(comp));
 
-  // 202: your-turn (stopped) -> no status/dot, red 88%
+  // 202: your-turn (stopped, codex) -> OpenAI bloom SVG logo, drops redundant 'codex ·', red 88%
   await page.evaluate(() => window.__selectChannel("202"));
   s = await stripInfo();
-  check("strip (your-turn stopped): no status/dot, full model label, red 88%",
-    s && !s.hasStatusEl && s.status === "your-turn" && s.model && s.ctxClass.includes("ap-ctx-red") && s.ctxPct === "88%", JSON.stringify(s));
+  check("strip (your-turn stopped, codex): inline Codex SVG logo aligned, drops 'codex ·', keeps provider in title/aria, red 88%",
+    s && !s.hasStatusEl && s.status === "your-turn" &&
+    s.logoProvider === "codex" && s.logoWidth === 14 && s.logoHeight === 14 && s.logoShapes >= 1 && s.logoDeltaY <= 2 &&
+    s.model === "gpt-5-codex · high · dev-pro" &&
+    s.modelTitle.startsWith("codex · gpt-5-codex · high · dev-pro") && s.modelAria === "codex · gpt-5-codex · high · dev-pro" &&
+    s.ctxClass.includes("ap-ctx-red") && s.ctxPct === "88%", JSON.stringify(s));
+
+  // 205: working (gemini) -> Gemini 4-point sparkle SVG logo with gradient, drops redundant 'gemini ·'
+  await page.evaluate(() => window.__selectChannel("205"));
+  s = await stripInfo();
+  check("strip (working, gemini): inline Gemini sparkle SVG logo aligned, drops 'gemini ·', keeps provider in title/aria",
+    s && !s.hasStatusEl && s.status === "working" &&
+    s.logoProvider === "gemini" && s.logoWidth === 14 && s.logoHeight === 14 && s.logoHasGrad && s.logoShapes >= 1 && s.logoDeltaY <= 2 &&
+    s.model === "2.5-pro · medium · gcp-1" &&
+    s.modelTitle === "gemini · 2.5-pro · medium · gcp-1" && s.modelAria === "gemini · 2.5-pro · medium · gcp-1", JSON.stringify(s));
 
   // 208: stuck -> data-status="stuck", no status/dot
   await page.evaluate(() => window.__selectChannel("208"));
@@ -571,15 +601,42 @@ async function stripAndCompactRules(browser) {
   s = await stripInfo();
   check("strip (idle): data-status='idle', no status/dot", s && !s.hasStatusEl && s.status === "idle", JSON.stringify(s));
 
-  // Item 10: project channel 301 (with context_pct=61) -> strip shows ONLY context %, no status/model, clicks /compact
+  // Item 10: project channel 301 (with context_pct=61) -> strip shows ONLY context %, no status/model/logo, clicks /compact
   await page.evaluate(() => { document.getElementById("main-box").textContent = ""; window.__selectChannel("301"); });
   s = await stripInfo();
-  check("strip (project channel with context.json): shows ONLY context % (61%), no status or model",
-    s && s.kind === "channel" && !s.hasStatusEl && s.model === null && s.ctxPct === "61%", JSON.stringify(s));
+  check("strip (project channel with context.json): shows ONLY context % (61%), no status, logo or model",
+    s && s.kind === "channel" && !s.hasStatusEl && s.model === null && s.logoProvider === null && s.ctxPct === "61%", JSON.stringify(s));
   await page.locator(".ap-strip .ap-ctx").click();
   await page.waitForTimeout(80);
   const chanInsert = await page.evaluate(() => window.__inserts[window.__inserts.length - 1]);
   check("project channel context click inserts '/compact'", chanInsert && chanInsert.text === "/compact", JSON.stringify(chanInsert));
+
+  // Provider-only thread (no model/effort/account) still renders [logo] <provider>, and unknown provider renders fallback glyph + keeps provider text
+  const edgeData = JSON.parse(FIXTURE_RAW);
+  edgeData.conversations.push(
+    {
+      channel_id: "290", parent_channel_id: "1001", project: "edge", name: "provider-only",
+      kind: "thread", provider: "claude", account: null, model: null, effort: null,
+      session: "live", status: "idle", context_pct: 20,
+    },
+    {
+      channel_id: "291", parent_channel_id: "1001", project: "edge", name: "unknown-provider",
+      kind: "thread", provider: "deepseek", account: "ds-1", model: "deepseek-r1", effort: "high",
+      session: "live", status: "working", context_pct: 40,
+    }
+  );
+  await page.evaluate(raw => { window.__setFile(raw, 5500); window.plugin.tick(); window.__selectChannel("290"); }, JSON.stringify(edgeData));
+  s = await stripInfo();
+  check("strip (provider-only thread): shows [logo] claude rather than empty string",
+    s && s.logoProvider === "claude" && s.logoWidth === 14 && s.logoDeltaY <= 2 &&
+    s.model === "claude" && s.modelTitle === "claude" && s.modelAria === "claude", JSON.stringify(s));
+
+  await page.evaluate(() => window.__selectChannel("291"));
+  s = await stripInfo();
+  check("strip (unknown provider): shows fallback glyph SVG and preserves provider name in pill text",
+    s && s.logoProvider === "unknown" && s.logoWidth === 14 && s.logoShapes >= 2 && s.logoDeltaY <= 2 &&
+    s.model === "deepseek · deepseek-r1 · high · ds-1" && s.modelTitle === "deepseek · deepseek-r1 · high · ds-1", JSON.stringify(s));
+  await page.evaluate(raw => { window.__setFile(raw, 6000); window.plugin.tick(); }, FIXTURE_RAW);
 
   // Item 10: project channel 302 (no context.json) -> nothing shown
   await page.evaluate(() => window.__selectChannel("302"));
@@ -3083,12 +3140,16 @@ async function finalFixesW6(browser) {
     const crowd = await page.evaluate(() => {
       const s = document.querySelector(".ap-strip");
       const mod = s.querySelector(".ap-strip-model");
+      const logo = mod.querySelector("svg.ap-strip-logo");
+      const txt = mod.querySelector(".ap-strip-model-txt");
       const wbTxt = s.querySelector(".ap-wb-txt");
       const wbIco = s.querySelector(".ap-wb-ico");
       const pcRow = document.querySelector(".pc-row.pc-on");
       const hdr = document.querySelector('section[class*="title_"]');
       const ch = document.querySelector('div[class*="children_"]');
       const r = n => { if (!n) return null; const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height), bottom: Math.round(b.bottom)}; };
+      const lr = logo ? logo.getBoundingClientRect() : null;
+      const tr = txt ? txt.getBoundingClientRect() : null;
       return {
         cls: s.className,
         role: s.getAttribute("role"),
@@ -3096,6 +3157,10 @@ async function finalFixesW6(browser) {
         modDisplay: getComputedStyle(mod).display,
         modWhiteSpace: getComputedStyle(mod).whiteSpace,
         modText: mod.textContent,
+        modTitle: mod.title,
+        logoProvider: logo ? logo.getAttribute("data-provider") : null,
+        logoRect: r(logo),
+        logoDeltaY: lr && tr ? Math.abs((lr.top + lr.height / 2) - (tr.top + tr.height / 2)) : null,
         modRect: r(mod),
         wbTxtDisplay: getComputedStyle(wbTxt).display,
         wbIcoRect: r(wbIco),
@@ -3105,9 +3170,11 @@ async function finalFixesW6(browser) {
         childrenRect: r(ch),
       };
     });
-    check("W6 header crowding (1180 px + pins): title stays 1 row, header <= 120px, model stays visible, real .pc-row.pc-on visible with zero overlap",
+    check("W6 header crowding (1180 px + pins): title stays 1 row, header <= 120px, provider logo & model visible without overlap",
       !crowd.hasStatusEl && crowd.role === "group" && crowd.modDisplay !== "none" && crowd.modWhiteSpace === "normal" &&
-      crowd.modText.includes("claude") && crowd.modRect.width >= 80 && crowd.modRect.height > 0 &&
+      crowd.logoProvider === "claude" && crowd.logoRect && crowd.logoRect.width === 14 && crowd.logoDeltaY <= 2 &&
+      crowd.modText === "opus-4-5 · high · work-max" && crowd.modTitle.includes("claude") &&
+      crowd.modRect.width >= 80 && crowd.modRect.height > 0 &&
       crowd.wbIcoRect.width > 0 && crowd.childrenRect && crowd.childrenRect.height <= 40 &&
       crowd.hdrRect && crowd.hdrRect.height <= 120 &&
       crowd.pinsRect && crowd.pinsRect.width > 0 && !overlap(crowd.stripRect, crowd.pinsRect),
@@ -3138,13 +3205,26 @@ async function finalFixesW6(browser) {
     const docked = await page.evaluate(() => {
       const s = document.querySelector(".ap-strip");
       const mod = s.querySelector(".ap-strip-model");
+      const logo = mod.querySelector("svg.ap-strip-logo");
+      const txt = mod.querySelector(".ap-strip-model-txt");
       const hdr = document.querySelector('section[class*="title_"]');
       const tb = document.querySelector('[class*="toolbar_"]');
       const r = n => { const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height)}; };
-      return {cls: s.className, maxW: parseInt(s.style.maxWidth, 10) || 0, hdrRect: r(hdr), stripRect: r(s), modRect: r(mod), tbRect: r(tb)};
+      const lr = logo.getBoundingClientRect(), tr = txt.getBoundingClientRect();
+      return {
+        cls: s.className,
+        maxW: parseInt(s.style.maxWidth, 10) || 0,
+        logoProvider: logo.getAttribute("data-provider"),
+        logoDeltaY: Math.abs((lr.top + lr.height / 2) - (tr.top + tr.height / 2)),
+        hdrRect: r(hdr),
+        stripRect: r(s),
+        modRect: r(mod),
+        tbRect: r(tb),
+      };
     });
-    check("W6 narrow docked (1180 px): wraps to row 2 cleanly (header <= 120px, readable model width, zero toolbar overlap)",
+    check("W6 narrow docked (1180 px): wraps to row 2 cleanly with aligned provider logo (header <= 120px, readable model width, zero toolbar overlap)",
       docked.cls.includes("ap-strip-wrapped") && docked.hdrRect.height <= 120 &&
+      docked.logoProvider === "claude" && docked.logoDeltaY <= 2 &&
       docked.modRect.width >= 100 && !overlap(docked.stripRect, docked.tbRect),
       JSON.stringify(docked));
 

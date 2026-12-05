@@ -1,7 +1,7 @@
 /**
  * @name AgentsPanel
  * @author CCDM
- * @version 1.5.2
+ * @version 1.5.3
  * @description Floating "Agents" inbox panel (Problems, New reply, Working, Your turn (seen), Older), channel-header bar with "Where was I" thread memory card (goal, per-thread notes, last asked/answer, grouped links, media shelf), status dots on thread rows / pins / panes, finished-turn alerts, and main-chat command bar with CCDM "/" command builder from local CCDM state. Reads a local JSON file; makes no network requests beyond Discord's own user-triggered message fetch.
  */
 
@@ -1442,11 +1442,13 @@ module.exports = class AgentsPanel {
         const generated = this.data && this.data.generated_at ? Date.parse(this.data.generated_at) : NaN;
         const stale = !isNaN(generated) && (now - generated) > STALE_MS;
         const isChannel = conv.kind === "channel";
-        const modelText = isChannel ? "" : fullModelLabel(conv);
+        const provKey = isChannel ? "" : providerKey(conv.provider);
+        const fullModelText = isChannel ? "" : fullModelLabel(conv);
+        const modelText = isChannel ? "" : stripModelLabel(conv);
         const ctxLevel = pct === null ? "" : pct >= CTX_RED ? "red" : pct >= CTX_AMBER ? "amber" : "ok";
         const compactCmd = compactPhraseFor(conv);
 
-        const key = JSON.stringify([cid, conv.kind, conv.status, modelText, pct, ctxLevel, compactCmd, stale, conv.stop_reason || "", !!this.whereEl]);
+        const key = JSON.stringify([cid, conv.kind, conv.status, provKey, modelText, fullModelText, pct, ctxLevel, compactCmd, stale, conv.stop_reason || "", !!this.whereEl]);
         const mounted = this.strip && (this.strip.parentNode === found.children || this.strip.parentNode === (found.header.closest('section[class*="title_"]') || found.header));
         if (mounted && key === this.stripKey) {
             this.fitStrip();
@@ -1481,8 +1483,12 @@ module.exports = class AgentsPanel {
             if (stale) extraTips.push(staleText(generated));
 
             if (!isChannel && modelText) {
-                const mod = el("span", "ap-strip-model", modelText);
-                mod.title = [modelText, ...extraTips].join("\n");
+                const mod = el("span", "ap-strip-model");
+                const tipHead = fullModelText || modelText;
+                mod.title = [tipHead, ...extraTips].join("\n");
+                mod.setAttribute("aria-label", tipHead);
+                mod.appendChild(providerLogo(conv.provider));
+                mod.appendChild(el("span", "ap-strip-model-txt", modelText));
                 this.strip.title = "";
                 this.strip.appendChild(mod);
             } else {
@@ -3986,6 +3992,18 @@ function fullModelLabel(c) {
     return [c.provider, shortModel(c.model), c.effort, c.account].filter(Boolean).join(" · ");
 }
 
+function providerKey(provider) {
+    const p = provider ? String(provider).trim().toLowerCase() : "";
+    return p === "claude" || p === "gemini" || p === "codex" ? p : "unknown";
+}
+
+function stripModelLabel(c) {
+    const details = [shortModel(c.model), c.effort, c.account].filter(Boolean);
+    const prov = c.provider ? String(c.provider).trim() : "";
+    if (providerKey(prov) !== "unknown") return details.length ? details.join(" · ") : prov;
+    return [prov, ...details].filter(Boolean).join(" · ");
+}
+
 function statusWord(c, now) {
     if (c.status === "stuck") {
         const ref = c.activity_mtime || c.working_since;
@@ -4683,6 +4701,58 @@ function icon(name) {
     return svg;
 }
 
+function providerLogo(provider) {
+    const key = providerKey(provider);
+    const svg = svgEl("svg", {
+        class: "ap-strip-logo ap-strip-logo-" + key,
+        viewBox: "0 0 24 24",
+        width: 14,
+        height: 14,
+        "data-provider": key,
+        "aria-hidden": "true",
+        focusable: "false",
+    });
+    if (key === "claude") {
+        // Anthropic / Claude warm terracotta starburst
+        svg.appendChild(svgEl("path", {
+            d: "M12 12L12 1.6M12 12L16.3 4.55M12 12L21.01 6.8M12 12L20.6 12M12 12L21.01 17.2M12 12L16.3 19.45M12 12L12 22.4M12 12L7.7 19.45M12 12L2.99 17.2M12 12L3.4 12M12 12L2.99 6.8M12 12L7.7 4.55",
+            fill: "none",
+            stroke: "#D97757",
+            "stroke-width": "1.9",
+            "stroke-linecap": "round",
+        }));
+        svg.appendChild(svgEl("circle", {cx: 12, cy: 12, r: 2.6, fill: "#D97757"}));
+    } else if (key === "gemini") {
+        // Google Gemini 4-point sparkle with blue-to-violet gradient
+        const defs = svgEl("defs");
+        const grad = svgEl("linearGradient", {id: "ap-prov-gemini-grad", x1: "0%", y1: "0%", x2: "100%", y2: "100%"});
+        grad.appendChild(svgEl("stop", {offset: "0%", "stop-color": "#4E8FF7"}));
+        grad.appendChild(svgEl("stop", {offset: "55%", "stop-color": "#7482FA"}));
+        grad.appendChild(svgEl("stop", {offset: "100%", "stop-color": "#A374F9"}));
+        defs.appendChild(grad);
+        svg.appendChild(defs);
+        svg.appendChild(svgEl("path", {
+            d: "M12 1.6C12.45 7.55 16.45 11.55 22.4 12C16.45 12.45 12.45 16.45 12 22.4C11.55 16.45 7.55 12.45 1.6 12C7.55 11.55 11.55 7.55 12 1.6Z",
+            fill: "url(#ap-prov-gemini-grad)",
+        }));
+    } else if (key === "codex") {
+        // OpenAI 6-petal hexagonal bloom knot
+        svg.appendChild(svgEl("path", {
+            d: "M14.45 13.41L14.45 5.44A3.55 3.55 0 1 0 7.54 6.60M14.45 10.59L7.54 6.60A3.55 3.55 0 1 0 5.10 13.16M12.00 9.17L5.10 13.16A3.55 3.55 0 1 0 9.55 18.56M9.55 10.59L9.55 18.56A3.55 3.55 0 1 0 16.46 17.40M9.55 13.41L16.46 17.40A3.55 3.55 0 1 0 18.90 10.84M12.00 14.83L18.90 10.84A3.55 3.55 0 1 0 14.45 5.44",
+            fill: "none",
+            stroke: "#10A37F",
+            "stroke-width": "1.75",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+        }));
+    } else {
+        // Clean fallback dot/glyph for unknown provider
+        svg.appendChild(svgEl("circle", {cx: 12, cy: 12, r: 7.5, fill: "none", stroke: "#9AA6B2", "stroke-width": "1.8"}));
+        svg.appendChild(svgEl("circle", {cx: 12, cy: 12, r: 3.1, fill: "#9AA6B2"}));
+    }
+    return svg;
+}
+
 function morphChildren(live, next) {
     const nextKids = Array.from(next.childNodes);
     const keyOf = (node, i) => node.nodeType === 1 && node.hasAttribute("data-k") ? "k:" + node.getAttribute("data-k") : "i:" + node.nodeName + ":" + i;
@@ -4933,8 +5003,11 @@ div[class*="children_"]:has(> .ap-strip) { height: auto !important; min-height: 
 .ap-strip.ap-strip-channel { padding: 0 6px; }
 .ap-strip.ap-strip-stale { border-color: rgba(243, 178, 62, 0.45); opacity: 0.82; }
 .ap-strip .ap-strip-div { flex: none; color: rgba(255, 255, 255, 0.2); font-size: 10px; }
-.ap-strip .ap-strip-model { flex: 1 1 110px; min-width: 0; white-space: normal; overflow-wrap: break-word;
+.ap-strip .ap-strip-model { flex: 1 1 48px; min-width: 0; display: inline-flex; align-items: center; gap: 5px;
+  white-space: normal; overflow-wrap: break-word;
   color: #e4e9ee; font-size: 11.5px; font-weight: 600; line-height: 1.25; }
+.ap-strip .ap-strip-logo { flex: none; width: 14px; height: 14px; display: block; }
+.ap-strip .ap-strip-model-txt { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: break-word; }
 .ap-strip .ap-ctx { all: unset; box-sizing: border-box; flex: none; display: inline-flex; align-items: center; gap: 5px;
   height: 18px; padding: 0 4px; border-radius: 6px; cursor: pointer;
   transition: background-color 120ms ease; }
