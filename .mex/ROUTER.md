@@ -20,7 +20,7 @@ edges:
     condition: when starting a task — check the pattern index for a matching pattern file
   - target: patterns/root-commands.md
     condition: when the owner asks root to list, start, stop or restart a project, report context, restart itself, or create a poll
-last_updated: 2026-12-05
+last_updated: 2026-12-04
 ---
 
 # Session Bootstrap

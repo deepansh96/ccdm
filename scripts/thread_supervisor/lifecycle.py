@@ -180,9 +180,7 @@ def stop_session(context, row, failed: bool = False) -> None:
     thread_id = row["thread_id"]
     turns.on_stop(context, row, failed)
     boot.drop(context, thread_id)
-    names = [row["runtime_tmux"]]
-    if proc.WIN32:  # A launch that never reported back still has its session in the host.
-        names.append(session_name(context.project_root, row["project"], thread_id))
+    names = [row["runtime_tmux"], session_name(context.project_root, row["project"], thread_id)]
     end_session(thread_id, names, row["resolved_provider"] or row["provider"])
     store.update(context.db, thread_id, runtime_pid=None, runtime_tmux=None)
 

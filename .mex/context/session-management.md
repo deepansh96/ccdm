@@ -18,7 +18,7 @@ edges:
     condition: for root's trigger words and the one-line command for each request
   - target: patterns/register-project.md
     condition: when registering or deregistering a project (channel, webhook, registry entry)
-last_updated: 2026-12-03
+last_updated: 2026-12-05
 ---
 
 # Session Management

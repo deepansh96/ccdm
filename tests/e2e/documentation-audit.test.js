@@ -1172,9 +1172,16 @@ test("the macOS sections of the README are still there", () => {
     assert.ok(lines.includes(heading), `README.md lost "${heading}"`);
   }
   for (const phrase of ["./setup.sh", "scripts/install-router-service.sh", "./restart-root-agent.sh", "brew install tmux",
-    "launchctl load ~/Library/LaunchAgents/com.claude.root-agent.plist", "<key>AbandonProcessGroup</key>"]) {
+    "launchctl load ~/Library/LaunchAgents/com.claude.root-agent.plist"]) {
     assert.ok(operatorReadme.includes(phrase), `README.md lost "${phrase}"`);
   }
+  const autoStartRange = sectionRange(lines, "## Auto-Start on Reboot (macOS)");
+  assert.ok(autoStartRange, 'README.md has no "## Auto-Start on Reboot (macOS)" section');
+  const autoStartSection = lines.slice(autoStartRange[0], autoStartRange[1]).join("\n");
+  assert.match(autoStartSection, /<key>AbandonProcessGroup<\/key>\s*<true\/>/,
+    "README.md boot LaunchAgent must set AbandonProcessGroup to true");
+  assert.match(fs.readFileSync("CLAUDE.md.example", "utf8"), /<key>AbandonProcessGroup<\/key>\s*<true\/>/,
+    "CLAUDE.md.example boot LaunchAgent must set AbandonProcessGroup to true");
 });
 
 test("owner documentation, scaffold, and reminder/thread docs cover Agent Messages consistently", () => {

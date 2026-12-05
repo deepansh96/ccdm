@@ -343,6 +343,15 @@ Root can start by itself when the user logs in. Project sessions do not: after a
       </array>
       <key>RunAtLoad</key>
       <true/>
+      <key>KeepAlive</key>
+      <dict>
+          <key>SuccessfulExit</key>
+          <false/>
+      </dict>
+      <key>ThrottleInterval</key>
+      <integer>30</integer>
+      <key>AbandonProcessGroup</key>
+      <true/>
       <key>StandardOutPath</key>
       <string>/tmp/claude-root-agent.log</string>
       <key>StandardErrorPath</key>

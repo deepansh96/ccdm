@@ -142,7 +142,7 @@ The supervisor is a Python worker, which owns the store, capacity, lifecycle and
 
 The worker writes a fresh `keys/.supervisor.key` in the Router state on each start.
 
-- **Install** with `scripts/install-thread-supervisor.sh`. It runs the read-only `preflight` (interpreters, Router reachable, registry owner and guild, store) before touching launchd. It then renders a secret-free `com.ccdm.thread-supervisor` plist running `run --supervised`, relaunches only after an unsuccessful exit, and restores the prior plist if a load fails.
+- **Install** with `scripts/install-thread-supervisor.sh`. It runs the read-only `preflight` (interpreters, Router reachable, registry owner and guild, store) before touching launchd. It then renders a secret-free `com.ccdm.thread-supervisor` plist running `run --supervised`, sets `AbandonProcessGroup` to `true` so stopping or reinstalling the LaunchAgent leaves live `tmux` sessions running, relaunches only after an unsuccessful exit, and restores the prior plist if a load fails.
 - **Inspect** with `scripts/thread-supervisor.py status`. It shows the worker, the caps (and any invalid value) and every bound thread with its state.
 - **Disable / enable** with `scripts/thread-supervisor.py disable` and `enable`. While disabled, the supervised worker exits and launchd does not relaunch it. `enable` only clears the disabled marker; it does not start the worker. Rerun `scripts/install-thread-supervisor.sh` afterwards to relaunch the LaunchAgent.
 - **Debug in the foreground** with `scripts/thread-supervisor.py disable`, then `scripts/thread-supervisor.py run`. A second worker exits with status 2 while the lock is held.
