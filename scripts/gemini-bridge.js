@@ -144,7 +144,6 @@ const ALLOWED_USER_IDS = new Set(
 );
 const BOT_APP_ID = process.env.BOT_APP_ID || process.env.ROOT_BOT_APP_ID || "";
 const DISCORD_MCP_NAME = ROUTER_ROOT ? "discord-root" : `discord-${CHANNEL_ID}`;
-const FORWARDED_REACTIONS = new Set(["👍", "👎"]);
 const EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh)$/;
 
 if (!ROUTER_KEY_FILE || (!ROUTER_ROOT && !ROUTER_PROJECT) || !CHANNEL_ID || !PROJECT_DIR) {
@@ -1373,7 +1372,7 @@ async function onDiscordReaction(event) {
     }
     if (await reminderAdapter.isRecordedReminderMessage(reaction.message.id)) return;
   }
-  if (!FORWARDED_REACTIONS.has(reaction.emoji.name) || !(await discordTransport.isOwnMessage(reaction.message))) return;
+  if (!reaction.emoji?.name || !(await discordTransport.isOwnMessage(reaction.message))) return;
   const excerptSource = reaction.message.content.trim().replace(/\s+/g, " ");
   const excerpt = excerptSource.length > 80 ? `${excerptSource.slice(0, 77)}...` : excerptSource;
   const reactionText = `User ${user.globalName || user.username || user.id} reacted ${reaction.emoji.name} to your message${excerpt ? `: "${excerpt}"` : ""} (message ID: ${reaction.message.id}).`;

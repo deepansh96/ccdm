@@ -313,6 +313,7 @@ scripts/ccdm start-gemini-session my-project
 
 - **Model and thinking level:** `gemini_model` (or `model`) and `gemini_effort` (`low`, `medium`, `high`, `xhigh`) in the project entry. Unset, the bridge uses `gemini-4-neon` at `high`. Any model `agy models` lists works, including a level suffix such as `gemini-4-neon-xhigh`. An unknown model fails the launch with the list agy offers.
 - **Messages during a turn:** ACP cannot steer a running turn. A message sent while Gemini works gets ⏳, and every waiting message goes into the next turn together.
+- **Reactions:** owner and guest reactions on Gemini's own messages become next-turn input with the emoji, message ID and a short excerpt. Recorded Conversation Reminders never start a turn.
 - **Tools:** agy's tool permission requests are approved automatically (`agy acp --dangerously-skip-permissions`), the way Codex sessions run with approvals off.
 - **Text replies:** a turn that ends with text but no successful `reply` call posts that text, so an answer is never lost. Set `"text_reply_fallback": false` in the project entry to turn this off, for the project and its Gemini threads.
 - **Auto-compaction:** after a completed turn whose reported live context (`usage_update.used`) reaches the threshold, the bridge runs `/compact` automatically before starting the next turn (queueing any incoming messages with ⏳; held while `/pause`d). By default this triggers at **50%** of the model's reported context window (`gemini_auto_compact_pct`, `1`–`99`, or `0` to disable). You can also set an explicit token cap (`gemini_auto_compact_tokens`); when both apply, the stricter limit triggers first — because **50% is on by default**, setting only `gemini_auto_compact_tokens` to a value higher than 50% of the model's window still triggers at 50% unless `"gemini_auto_compact_pct": 0` is also set. Both settings are configured in `registry.json` (top-level or per project, with project overriding top-level; the launchers pass them to the bridge as `GEMINI_AUTO_COMPACT_PCT` / `GEMINI_AUTO_COMPACT_TOKENS`).
@@ -386,7 +387,7 @@ This section is the summary. Full details are in [docs/thread-supervisor.md](doc
 - **Capacity:** live thread sessions are capped per provider by the registry's `thread_session_caps` (default `{"claude": 6, "codex": 8, "gemini": 4}`). Channel sessions never count. At the cap the longest-idle session (30 minutes without an owner message, no turn running) is paused, or the new thread is queued.
 - **Operate:**
   - `scripts/threads.sh list [<project>]` lists bound threads with their state.
-  - `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation.
+  - `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation. Add `--keep-history` to a Claude `--account` change to move its transcript into the new account home (verifying the copy with SHA-256, backing up any transcript already there, resuming the same conversation, and removing the original only after the resumed session comes up live and passes verification).
   - `scripts/stop-session.sh <project> --threads` stops only the thread sessions, and `--all` stops the channel too. A plain `stop-session.sh <project>`, or a channel restart, leaves threads alone.
   - `node scripts/router.js status` lists thread sessions and the supervisor.
 - **Project changes:** deregistering a project, moving its channel, or setting its path to `remote:` closes its threads.
@@ -718,9 +719,43 @@ Exa's hosted endpoint offers keyless, rate-limited access; searches and requeste
 
 References: [DeepSeek Codex integration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/) and [DeepSeek model reference](https://api-docs.deepseek.com/quick_start/pricing/).
 
+#### OpenRouter API accounts
+
+OpenRouter exposes an OpenAI-compatible Responses endpoint, so a Codex home can
+select any OpenRouter model without an OpenAI login. Prepare an isolated home
+with Python 3.10+ and a recent Codex CLI:
+
+```bash
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter
+```
+
+The helper stores the key in a private `api-key` file, configures
+`https://openrouter.ai/api/v1` with `wire_api = "responses"`, and sets the model
+to `~deepseek/deepseek-flash-latest` by default. That OpenRouter alias follows
+the latest DeepSeek Flash release; pass `--model` to create a home for another
+concrete or rolling model slug. Enter the key at the hidden prompt, or pipe it
+through stdin; automation can use `OPENROUTER_API_KEY`.
+
+The helper refuses existing homes and paths inside this checkout, edits no
+registry, restarts nothing, and makes no billable call. The home is `0700` and
+its files (`api-key`, `config.toml`, and the `ccdm-openrouter.json` setup
+marker) are `0600` on POSIX (and protected with a user-only access list on
+Windows). Add the home to `codex_accounts` only after testing it.
+
+Rotate its key without changing the model or other home state, then restart the
+sessions that use it:
+
+```bash
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter --rotate-key
+```
+
+OpenRouter has no ChatGPT-style quota window, so the Usage Report shows its
+account credits and key spend in the **Others** section instead (see
+[Others (DeepSeek and OpenRouter) in the report](#others-deepseek-and-openrouter-in-the-report)).
+
 #### Using an API home on a project
 
-The same steps apply to MiMo and DeepSeek homes:
+The same steps apply to MiMo, DeepSeek, and OpenRouter homes:
 
 1. Test the home in a disposable directory first:
    ```bash
@@ -741,6 +776,7 @@ To switch back, restore the project's previous selector and restart it.
 ```bash
 python3 scripts/setup-codex-mimo.py --home ~/.codex-mimo --billing payg --rotate-key   # the home's original billing option
 python3 scripts/setup-codex-deepseek.py --home ~/.codex-deepseek --rotate-key
+python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter --rotate-key
 ```
 
 ### Gemini accounts
@@ -878,7 +914,7 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `scripts/start-codex-session.sh <project> [--resume <thread_uuid>]` | Start a Codex project |
 | `scripts/start-gemini-session.sh <project> [--resume <session_id>]` | Start a Gemini project |
 | `scripts/stop-session.sh <project> [--threads\|--all]` | Stop the channel session; `--threads` stops only its thread sessions, `--all` both |
-| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations) |
+| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations); `restart --account <alias> --keep-history` moves a Claude thread to another account home and resumes its conversation |
 | `./restart-root-agent.sh` | Start or restart root as Claude (`--account <alias>` supported) |
 | `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex (`--account <alias>` supported) |
 | `./restart-root-gemini-agent.sh [channel_id]` | Start or restart root as Gemini (`--account <alias>` supported) |
@@ -1120,6 +1156,8 @@ cat > ~/Library/LaunchAgents/com.claude.root-agent.plist << 'EOF'
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>StandardOutPath</key>
     <string>/tmp/claude-root-agent.log</string>
     <key>StandardErrorPath</key>
@@ -1142,6 +1180,7 @@ launchctl list | grep claude        # verify
 Replace `/path/to/ccdm` and `/Users/YOU` with your own paths. To unload: `launchctl unload ~/Library/LaunchAgents/com.claude.root-agent.plist`.
 
 - The launcher exits non-zero while the Router is not answering, which can happen right after login. The `KeepAlive` and `ThrottleInterval` keys make launchd retry every 30 seconds until one launch succeeds.
+- `AbandonProcessGroup` must be `true`: if no `tmux` server is running yet at login, `tmux` starts inside the LaunchAgent's process group, and without `AbandonProcessGroup` macOS `launchd` kills `tmux` and `root_agent` the instant the launcher script exits `0`. (`scripts/install-root-watchdog.sh` and `scripts/install-thread-supervisor.sh` set `AbandonProcessGroup` to `true` for the same reason.)
 - To start root as Codex, point `ProgramArguments` at `restart-root-codex-agent.sh`.
 - Project sessions are not started automatically. After a reboot, message root with `start <project>` for each.
 - This LaunchAgent starts a detached tmux session; it does not supervise root afterwards. A successful launchd exit does not prove root is still connected. Check `node scripts/router.js status` for a live root listener when Discord is online but messages get 💤.
@@ -1698,11 +1737,12 @@ scripts\ccdm transcribe <audio path>
 
 It prints the transcript made by `whisper`. It exits with code 3 when `whisper` is not installed. `whisper.exe` must be on `PATH`, or `CODEX_BRIDGE_AUDIO_TRANSCRIPTION_COMMAND` must name it.
 
-**Codex provider homes.** The MiMo and DeepSeek helpers in [Codex Accounts](#codex-accounts) take the same options on Windows:
+**Codex provider homes.** The MiMo, DeepSeek and OpenRouter helpers in [Codex Accounts](#codex-accounts) take the same options on Windows:
 
 ```powershell
 py -3 scripts\setup-codex-mimo.py --home ~/.codex-mimo --billing payg
 py -3 scripts\setup-codex-deepseek.py --home ~/.codex-deepseek
+py -3 scripts\setup-codex-openrouter.py --home ~/.codex-openrouter
 ```
 
 A session that uses such a home needs `node` on `PATH`.
