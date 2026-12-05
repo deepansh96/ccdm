@@ -21,7 +21,7 @@ import {
 } from "./support/router.js";
 import { runNodeEntrypoint } from "./support/runner.js";
 import { replaceFile } from "./support/platform.js";
-import { readState } from "./support/state.js";
+import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 const RELOAD_ENV = { CCDM_ROUTER_REGISTRY_DEBOUNCE_MS: "20" };
@@ -173,6 +173,9 @@ test("guest-access.js grant and revoke change who reaches a connected session wi
   const workspace = createRouterWorkspace(routerRegistry({
     demo: { channel_id: "demo-channel", type: "claude", transport: "router" },
   }));
+  updateState(workspace.stateDir, state => {
+    state.fixtures.discord.channels = [{ id: "demo-channel", type: 0 }];
+  });
   writeProjectKey(workspace, "demo", "demo-key");
   const router = await startRouter(workspace, { env: RELOAD_ENV });
   const demo = await connectSession(workspace, "demo", "demo-key");

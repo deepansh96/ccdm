@@ -623,6 +623,9 @@ const guests = (workspace, project) => JSON.parse(fs.readFileSync(path.join(work
 
 test("guest-access.js given a thread id or link grants and revokes the parent project's guest", async () => {
   const workspace = operationsWorkspace();
+  updateState(workspace.stateDir, state => {
+    state.fixtures.discord.channels = [{ id: "demo-channel", type: 0 }, { id: "beta-channel", type: 0 }];
+  });
   await supervised(workspace);
   await boundThread(workspace, THREAD_ID, "fix-login");
   const guestAccess = (...args) => runNodeEntrypoint(workspace, "scripts/guest-access.js", { args,
