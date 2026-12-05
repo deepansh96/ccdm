@@ -381,7 +381,7 @@ This section is the summary. Full details are in [docs/thread-supervisor.md](doc
 - **Capacity:** live thread sessions are capped per provider by the registry's `thread_session_caps` (default `{"claude": 6, "codex": 8, "gemini": 4}`). Channel sessions never count. At the cap the longest-idle session (30 minutes without an owner message, no turn running) is paused, or the new thread is queued.
 - **Operate:**
   - `scripts/threads.sh list [<project>]` lists bound threads with their state.
-  - `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation.
+  - `scripts/threads.sh stop|park|restart|close [<project>] <name|link|id>` acts on one thread. `restart` also takes `--provider`, `--account`, `--model` and `--effort`: a provider or account change starts fresh, while model and effort alone keep the current conversation. Add `--keep-history` to a Claude `--account` change to move its transcript into the new account home (verifying the copy with SHA-256, backing up any transcript already there, resuming the same conversation, and removing the original only after the resumed session comes up live and passes verification).
   - `scripts/stop-session.sh <project> --threads` stops only the thread sessions, and `--all` stops the channel too. A plain `stop-session.sh <project>`, or a channel restart, leaves threads alone.
   - `node scripts/router.js status` lists thread sessions and the supervisor.
 - **Project changes:** deregistering a project, moving its channel, or setting its path to `remote:` closes its threads.
@@ -906,7 +906,7 @@ These plain commands are handled outside the model, never as an agent turn. The 
 | `scripts/start-codex-session.sh <project> [--resume <thread_uuid>]` | Start a Codex project |
 | `scripts/start-gemini-session.sh <project> [--resume <session_id>]` | Start a Gemini project |
 | `scripts/stop-session.sh <project> [--threads\|--all]` | Stop the channel session; `--threads` stops only its thread sessions, `--all` both |
-| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations) |
+| `scripts/threads.sh list\|create\|stop\|restart\|close …` | Operate [Thread Conversations](#thread-conversations); `restart --account <alias> --keep-history` moves a Claude thread to another account home and resumes its conversation |
 | `./restart-root-agent.sh` | Start or restart root as Claude |
 | `./restart-root-codex-agent.sh [channel_id]` | Start or restart root as Codex |
 | `scripts/ccdm root-watchdog check\|status\|enable\|disable\|preflight` | Monitor root via Router status and auto-restart it if disconnected (macOS and Windows) |

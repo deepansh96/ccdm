@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,7 +11,8 @@ import { OWNER_ID, ROOT_TOKEN, createRouterWorkspace, routerRegistry, routerWith
   waitFor } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
-import { assertSupervisorStops, startThreadSupervisor, supervisorEnv, supervisorStatus } from "./support/thread-supervisor.js";
+import { assertSupervisorStops, startThreadSupervisor, supervisorEnv, supervisorStateDir,
+  supervisorStatus } from "./support/thread-supervisor.js";
 
 test.afterEach(cleanup);
 
@@ -27,7 +29,7 @@ const USAGE = `usage: ${COMMAND} create <project> <name> [--provider claude|code
   `[--model <model>] [--effort <effort>] ${WIN ? "[--message-stdin|--message-file <path>]" : "[message…]"}\n` +
   `       ${COMMAND} list [<project>]\n` +
   `       ${COMMAND} stop|park|close [<project>] <name|link|id>\n` +
-  `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort]\n`;
+  `       ${COMMAND} restart [<project>] <name|link|id> [--provider|--account|--model|--effort] [--keep-history]\n`;
 const THREAD_ID = "1700000000000610001";
 const THREAD_TMUX = `demo_claude-t-${THREAD_ID}`;
 const SIBLING_ID = "1700000000000610002";
@@ -115,9 +117,15 @@ async function liveThread(workspace, threadId, name) {
 // Claude keeps a conversation's transcript at
 // <home>/projects/<cwd, each non-alphanumeric character as "-">/<id>.jsonl.
 function writeClaudeTranscript(workspace, sessionId) {
-  const dir = path.join(workspace.homeDir, ".claude", "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"));
+  writeClaudeTranscriptIn(workspace, ".claude", sessionId, "{}\n");
+}
+
+function writeClaudeTranscriptIn(workspace, home, sessionId, content) {
+  const dir = path.join(workspace.homeDir, home, "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"));
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${sessionId}.jsonl`), "{}\n");
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, content);
+  return file;
 }
 
 async function resolve(workspace, ...args) {
@@ -308,6 +316,148 @@ test("threads.sh restart with settings configures and starts an existing registe
     /Settings saved: account work · model claude-next · effort high\. Starting a fresh conversation/);
 });
 
+test("threads.sh restart can switch a Claude account with its history and resume the same conversation", async () => {
+  const workspace = operationsWorkspace();
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.claude_accounts = { work: "~/.claude-work" };
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  fs.mkdirSync(path.join(workspace.homeDir, ".claude-work"), { recursive: true });
+  await supervised(workspace);
+  await liveThread(workspace, THREAD_ID, "fix-login");
+
+  const { provider_conversation_id: conversationId } = await threadRow(workspace, THREAD_ID);
+  const source = writeClaudeTranscriptIn(workspace, ".claude", conversationId, "{\"source\":\"latest\"}\n");
+  const target = writeClaudeTranscriptIn(workspace, ".claude-work", conversationId, "{\"target\":\"stale\"}\n");
+
+  const restarted = await threadsCli(workspace, "restart", "demo", THREAD_ID,
+    "--account", "work", "--keep-history");
+  assert.equal(restarted.exitCode, 0, restarted.stderr || restarted.stdout);
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the restarted launch", 15000);
+  const row = await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.deepEqual([row.account, row.provider_conversation_id], ["work", conversationId]);
+
+  const launch = launches(workspace, THREAD_ID)[1];
+  assert.equal(resumeArg(launch), conversationId);
+  assert.equal(launch.env.CLAUDE_CONFIG_DIR, path.join(workspace.homeDir, ".claude-work"));
+  assert.equal(fs.existsSync(source), false, "the original transcript should be removed once resumed live and verified");
+  assert.equal(fs.readFileSync(target, "utf8"), "{\"source\":\"latest\"}\n");
+  assert.equal(
+    fs.existsSync(path.join(supervisorStateDir(workspace), "pending-history-cleanups", `${THREAD_ID}.json`)),
+    false,
+    "the pending cleanup marker should be removed after cleanup",
+  );
+  const backups = path.join(supervisorStateDir(workspace), "account-switch-backups", THREAD_ID);
+  const preserved = fs.readdirSync(backups, { recursive: true })
+    .map(entry => path.join(backups, entry.toString()))
+    .find(file => file.endsWith(`${conversationId}.jsonl`));
+  assert.ok(preserved, "the replaced target transcript should be backed up");
+  assert.equal(fs.readFileSync(preserved, "utf8"), "{\"target\":\"stale\"}\n");
+  assert.match(notices(workspace, THREAD_ID).at(-1).content,
+    /Settings saved: account work\. Moving this conversation to the new account and resuming it here\./);
+});
+
+test("history transfer verification keeps source on mismatch, wrong session, or same home, and removes source when target has appended turns", async () => {
+  const workspace = operationsWorkspace();
+  const probe = spawnSync(PYTHON, ["-c", [
+    "import pathlib, sys",
+    "sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / 'scripts'))",
+    "from thread_supervisor import history",
+    "root = pathlib.Path(sys.argv[2])",
+    "state = root / 'state'",
+    "project = str(root / 'proj')",
+    "src_home = root / 'home-a'",
+    "dst_home = root / 'home-b'",
+    "src_home.mkdir(parents=True); dst_home.mkdir(parents=True)",
+    "from ccdmlib.cli._launch import transcript_paths",
+    "def seed(home, sid, text):",
+    "    p = pathlib.Path(transcript_paths(str(home), project, sid)[0])",
+    "    p.parent.mkdir(parents=True, exist_ok=True)",
+    "    p.write_text(text, encoding='utf-8')",
+    "    return p",
+    "# 1. Target with appended turns passes prefix SHA-256 verification and removes source",
+    "s1 = seed(src_home, 'sess-1', '{\"turn\":1}\\n')",
+    "m1 = history.migrate_claude_history(state_dir=state, thread_id='t1', project_path=project, session_id='sess-1', source_home=src_home, target_home=dst_home)",
+    "assert m1['same_file'] is False and s1.is_file(), 'source must stay until live'",
+    "history.stage_source_cleanup(state, 't1', m1)",
+    "t1 = pathlib.Path(m1['target'])",
+    "with t1.open('a', encoding='utf-8') as f: f.write('{\"turn\":2}\\n')",
+    "assert history.finalize_source_cleanup(state, 't1', active_home=str(dst_home), active_session_id='sess-1') is True",
+    "assert not s1.exists() and '{\"turn\":2}' in t1.read_text(encoding='utf-8')",
+    "# 2. Corrupted target keeps source intact",
+    "s2 = seed(src_home, 'sess-2', '{\"turn\":1}\\n')",
+    "m2 = history.migrate_claude_history(state_dir=state, thread_id='t2', project_path=project, session_id='sess-2', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't2', m2)",
+    "pathlib.Path(m2['target']).write_text('{\"corrupted\":true}\\n', encoding='utf-8')",
+    "assert history.finalize_source_cleanup(state, 't2', active_home=str(dst_home), active_session_id='sess-2') is False",
+    "assert s2.is_file()",
+    "# 3. Source modified after transfer keeps source intact",
+    "s3 = seed(src_home, 'sess-3', '{\"turn\":1}\\n')",
+    "m3 = history.migrate_claude_history(state_dir=state, thread_id='t3', project_path=project, session_id='sess-3', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't3', m3)",
+    "s3.write_text('{\"turn\":1}\\n{\"newer\":true}\\n', encoding='utf-8')",
+    "assert history.finalize_source_cleanup(state, 't3', active_home=str(dst_home), active_session_id='sess-3') is False",
+    "assert s3.is_file()",
+    "# 4. Changed home or session id keeps source intact",
+    "s4 = seed(src_home, 'sess-4', '{\"turn\":1}\\n')",
+    "m4 = history.migrate_claude_history(state_dir=state, thread_id='t4', project_path=project, session_id='sess-4', source_home=src_home, target_home=dst_home)",
+    "history.stage_source_cleanup(state, 't4', m4)",
+    "assert history.finalize_source_cleanup(state, 't4', active_home=str(src_home), active_session_id='sess-4') is False",
+    "assert s4.is_file()",
+    "# 5. Same home switch never stages cleanup or deletes source",
+    "s5 = seed(src_home, 'sess-5', '{\"turn\":1}\\n')",
+    "m5 = history.migrate_claude_history(state_dir=state, thread_id='t5', project_path=project, session_id='sess-5', source_home=src_home, target_home=src_home)",
+    "assert m5['same_file'] is True",
+    "history.stage_source_cleanup(state, 't5', m5)",
+    "assert history.finalize_source_cleanup(state, 't5', active_home=str(src_home), active_session_id='sess-5') is False",
+    "assert s5.is_file()",
+    "print('HISTORY_VERIFY_OK')",
+  ].join("\n"), workspace.repoDir, workspace.tmpDir], { encoding: "utf8" });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+  assert.match(probe.stdout, /^HISTORY_VERIFY_OK$/m);
+});
+
+test("threads.sh restart --keep-history restores a live session on copy failure and leaves a stopped thread stopped", async () => {
+  const workspace = operationsWorkspace();
+  const registryFile = path.join(workspace.repoDir, "registry.json");
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  registry.claude_accounts = { work: "~/.claude-work" };
+  fs.writeFileSync(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+  fs.mkdirSync(path.join(workspace.homeDir, ".claude-work"), { recursive: true });
+  await supervised(workspace);
+  await liveThread(workspace, THREAD_ID, "fix-login");
+
+  const { provider_conversation_id: conversationId, provider_home: originalHome } = await threadRow(workspace, THREAD_ID);
+  const source = writeClaudeTranscriptIn(workspace, ".claude", conversationId, "{\"source\":\"keep\"}\n");
+  // Block the destination transcript path with a directory so migration fails while source stays valid.
+  const blockedTarget = path.join(
+    workspace.homeDir, ".claude-work", "projects", workspace.tmpDir.replace(/[^A-Za-z0-9]/g, "-"),
+    `${conversationId}.jsonl`,
+  );
+  fs.mkdirSync(blockedTarget, { recursive: true });
+
+  const failedLive = await threadsCli(workspace, "restart", "demo", THREAD_ID, "--account", "work", "--keep-history");
+  assert.equal(failedLive.exitCode, 1, failedLive.stderr || failedLive.stdout);
+  await waitFor(() => launches(workspace, THREAD_ID).length === 2, () => "the restored original launch", 15000);
+  const restored = await threadRow(workspace, THREAD_ID, current => current.state === "live");
+  assert.deepEqual([restored.account, restored.provider_home, restored.provider_conversation_id],
+    [null, originalHome, conversationId]);
+  assert.equal(fs.readFileSync(source, "utf8"), "{\"source\":\"keep\"}\n");
+
+  // Stopping the thread and attempting a failing migration must leave it stopped without launching again.
+  const stopped = await threadsCli(workspace, "stop", "demo", THREAD_ID);
+  assert.equal(stopped.exitCode, 0, stopped.stderr || stopped.stdout);
+  await threadRow(workspace, THREAD_ID, current => current.state === "stopped");
+  fs.unlinkSync(source);
+
+  const failedStopped = await threadsCli(workspace, "restart", "demo", THREAD_ID, "--account", "work", "--keep-history");
+  assert.equal(failedStopped.exitCode, 1, failedStopped.stderr || failedStopped.stdout);
+  const stillStopped = await threadRow(workspace, THREAD_ID);
+  assert.equal(stillStopped.state, "stopped");
+  assert.equal(stillStopped.account, null);
+  assert.equal(launches(workspace, THREAD_ID).length, 2);
+});
+
 test("threads.sh restart with only model and effort keeps the conversation and resumes it", async () => {
   const workspace = operationsWorkspace();
   await supervised(workspace);
@@ -333,7 +483,11 @@ test("threads.sh refuses bad restart flags, and flags on stop or close, without 
   await liveThread(workspace, THREAD_ID, "fix-login");
   for (const args of [["restart", "fix-login", "--colour", "red"], ["restart", "fix-login", "--model"],
     ["stop", "fix-login", "--model", "x"], ["close", "demo", "fix-login", "--effort", "high"],
-    ["restart", "fix-login", "--account", "nobody"]]) {
+    ["stop", "fix-login", "--keep-history"], ["park", "fix-login", "--keep-history"],
+    ["restart", "fix-login", "--account", "nobody"],
+    ["restart", "fix-login", "--keep-history"],
+    ["restart", "fix-login", "--account", "nobody", "--keep-history", "--keep-history"],
+    ["restart", "fix-login", "--account", "nobody", "--model", "claude-next", "--keep-history"]]) {
     const refused = await threadsCli(workspace, ...args);
     assert.notEqual(refused.exitCode, 0, `${args.join(" ")}: ${refused.stdout}`);
   }
