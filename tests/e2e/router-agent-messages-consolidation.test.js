@@ -5,6 +5,7 @@
 // - C + B: Router startup recovery never resurrects an unacknowledged delivery
 //   of a closed exchange that compaction's retention window drops.
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import net from "node:net";
 import test from "node:test";
 
@@ -22,6 +23,9 @@ import {
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { IS_COMPONENTS_V2, extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -167,7 +171,7 @@ test("D+B: crash recovery of a 4000-character Agent Request posts multi-chunk co
   await waitForHoldHit(workspace, receiverPostPath);
   const preCrashSender = (readState(workspace.stateDir).fixtures.discord.messages ?? [])
     .filter((m) => m.channelId === "demo-channel");
-  assert.ok(preCrashSender.length >= 2, `expected multi-chunk sender record before crash, got ${preCrashSender.length}`);
+  assert.equal(preCrashSender.length, 1, `expected 1 sender card before crash, got ${preCrashSender.length}`);
   assert.equal(
     (readState(workspace.stateDir).fixtures.discord.messages ?? []).filter((m) => m.channelId === "beta-channel").length,
     0,
@@ -193,36 +197,23 @@ test("D+B: crash recovery of a 4000-character Agent Request posts multi-chunk co
       const msgs = readState(workspace.stateDir).fixtures.discord.messages ?? [];
       const sender = msgs.filter((m) => m.channelId === "demo-channel");
       const receiver = msgs.filter((m) => m.channelId === "beta-channel");
-      return receiver.length >= 2 && sender[0]?.content.includes("[counterpart]");
+      return receiver.length === 1 && sender[0] && extractMessageText(sender[0]).includes("[counterpart]");
     },
-    () => "recovered multi-chunk receiver record and linked sender chunk 1",
+    () => "recovered receiver V2 card and linked sender card",
   );
 
   const allMsgs = readState(workspace.stateDir).fixtures.discord.messages ?? [];
   const senderMsgs = allMsgs.filter((m) => m.channelId === "demo-channel");
   const receiverMsgs = allMsgs.filter((m) => m.channelId === "beta-channel");
 
-  // Sender chunks were NOT reposted.
-  assert.equal(senderMsgs.length, preCrashSender.length);
-
-  // Every sender and receiver chunk starts with `-# ⇄ Agent `, stays <= 2000 chars,
-  // carries `part k/n` on continuation chunks, and reconstructs the exact 4000-char text.
-  for (const [side, chunks] of [["sender", senderMsgs], ["receiver", receiverMsgs]]) {
-    assert.ok(chunks.length >= 2, `${side} expected >=2 chunks`);
-    for (let i = 0; i < chunks.length; i += 1) {
-      const content = chunks[i].content;
-      assert.ok(content.startsWith("-# ⇄ Agent "), `${side} chunk ${i + 1} missing prefix`);
-      assert.ok(content.length <= 2000, `${side} chunk ${i + 1} length ${content.length} > 2000`);
-      if (i > 0) {
-        assert.equal(
-          content.split("\n", 1)[0],
-          `-# ⇄ Agent Request · ${reqId} · part ${i + 1}/${chunks.length}`,
-        );
-      }
-    }
-    assert.equal(chunks.map((c) => stripHeaderLine(c.content)).join(""), longText);
-  }
-  assert.match(senderMsgs[0].content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${receiverMsgs[0].id}\\)`));
+  // Sender card was NOT reposted.
+  assert.equal(senderMsgs.length, 1);
+  assert.equal(receiverMsgs.length, 1);
+  assert.equal(senderMsgs[0].id, preCrashSender[0].id);
+  assert.equal(senderMsgs[0].flags, IS_COMPONENTS_V2);
+  assert.equal(receiverMsgs[0].flags, IS_COMPONENTS_V2);
+  assert.match(extractMessageText(senderMsgs[0]), new RegExp(`4000 chars · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${receiverMsgs[0].id}\\)`));
+  assert.match(extractMessageText(receiverMsgs[0]), new RegExp(`4000 chars · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${senderMsgs[0].id}\\)`));
 });
 
 test("C+B: startup recovery never resurrects an unpublished closed-exchange reply past retention when the exchange is kept by a recent record", async () => {

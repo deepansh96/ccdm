@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import {
@@ -24,6 +25,9 @@ import {
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -116,16 +120,16 @@ async function sendAndDeliverPeerRequest(workspaceA, workspaceB, alpha, betaWin,
 
   const senderReqMsg = await waitFor(() => {
     const msgs = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
-    return msgs[0] && msgs[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReqPart1.id})`)
+    return msgs[0] && extractMessageText(msgs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReqPart1.id})`)
       ? msgs[0]
       : null;
   }, () => `linked sender request record for ${requestId}`);
 
   const receiverReqMsg = await waitFor(() => {
     const msgs = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId),
     );
     return msgs[0] ?? null;
   }, () => `receiver request record for ${requestId}`);
@@ -171,7 +175,7 @@ test("B killed after journalling a reply before replier-side record, between mul
     await waitForHoldHit(workspaceB, betaWebhookPath);
     assert.equal(
       (discordState(workspaceA).messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+        (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
       ).length,
       0,
     );
@@ -207,11 +211,11 @@ test("B killed after journalling a reply before replier-side record, between mul
     await waitFor(() => {
       const discord = discordState(workspaceA);
       const replierRecs = (discord.messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+        (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
       );
       const bMarks = reactionsByTokenOn(discord, "beta-win-channel", receiverReqMsg.id, WIN_TOKEN);
       return replierRecs.length === 1
-        && replierRecs[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})`)
+        && extractMessageText(replierRecs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})`)
         && bMarks.includes("✅");
     }, () => `B replier record linked and ✅ placed`);
 
@@ -288,9 +292,9 @@ test("B killed after journalling a reply before replier-side record, between mul
     assert.equal(peerReplyBeforeKill.length, 1, `expected only reply part 1 before kill: ${JSON.stringify(peerReplyBeforeKill)}`);
     const replyPart1Id = peerReplyBeforeKill[0].id;
     const replierRecsBeforeKill = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
-    assert.equal(replierRecsBeforeKill.length, 2, `expected 2 replier record chunks before kill`);
+    assert.equal(replierRecsBeforeKill.length, 1, `expected 1 replier card before kill`);
     assert.equal(alpha.events.filter((e) => e.event === "agent_message" && e.kind === "reply").length, 0);
 
     await betaWin1.close();
@@ -307,7 +311,7 @@ test("B killed after journalling a reply before replier-side record, between mul
       const discord = discordState(workspaceA);
       const replierChunk1 = (discord.messages ?? []).find((m) => m.id === replierRecsBeforeKill[0].id);
       const bMarks = reactionsByTokenOn(discord, "beta-win-channel", receiverReqMsg.id, WIN_TOKEN);
-      return replierChunk1?.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${replyPart1Id})`)
+      return extractMessageText(replierChunk1).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${replyPart1Id})`)
         && bMarks.includes("✅");
     }, () => `B replier chunk 1 linked and ✅ placed after multi-part recovery`);
 
@@ -320,9 +324,9 @@ test("B killed after journalling a reply before replier-side record, between mul
     assert.ok(peerReplyAfter[1].content.startsWith(`-# ⇄ Agent Reply · ${requestId} · part 2/2\n`));
 
     const replierRecsAfter = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
-    assert.equal(replierRecsAfter.length, 2);
+    assert.equal(replierRecsAfter.length, 1);
     assert.equal(replierRecsAfter[0].id, replierRecsBeforeKill[0].id);
     assert.equal(alpha.events.filter((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId).length, 1);
 
@@ -376,7 +380,7 @@ test("B killed after journalling a reply before replier-side record, between mul
 
     await waitForHoldHit(workspaceB, peerPostPath);
     const replierRec = (discordState(workspaceA).messages ?? []).find(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     assert.ok(replierRec, "replier record should exist before peer post");
 
@@ -402,7 +406,7 @@ test("B killed after journalling a reply before replier-side record, between mul
       const discord = discordState(workspaceA);
       const updated = (discord.messages ?? []).find((m) => m.id === replierRec.id);
       const bMarks = reactionsByTokenOn(discord, "beta-win-channel", receiverReqMsg.id, WIN_TOKEN);
-      return updated?.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${replyPart1Id})`)
+      return extractMessageText(updated).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${replyPart1Id})`)
         && bMarks.includes("✅");
     }, () => `B completed link edit and ✅ after restart`);
 
@@ -421,7 +425,7 @@ test("B killed after journalling a reply before replier-side record, between mul
     );
     assert.equal(
       (discordState(workspaceA).messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+        (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
       ).length,
       1,
     );
@@ -482,9 +486,9 @@ test("reply whose last part lands after the expiry instant because of B's restar
   await waitForHoldHit(workspaceB, peerPostPath);
 
   const replierRecsBeforeKill = (discordState(workspaceA).messages ?? []).filter(
-    (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+    (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
   );
-  assert.equal(replierRecsBeforeKill.length, 2);
+  assert.equal(replierRecsBeforeKill.length, 1);
   const replierChunk1Id = replierRecsBeforeKill[0].id;
   const peerReplyPart1 = (discordState(workspaceA).messages ?? []).find(
     (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
@@ -542,7 +546,7 @@ test("reply whose last part lands after the expiry instant because of B's restar
   assert.equal(alpha.events.filter((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId).length, 0);
   const discordFinal = discordState(workspaceA);
   assert.equal(
-    (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId)).length,
+    (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId)).length,
     0,
   );
   assert.equal(reactionsByTokenOn(discordFinal, PEER_CHANNEL_ID, peerReplyPart1.id, MAC_TOKEN).includes("📥"), false);
@@ -613,7 +617,7 @@ test("A killed after journalling a taken reply before 📥, before receiver-side
     }, () => `peer reply part 1 for ${stage.name}`);
 
     const replierRec = (discordState(workspaceA).messages ?? []).find(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     assert.ok(replierRec);
 
@@ -650,7 +654,7 @@ test("A killed after journalling a taken reply before 📥, before receiver-side
       assert.equal(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peerReplyPart1.id, MAC_TOKEN).includes("📥"), false);
     } else if (stage.holdKind === "receiver-record") {
       assert.equal(
-        (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId)).length,
+        (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId)).length,
         0,
       );
     } else if (stage.holdKind === "sender-check-mark") {
@@ -658,7 +662,7 @@ test("A killed after journalling a taken reply before 📥, before receiver-side
     } else {
       const currentSender = (discordState(workspaceA).messages ?? []).find((m) => m.id === senderReqMsg.id);
       assert.equal(
-        currentSender?.content.includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`),
+        extractMessageText(currentSender).includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`),
         false,
       );
     }
@@ -673,15 +677,15 @@ test("A killed after journalling a taken reply before 📥, before receiver-side
       const discord = discordState(workspaceA);
       const taken = reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReplyPart1.id, MAC_TOKEN);
       const replyRecs = (discord.messages ?? []).filter(
-        (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId),
+        (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId),
       );
       const reqMarks = reactionsByTokenOn(discord, "alpha-channel", senderReqMsg.id, MAC_TOKEN);
       const repointed = (discord.messages ?? []).find((m) => m.id === senderReqMsg.id);
       return taken.includes("📥")
         && replyRecs.length === 1
-        && replyRecs[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${replierRec.id})`)
+        && extractMessageText(replyRecs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${replierRec.id})`)
         && reqMarks.includes("✅")
-        && repointed?.content.includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
+        && extractMessageText(repointed).includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
     }, () => `A recovered all reply steps for ${stage.name}`);
 
     // A different launch does not receive the reply.
@@ -707,7 +711,7 @@ test("A killed after journalling a taken reply before 📥, before receiver-side
     const discordFinal = discordState(workspaceA);
     assert.equal(reactionsByTokenOn(discordFinal, PEER_CHANNEL_ID, peerReplyPart1.id, MAC_TOKEN).filter((e) => e === "📥").length, 1);
     assert.equal(
-      (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId)).length,
+      (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId)).length,
       1,
     );
     assert.equal(reactionsByTokenOn(discordFinal, "alpha-channel", senderReqMsg.id, MAC_TOKEN).filter((e) => e === "✅").length, 1);
@@ -750,9 +754,9 @@ test("A killed after journalling a refusal mark and before ⚠️ and the notice
 
   const senderReqMsg = await waitFor(() => {
     const msgs = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
-    return msgs[0]?.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReqPart1.id})`)
+    return extractMessageText(msgs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReqPart1.id})`)
       ? msgs[0]
       : null;
   }, () => `linked sender request record for ${requestId}`);
@@ -952,7 +956,7 @@ test("A killed while expiring a peer request after the Peer Channel read and bef
       const reqMarks = reactionsByTokenOn(discord, "alpha-channel", senderReqMsg.id, MAC_TOKEN);
       const repointed = (discord.messages ?? []).find((m) => m.id === senderReqMsg.id);
       return reqMarks.includes("✅")
-        && repointed?.content.includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
+        && extractMessageText(repointed).includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
     }, () => `A's request record got ✅ and re-pointed link instead of ⚠️`);
 
     await fenceOwnerMessage(workspaceA, alpha2, "alpha-channel", "fence-a-expire-timely");
@@ -1153,10 +1157,10 @@ test("gateway resume during recovery and Router restart during catch-up add no s
     await waitFor(() => {
       const discord = discordState(workspaceA);
       const replierRecs = (discord.messages ?? []).filter(
-        (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+        (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
       );
       return replierRecs.length === 1
-        && replierRecs[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})`)
+        && extractMessageText(replierRecs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})`)
         && reactionsByTokenOn(discord, "beta-win-channel", receiverReqMsg.id, WIN_TOKEN).includes("✅");
     }, () => `B completed reply recovery cleanly`);
 
@@ -1188,13 +1192,13 @@ test("gateway resume during recovery and Router restart during catch-up add no s
       const discord = discordState(workspaceA);
       const senderUpdated = (discord.messages ?? []).find((m) => m.id === senderReqMsg.id);
       return reactionsByTokenOn(discord, "alpha-channel", senderReqMsg.id, MAC_TOKEN).includes("✅")
-        && senderUpdated?.content.includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
+        && extractMessageText(senderUpdated).includes(`[counterpart](https://discord.com/channels/guild-id/beta-win-channel/${receiverReqMsg.id})`);
     }, () => `A completed reply recovery cleanly`);
 
     await fenceOwnerMessage(workspaceA, alpha2, "alpha-channel", "fence-resume-recovery-a");
     const discordFinal = discordState(workspaceA);
     assert.equal(
-      (discordFinal.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId)).length,
+      (discordFinal.messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId)).length,
       1,
     );
     assert.equal(
@@ -1202,7 +1206,7 @@ test("gateway resume during recovery and Router restart during catch-up add no s
       1,
     );
     assert.equal(
-      (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId)).length,
+      (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId)).length,
       1,
     );
     assert.deepEqual(reactionsByTokenOn(discordFinal, PEER_CHANNEL_ID, peerReplyPart1.id, MAC_TOKEN), ["📥"]);
@@ -1246,7 +1250,7 @@ test("gateway resume during recovery and Router restart during catch-up add no s
 
     await waitFor(() => {
       const msgs = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === PEER_CHANNEL_ID);
-      return msgs.some((m) => m.content.includes(req1Id)) && msgs.some((m) => m.content.includes(req2Id));
+      return msgs.some((m) => extractMessageText(m).includes(req1Id)) && msgs.some((m) => extractMessageText(m).includes(req2Id));
     }, () => `both peer requests posted before B starts`);
 
     // Start B with a hold on beta-win-channel bot POST so B journals req1 during startup catch-up and pauses mid-catch-up.
@@ -1279,11 +1283,11 @@ test("gateway resume during recovery and Router restart during catch-up add no s
     assert.equal(betaWin2.events.filter((e) => e.event === "agent_message" && e.request_id === req1Id).length, 1);
     assert.equal(betaWin2.events.filter((e) => e.event === "agent_message" && e.request_id === req2Id).length, 1);
     assert.equal(
-      (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(req1Id)).length,
+      (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(req1Id)).length,
       1,
     );
     assert.equal(
-      (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(req2Id)).length,
+      (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(req2Id)).length,
       1,
     );
 
@@ -1334,10 +1338,10 @@ test("gateway resume during recovery and Router restart during catch-up add no s
     for (const reqId of [req1Id, req2Id]) {
       assert.equal(alpha2.events.filter((e) => e.event === "agent_message" && e.request_id === reqId).length, 1);
       assert.equal(
-        (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(reqId)).length,
+        (discordFinal.messages ?? []).filter((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(reqId)).length,
         1,
       );
-      const senderReq = (discordFinal.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(reqId));
+      const senderReq = (discordFinal.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(reqId));
       const peerReply = (discordFinal.messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(reqId));
       assert.deepEqual(reactionsByTokenOn(discordFinal, "alpha-channel", senderReq.id, MAC_TOKEN), ["✅"]);
       assert.deepEqual(reactionsByTokenOn(discordFinal, PEER_CHANNEL_ID, peerReply.id, MAC_TOKEN), ["📥"]);
@@ -1605,7 +1609,7 @@ test("B stopped after journalling a peer reply failure and before placing ⚠️
   await waitFor(() => {
     const discord = discordState(workspaceA);
     const replyRecOnB = (discord.messages ?? []).find(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     return (
       replyRecOnB

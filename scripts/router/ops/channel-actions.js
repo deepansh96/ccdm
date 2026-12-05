@@ -86,7 +86,7 @@ async function editMessage(ctx, args) {
   if (message.webhook_id !== secret.webhook_id) {
     throw new ScopeViolation(args.message_id, "only this project's own webhook messages can be edited");
   }
-  if (isAgentMessageRecord(message.content)) {
+  if (isAgentMessageRecord(message)) {
     throw new OpError("invalid_args", "Agent Message records cannot be edited");
   }
   return coalescedEdit(`${secret.webhook_id}/${message.id}`, arrival, args.text, async text => {
@@ -102,7 +102,7 @@ async function editBotMessage(ctx, args, arrival) {
   if (message.webhook_id || !ctx.bot.id || message.author?.id !== ctx.bot.id) {
     throw new ScopeViolation(args.message_id, "only the bot's own messages can be edited");
   }
-  if (isAgentMessageRecord(message.content)) {
+  if (isAgentMessageRecord(message)) {
     throw new OpError("invalid_args", "Agent Message records cannot be edited");
   }
   const { channel_id: channelId } = ctx.session.route;
@@ -124,7 +124,7 @@ function isProtectedRecordMark(emoji) {
 async function react(ctx, args) {
   if (typeof args.emoji !== "string" || args.emoji.length === 0) throw new OpError("invalid_args", "emoji is required");
   const message = await scopedMessage(ctx, args.message_id);
-  if (isProtectedRecordMark(args.emoji) && isAgentMessageRecord(message.content)) {
+  if (isProtectedRecordMark(args.emoji) && isAgentMessageRecord(message)) {
     throw new OpError("invalid_args", "Agent Message record outcome marks cannot be changed");
   }
   await discordRequest(args.remove === true ? "DELETE" : "PUT",

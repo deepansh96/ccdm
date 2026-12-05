@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import {
@@ -20,6 +21,9 @@ import {
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -89,11 +93,10 @@ test("granted peer agent_request returns at once, posts linked sender record and
 
   const { senderPost, peerPost, linked, discord } = done;
   assert.equal(senderPost.username, "alpha-claude");
-  assert.ok(
-    senderPost.content.startsWith(`-# ⇄ Agent Request to **beta-win @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPost.id})\n`),
-    `unexpected sender record content: ${senderPost.content}`,
+  assert.equal(
+    extractMessageText(senderPost),
+    `-# ⇄ **Agent Request → beta-win @ win** · ${requestId} · 26 chars · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPost.id})`,
   );
-  assert.ok(senderPost.content.endsWith("\nCheck Windows build status"));
   assert.equal(linked.messageId, senderPost.id);
 
   // Peer Channel message from root bot: header, single-line JSON envelope, text.
@@ -222,8 +225,8 @@ test("4000-character text with tabs, CRLF, and outer whitespace splits across Pe
   }
   assert.equal(bodyPieces.join(""), expectedTrimmed);
   assert.ok(
-    linked.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPosts[0].id})`),
-    `sender record should link to part 1: ${linked.content}`,
+    extractMessageText(linked).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPosts[0].id})`),
+    `sender record should link to part 1: ${extractMessageText(linked)}`,
   );
 
   // Every write used empty allowed_mentions.
@@ -620,7 +623,7 @@ test("transient Peer Channel post failures are retried and post the request once
   const parsed = parsePeerPart1(peerPosts[0].content);
   assert.equal(parsed.envelope.id, requestId);
   assert.equal(parsed.body, "Survive transient errors");
-  assert.ok(done.linked.content.includes(peerPosts[0].id));
+  assert.ok(extractMessageText(done.linked).includes(peerPosts[0].id));
   assert.deepEqual(alpha.events.filter((e) => e.event === "agent_message"), []);
   assert.deepEqual(discord.reactions ?? [], []);
 });

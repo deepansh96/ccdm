@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
-import { createBridgeWorkspace, injectDiscordMessage } from "./support/bridge.js";
+import { createBridgeWorkspace, injectDiscordInteraction, injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
@@ -36,6 +37,9 @@ import {
 } from "./support/thread-supervisor.js";
 
 test.afterEach(cleanup);
+
+const require = createRequire(import.meta.url);
+const { IS_COMPONENTS_V2, extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 const SUPERVISOR_ENV = { CCDM_ROUTER_RECONNECT_MIN_MS: "50", CCDM_ROUTER_RECONNECT_MAX_MS: "200" };
 const PREFIX = "-# ⇄ Agent ";
@@ -201,7 +205,7 @@ test("reply and edit_message refuse leading whitespace before the record prefix 
   assert.deepEqual(discord.edits ?? [], []);
 });
 
-test("4000-character Agent Request and Agent Reply give every chunk a record header, preserve full text, and refuse edit_message on continuation chunks", async () => {
+test("4000-character Agent Request and Agent Reply post single V2 cards, expand losslessly, and refuse edit_message", async () => {
   const workspace = createRouterWorkspace({
     ...routerRegistry({
       demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
@@ -234,60 +238,65 @@ test("4000-character Agent Request and Agent Reply give every chunk a record hea
   );
 
   const afterRequest = readState(workspace.stateDir).fixtures.discord;
-  const senderReqChunks = afterRequest.messages.filter((m) => m.channelId === "demo-channel" && m.webhookId);
-  const receiverReqChunks = afterRequest.messages.filter((m) => m.channelId === "beta-channel" && !m.webhookId);
-  assert.ok(senderReqChunks.length >= 3, `expected >=3 sender request chunks, got ${senderReqChunks.length}`);
-  assert.ok(receiverReqChunks.length >= 3, `expected >=3 receiver request chunks, got ${receiverReqChunks.length}`);
+  const senderReqCards = afterRequest.messages.filter((m) => m.channelId === "demo-channel" && m.webhookId);
+  const receiverReqCards = afterRequest.messages.filter((m) => m.channelId === "beta-channel" && !m.webhookId);
+  assert.equal(senderReqCards.length, 1, `expected 1 sender request card, got ${senderReqCards.length}`);
+  assert.equal(receiverReqCards.length, 1, `expected 1 receiver request card, got ${receiverReqCards.length}`);
 
-  const senderReqFirst = senderReqChunks[0];
-  const receiverReqFirst = receiverReqChunks[0];
-  assert.deepEqual(reqEvent.post, { channel_id: "beta-channel", message_id: receiverReqFirst.id });
+  const [senderReqCard] = senderReqCards;
+  const [receiverReqCard] = receiverReqCards;
+  assert.equal(senderReqCard.flags, IS_COMPONENTS_V2);
+  assert.equal(receiverReqCard.flags, IS_COMPONENTS_V2);
+  assert.deepEqual(reqEvent.post, { channel_id: "beta-channel", message_id: receiverReqCard.id });
   assert.equal(
-    headerLine(senderReqFirst.content),
-    `-# ⇄ Agent Request to **beta-codex** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/beta-channel/${receiverReqFirst.id})`,
+    extractMessageText(senderReqCard),
+    `-# ⇄ **Agent Request → beta-codex** · ${reqId} · 4000 chars · [counterpart](https://discord.com/channels/guild-id/beta-channel/${receiverReqCard.id})`,
   );
   assert.equal(
-    headerLine(receiverReqFirst.content),
-    `-# ⇄ Agent Request from **demo-claude** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/demo-channel/${senderReqFirst.id})`,
+    extractMessageText(receiverReqCard),
+    `-# ⇄ **Agent Request ← demo-claude** · ${reqId} · 4000 chars · [counterpart](https://discord.com/channels/guild-id/demo-channel/${senderReqCard.id})`,
   );
 
-  for (const [side, chunks] of [["sender-request", senderReqChunks], ["receiver-request", receiverReqChunks]]) {
-    const total = chunks.length;
-    for (const [index, chunk] of chunks.entries()) {
-      assert.ok(chunk.content.startsWith(PREFIX), `${side} chunk ${index + 1} missing prefix: ${chunk.content.slice(0, 80)}`);
-      assert.ok(chunk.content.length <= 2000, `${side} chunk ${index + 1} exceeded 2000 (${chunk.content.length})`);
-      if (index > 0) {
-        assert.equal(
-          headerLine(chunk.content),
-          `-# ⇄ Agent Request · ${reqId} · part ${index + 1}/${total}`,
-          `${side} chunk ${index + 1} header`,
-        );
-      }
-    }
-    const recovered = chunks.map((chunk) => stripHeaderLine(chunk.content)).join("");
-    assert.equal(recovered, longRequestText, `${side} full text must be recoverable`);
-  }
-
-  // edit_message on chunk 2 of the sender's own record (and root on chunk 2 of the receiver record) is refused with invalid_args.
-  const editChunk2 = await demo.request("edit_message", {
-    channel_id: "demo-channel",
-    message_id: senderReqChunks[1].id,
-    text: "tampered continuation chunk",
+  // Expanding the 4000-char request card recovers full text via card body + ephemeral follow-up.
+  const expandReq = injectDiscordInteraction(workspace, {
+    channelId: "beta-channel",
+    messageId: receiverReqCard.id,
+    customId: receiverReqCard.components[0].components[0].accessory.custom_id,
+    user: { id: OWNER_ID, username: "Owner" },
   });
-  assert.equal(editChunk2.ok, false, JSON.stringify(editChunk2));
-  assert.equal(editChunk2.error.code, "invalid_args");
-  assert.equal(editChunk2.error.message, "Agent Message records cannot be edited");
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.interactionFollowups ?? [])
+      .some((f) => f.interactionId === expandReq.id),
+    () => "4000-char request overflow follow-up",
+  );
+  const expandedReqMsg = readState(workspace.stateDir).fixtures.discord.messages.find((m) => m.id === receiverReqCard.id);
+  const reqInline = expandedReqMsg.components[0].components[2].content;
+  const reqRemainder = readState(workspace.stateDir).fixtures.discord.interactionFollowups
+    .filter((f) => f.interactionId === expandReq.id)
+    .map((f) => f.content.slice(f.content.indexOf("\n") + 1))
+    .join("");
+  assert.equal(`${reqInline}${reqRemainder}`, longRequestText, "4000-char request full text must be recoverable");
+
+  // edit_message on the sender's own record (and root on the receiver record) is refused with invalid_args.
+  const editSender = await demo.request("edit_message", {
+    channel_id: "demo-channel",
+    message_id: senderReqCard.id,
+    text: "tampered sender card",
+  });
+  assert.equal(editSender.ok, false, JSON.stringify(editSender));
+  assert.equal(editSender.error.code, "invalid_args");
+  assert.equal(editSender.error.message, "Agent Message records cannot be edited");
 
   await assert.rejects(
     root.client.request("edit_message", {
       channel_id: "beta-channel",
-      message_id: receiverReqChunks[1].id,
-      text: "tampered bot continuation chunk",
+      message_id: receiverReqCard.id,
+      text: "tampered bot card",
     }),
     { code: "invalid_args", message: /Agent Message records cannot be edited/ },
   );
 
-  // 4000-character Agent Reply (no newlines at all, exercising exact-limit chunking too).
+  // 4000-character Agent Reply (no newlines at all).
   const longReplyText = "A".repeat(1500) + "B".repeat(1500) + "C".repeat(1000);
   assert.equal(longReplyText.length, 4000);
   const replied = await beta.request("agent_reply", {
@@ -304,59 +313,61 @@ test("4000-character Agent Request and Agent Reply give every chunk a record hea
   );
 
   const afterReply = readState(workspace.stateDir).fixtures.discord;
-  const replierReplyChunks = afterReply.messages.filter((m) => m.channelId === "beta-channel" && m.webhookId);
-  const receiverReplyChunks = afterReply.messages.filter((m) => m.channelId === "demo-channel" && !m.webhookId);
-  assert.ok(replierReplyChunks.length >= 3, `expected >=3 replier reply chunks, got ${replierReplyChunks.length}`);
-  assert.ok(receiverReplyChunks.length >= 3, `expected >=3 receiver reply chunks, got ${receiverReplyChunks.length}`);
+  const replierReplyCards = afterReply.messages.filter((m) => m.channelId === "beta-channel" && m.webhookId);
+  const receiverReplyCards = afterReply.messages.filter((m) => m.channelId === "demo-channel" && !m.webhookId);
+  assert.equal(replierReplyCards.length, 1, `expected 1 replier reply card, got ${replierReplyCards.length}`);
+  assert.equal(receiverReplyCards.length, 1, `expected 1 receiver reply card, got ${receiverReplyCards.length}`);
 
-  const replierReplyFirst = replierReplyChunks[0];
-  const receiverReplyFirst = receiverReplyChunks[0];
-  assert.deepEqual(replyEvent.post, { channel_id: "demo-channel", message_id: receiverReplyFirst.id });
+  const [replierReplyCard] = replierReplyCards;
+  const [receiverReplyCard] = receiverReplyCards;
+  assert.deepEqual(replyEvent.post, { channel_id: "demo-channel", message_id: receiverReplyCard.id });
   assert.equal(
-    headerLine(replierReplyFirst.content),
-    `-# ⇄ Agent Reply to **demo-claude** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/demo-channel/${receiverReplyFirst.id})`,
+    extractMessageText(replierReplyCard),
+    `-# ⇄ **Agent Reply → demo-claude** · ${reqId} · 4000 chars · [counterpart](https://discord.com/channels/guild-id/demo-channel/${receiverReplyCard.id})`,
   );
   assert.equal(
-    headerLine(receiverReplyFirst.content),
-    `-# ⇄ Agent Reply from **beta-codex** · ${reqId} · [counterpart](https://discord.com/channels/guild-id/beta-channel/${replierReplyFirst.id})`,
+    extractMessageText(receiverReplyCard),
+    `-# ⇄ **Agent Reply ← beta-codex** · ${reqId} · 4000 chars · [counterpart](https://discord.com/channels/guild-id/beta-channel/${replierReplyCard.id})`,
   );
 
-  for (const [side, chunks] of [["replier-reply", replierReplyChunks], ["receiver-reply", receiverReplyChunks]]) {
-    const total = chunks.length;
-    for (const [index, chunk] of chunks.entries()) {
-      assert.ok(chunk.content.startsWith(PREFIX), `${side} chunk ${index + 1} missing prefix: ${chunk.content.slice(0, 80)}`);
-      assert.ok(chunk.content.length <= 2000, `${side} chunk ${index + 1} exceeded 2000 (${chunk.content.length})`);
-      if (index > 0) {
-        assert.equal(
-          headerLine(chunk.content),
-          `-# ⇄ Agent Reply · ${reqId} · part ${index + 1}/${total}`,
-          `${side} chunk ${index + 1} header`,
-        );
-      }
-    }
-    const recovered = chunks.map((chunk) => stripHeaderLine(chunk.content)).join("");
-    assert.equal(recovered, longReplyText, `${side} full text must be recoverable`);
-  }
+  const expandReply = injectDiscordInteraction(workspace, {
+    channelId: "demo-channel",
+    messageId: receiverReplyCard.id,
+    customId: receiverReplyCard.components[0].components[0].accessory.custom_id,
+    user: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.interactionFollowups ?? [])
+      .some((f) => f.interactionId === expandReply.id),
+    () => "4000-char reply overflow follow-up",
+  );
+  const expandedReplyMsg = readState(workspace.stateDir).fixtures.discord.messages.find((m) => m.id === receiverReplyCard.id);
+  const replyInline = expandedReplyMsg.components[0].components[2].content;
+  const replyRemainder = readState(workspace.stateDir).fixtures.discord.interactionFollowups
+    .filter((f) => f.interactionId === expandReply.id)
+    .map((f) => f.content.slice(f.content.indexOf("\n") + 1))
+    .join("");
+  assert.equal(`${replyInline}${replyRemainder}`, longReplyText, "4000-char reply full text must be recoverable");
 
-  // ✅ marks land on the first chunk of each request post only.
+  // ✅ marks land on both request cards.
   const checkMarks = (afterReply.reactions ?? []).filter((r) => r.emoji === encodeURIComponent("✅"));
   assert.deepEqual(checkMarks, [
-    { authorization: `Bot ${ROOT_TOKEN}`, channelId: "demo-channel", emoji: encodeURIComponent("✅"), messageId: senderReqFirst.id },
-    { authorization: `Bot ${ROOT_TOKEN}`, channelId: "beta-channel", emoji: encodeURIComponent("✅"), messageId: receiverReqFirst.id },
+    { authorization: `Bot ${ROOT_TOKEN}`, channelId: "demo-channel", emoji: encodeURIComponent("✅"), messageId: senderReqCard.id },
+    { authorization: `Bot ${ROOT_TOKEN}`, channelId: "beta-channel", emoji: encodeURIComponent("✅"), messageId: receiverReqCard.id },
   ]);
 
-  // edit_message on chunk 2 of the replier's own reply record is also refused.
-  const editReplyChunk2 = await beta.request("edit_message", {
+  // edit_message on the replier's own reply record is also refused.
+  const editReply = await beta.request("edit_message", {
     channel_id: "beta-channel",
-    message_id: replierReplyChunks[1].id,
-    text: "tampered reply chunk 2",
+    message_id: replierReplyCard.id,
+    text: "tampered reply card",
   });
-  assert.equal(editReplyChunk2.ok, false, JSON.stringify(editReplyChunk2));
-  assert.equal(editReplyChunk2.error.code, "invalid_args");
-  assert.equal(editReplyChunk2.error.message, "Agent Message records cannot be edited");
+  assert.equal(editReply.ok, false, JSON.stringify(editReply));
+  assert.equal(editReply.error.code, "invalid_args");
+  assert.equal(editReply.error.message, "Agent Message records cannot be edited");
 });
 
-test("thread reconcile still treats an owner message as unanswered after a two-chunk Agent Request record in the thread", async () => {
+test("thread reconcile still treats an owner message as unanswered after an Agent Request card in the thread", async () => {
   const workspace = createRouterWorkspace({
     ...routerRegistry({
       demo: {
@@ -409,7 +420,7 @@ test("thread reconcile still treats an owner message as unanswered after a two-c
   );
   await assertSupervisorStops(supervisor);
 
-  // Use the real Router to post a real two-chunk Agent Request from this thread to beta.
+  // Use the real Router to post a real Components V2 Agent Request card from this thread to beta.
   const demoThread = await connectAgentThread(workspace, { project: "demo", threadId, provider: "claude" });
   const beta = await connectAgentProject(workspace, "beta");
   const twoChunkText = `${"p".repeat(1400)}\n${"q".repeat(1200)}`;
@@ -421,31 +432,23 @@ test("thread reconcile still treats an owner message as unanswered after a two-c
   assert.equal(sent.ok, true, JSON.stringify(sent));
   await waitFor(
     () => beta.events.some((event) => event.event === "agent_message" && event.request_id === sent.result.request_id),
-    () => "beta receives 2-chunk request",
+    () => "beta receives request",
   );
 
   const postedInThread = (readState(workspace.stateDir).fixtures.discord.messages ?? [])
     .filter((m) => m.channelId === threadId && m.webhookId);
-  assert.equal(postedInThread.length, 2, `expected 2-chunk sender record in thread, got ${postedInThread.length}`);
+  assert.equal(postedInThread.length, 1, `expected 1 sender record card in thread, got ${postedInThread.length}`);
 
-  // Seed thread history newest-first: chunk 2, chunk 1 (both real Router posts), then the owner's unanswered question.
+  // Seed thread history newest-first: the V2 card, then the owner's unanswered question.
   updateState(workspace.stateDir, (state) => {
     (state.fixtures.discord.history ||= {})[threadId] = [
-      {
-        id: postedInThread[1].id,
-        type: 0,
-        channel_id: threadId,
-        content: postedInThread[1].content,
-        attachments: [],
-        timestamp: "2026-09-30T10:01:05.000Z",
-        webhook_id: postedInThread[1].webhookId,
-        author: { id: postedInThread[1].webhookId, username: postedInThread[1].username, bot: true },
-      },
       {
         id: postedInThread[0].id,
         type: 0,
         channel_id: threadId,
         content: postedInThread[0].content,
+        flags: postedInThread[0].flags,
+        components: postedInThread[0].components,
         attachments: [],
         timestamp: "2026-09-30T10:01:00.000Z",
         webhook_id: postedInThread[0].webhookId,
@@ -463,7 +466,7 @@ test("thread reconcile still treats an owner message as unanswered after a two-c
     ];
   });
 
-  // Restart the Thread Supervisor: reconcile must walk past BOTH record chunks and boot the thread for owner-unanswered-1.
+  // Restart the Thread Supervisor: reconcile must walk past the V2 card and boot the thread for owner-unanswered-1.
   const restarted = await startThreadSupervisor(workspace, { env: SUPERVISOR_ENV });
   try {
     await waitFor(
@@ -479,15 +482,15 @@ test("thread reconcile still treats an owner message as unanswered after a two-c
     );
     assert.equal(bootstrap.meta.message_id, "owner-unanswered-1");
     assert.ok(bootstrap.content.includes("please check the failing build"), bootstrap.content);
-    assert.equal(bootstrap.content.includes("pppppppp"), false, "record chunk 1 must not enter bootstrap");
-    assert.equal(bootstrap.content.includes("qqqqqqqq"), false, "record chunk 2 must not enter bootstrap");
+    assert.equal(bootstrap.content.includes("pppppppp"), false, "record card must not enter bootstrap");
+    assert.equal(bootstrap.content.includes("qqqqqqqq"), false, "record card must not enter bootstrap");
   } finally {
     await assertSupervisorStops(restarted);
   }
 });
 
-test("Conversation Reminder discovery ignores later chunks of a two-chunk Agent Message record", async () => {
-  // First produce real two-chunk sender (webhook) and receiver (root-bot) records via the Router.
+test("Conversation Reminder discovery ignores Components V2 Agent Message cards", async () => {
+  // First produce real sender (webhook) and receiver (root-bot) V2 cards via the Router.
   const producerWs = createRouterWorkspace(routerRegistry({
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
@@ -504,47 +507,46 @@ test("Conversation Reminder discovery ignores later chunks of a two-chunk Agent 
   assert.equal(sent.ok, true, JSON.stringify(sent));
   await waitFor(
     () => betaClient.events.some((e) => e.event === "agent_message" && e.request_id === sent.result.request_id),
-    () => "beta receives 2-chunk request",
+    () => "beta receives request",
   );
   const produced = readState(producerWs.stateDir).fixtures.discord.messages;
-  const senderChunks = produced.filter((m) => m.channelId === "demo-channel" && m.webhookId);
-  const receiverChunks = produced.filter((m) => m.channelId === "beta-channel" && !m.webhookId);
-  assert.equal(senderChunks.length, 2, `expected 2 sender chunks, got ${senderChunks.length}`);
-  assert.equal(receiverChunks.length, 2, `expected 2 receiver chunks, got ${receiverChunks.length}`);
+  const senderCards = produced.filter((m) => m.channelId === "demo-channel" && m.webhookId);
+  const receiverCards = produced.filter((m) => m.channelId === "beta-channel" && !m.webhookId);
+  assert.equal(senderCards.length, 1, `expected 1 sender card, got ${senderCards.length}`);
+  assert.equal(receiverCards.length, 1, `expected 1 receiver card, got ${receiverCards.length}`);
 
-  // Feed those exact two-chunk records into Conversation Reminder discovery across unanswered, answered, and closed channels.
+  // Feed those exact V2 cards into Conversation Reminder discovery across unanswered, answered, and closed channels.
   const workspace = createBridgeWorkspace();
   const stateDir = await setupReminder(workspace, {
     unanswered: "ch-unanswered",
     answered: "ch-answered",
     closed: "ch-closed",
   });
-  const rootPost = (id, timestamp, content) => ({
-    id, timestamp, content, type: 0, attachments: [],
+  const rootPost = (id, timestamp, card) => ({
+    id, timestamp, content: card.content, flags: card.flags, components: card.components, type: 0, attachments: [],
     author: { id: "fixture-bot-user-id", bot: true },
+  });
+  const webhookCard = (id, timestamp, hook, card) => ({
+    ...reminderMessage(id, timestamp, hook, ""),
+    flags: card.flags,
+    components: card.components,
   });
 
   seedReminderHistory(workspace, {
     "ch-unanswered": [
-      rootPost("1005", "2026-09-20T08:06:05Z", receiverChunks[1].content),
-      rootPost("1004", "2026-09-20T08:06:00Z", receiverChunks[0].content),
-      reminderMessage("1003", "2026-09-20T08:05:05Z", "hook-unanswered", senderChunks[1].content),
-      reminderMessage("1002", "2026-09-20T08:05:00Z", "hook-unanswered", senderChunks[0].content),
+      rootPost("1004", "2026-09-20T08:06:00Z", receiverCards[0]),
+      webhookCard("1002", "2026-09-20T08:05:00Z", "hook-unanswered", senderCards[0]),
       reminderMessage("1001", "2026-09-20T08:00:00Z", "owner", "Please inspect the deploy"),
     ],
     "ch-answered": [
-      rootPost("2006", "2026-09-20T08:11:05Z", receiverChunks[1].content),
-      rootPost("2005", "2026-09-20T08:11:00Z", receiverChunks[0].content),
-      reminderMessage("2004", "2026-09-20T08:10:05Z", "hook-answered", senderChunks[1].content),
-      reminderMessage("2003", "2026-09-20T08:10:00Z", "hook-answered", senderChunks[0].content),
+      rootPost("2005", "2026-09-20T08:11:00Z", receiverCards[0]),
+      webhookCard("2003", "2026-09-20T08:10:00Z", "hook-answered", senderCards[0]),
       reminderMessage("2002", "2026-09-20T08:05:00Z", "hook-answered", "Deploy looks good."),
       reminderMessage("2001", "2026-09-20T08:00:00Z", "owner", "How is the deploy?"),
     ],
     "ch-closed": [
-      rootPost("3007", "2026-09-20T08:11:05Z", receiverChunks[1].content),
-      rootPost("3006", "2026-09-20T08:11:00Z", receiverChunks[0].content),
-      reminderMessage("3005", "2026-09-20T08:10:05Z", "hook-closed", senderChunks[1].content),
-      reminderMessage("3004", "2026-09-20T08:10:00Z", "hook-closed", senderChunks[0].content),
+      rootPost("3006", "2026-09-20T08:11:00Z", receiverCards[0]),
+      webhookCard("3004", "2026-09-20T08:10:00Z", "hook-closed", senderCards[0]),
       reminderMessage("3003", "2026-09-20T08:06:00Z", "owner", "/close"),
       reminderMessage("3002", "2026-09-20T08:05:00Z", "hook-closed", "All set."),
       reminderMessage("3001", "2026-09-20T08:00:00Z", "owner", "Wrap it up"),
@@ -558,18 +560,15 @@ test("Conversation Reminder discovery ignores later chunks of a two-chunk Agent 
       ["unanswered", "answered", "closed"].every((name) =>
         current.conversations[name]?.reconciliation_status === "ready"));
 
-    // Unanswered: chunk 2 did not arm a reminder or count as an agent response.
     assert.equal(ready.conversations.unanswered.state, "open-paused");
     assert.equal(ready.conversations.unanswered.discovery.basis, "no-answer-after-reply");
     assert.equal(ready.conversations.unanswered.response_message_id, null);
 
-    // Answered: keeps the real answer 2002 (at 08:05:00Z), not chunk 2 (at 08:10:05Z).
     assert.equal(ready.conversations.answered.state, "awaiting-owner");
     assert.equal(ready.conversations.answered.response_message_id, "2002");
     assert.equal(ready.conversations.answered.response_at, "2026-09-20T08:05:00Z");
     assert.equal(ready.conversations.answered.due_at, "2026-09-20T09:05:00Z");
 
-    // Closed: stays closed and was not reopened or armed.
     assert.equal(ready.conversations.closed.state, "closed");
     assert.equal(ready.conversations.closed.discovery.basis, "closed-in-history");
   } finally {

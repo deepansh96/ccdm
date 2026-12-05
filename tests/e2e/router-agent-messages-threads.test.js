@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import { injectDiscordMessage } from "./support/bridge.js";
@@ -19,6 +20,9 @@ import {
   startThreadSupervisor,
   supervisorStatus,
 } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -141,12 +145,12 @@ test("a thread session sends a request to another project's channel, posts under
   const receiverReqLink = `https://discord.com/channels/guild-id/beta-channel/${receiverReqPost.id}`;
   assert.equal(senderReqPost.username, "demo-codex · 37%");
   assert.equal(
-    senderReqPost.content,
-    `-# ⇄ Agent Request to **beta-codex** · ${reqId} · [counterpart](${receiverReqLink})\nCheck staging from thread`,
+    extractMessageText(senderReqPost),
+    `-# ⇄ **Agent Request → beta-codex** · ${reqId} · 25 chars · [counterpart](${receiverReqLink})`,
   );
   assert.equal(
-    receiverReqPost.content,
-    `-# ⇄ Agent Request from **demo-codex › Deploy Check** · ${reqId} · [counterpart](${senderReqLink})\nCheck staging from thread`,
+    extractMessageText(receiverReqPost),
+    `-# ⇄ **Agent Request ← demo-codex › Deploy Check** · ${reqId} · 25 chars · [counterpart](${senderReqLink})`,
   );
   // Sender-side post used parent webhook with thread_id=demo-thread; nothing was posted into demo-channel.
   assert.deepEqual(afterRequest.messages.filter((m) => m.channelId === "demo-channel"), []);
@@ -190,12 +194,12 @@ test("a thread session sends a request to another project's channel, posts under
   const replierReplyLink = `https://discord.com/channels/guild-id/beta-channel/${replierReplyPost.id}`;
   const receiverReplyLink = `https://discord.com/channels/guild-id/demo-thread/${receiverReplyPost.id}`;
   assert.equal(
-    replierReplyPost.content,
-    `-# ⇄ Agent Reply to **demo-codex › Deploy Check** · ${reqId} · [counterpart](${receiverReplyLink})\nStaging is healthy`,
+    extractMessageText(replierReplyPost),
+    `-# ⇄ **Agent Reply → demo-codex › Deploy Check** · ${reqId} · 18 chars · [counterpart](${receiverReplyLink})`,
   );
   assert.equal(
-    receiverReplyPost.content,
-    `-# ⇄ Agent Reply from **beta-codex** · ${reqId} · [counterpart](${replierReplyLink})\nStaging is healthy`,
+    extractMessageText(receiverReplyPost),
+    `-# ⇄ **Agent Reply ← beta-codex** · ${reqId} · 18 chars · [counterpart](${replierReplyLink})`,
   );
 
   const checkMarks = (afterReply.reactions ?? []).filter((r) => r.emoji === encodeURIComponent("✅"));
@@ -274,8 +278,8 @@ test("a channel session reaches a thread by project/<thread id>, Discord link, a
   const receiverPosts = afterRequests.messages.filter((m) => m.channelId === "beta-thread" && !m.webhookId);
   assert.equal(senderPosts.length, 3);
   assert.equal(receiverPosts.length, 3);
-  assert.match(senderPosts[0].content, new RegExp(`^-# ⇄ Agent Request to \\*\\*beta-gemini › Infra Check\\*\\* · ${requestIds[0]} · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-thread/${receiverPosts[0].id}\\)\nHello by id$`));
-  assert.match(receiverPosts[0].content, new RegExp(`^-# ⇄ Agent Request from \\*\\*demo-claude\\*\\* · ${requestIds[0]} · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${senderPosts[0].id}\\)\nHello by id$`));
+  assert.match(extractMessageText(senderPosts[0]), new RegExp(`^-# ⇄ \\*\\*Agent Request → beta-gemini › Infra Check\\*\\* · ${requestIds[0]} · 11 chars · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-thread/${receiverPosts[0].id}\\)$`));
+  assert.match(extractMessageText(receiverPosts[0]), new RegExp(`^-# ⇄ \\*\\*Agent Request ← demo-claude\\*\\* · ${requestIds[0]} · 11 chars · \\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${senderPosts[0].id}\\)$`));
 
   // Rotate beta-thread's launch key: a new launch of the target thread can still reply!
   writeThreadKey(workspace, "beta-thread", "beta-thread-key-2");
@@ -315,7 +319,7 @@ test("a channel session reaches a thread by project/<thread id>, Discord link, a
   assert.equal(replierPost.username, "beta-gemini · 64%");
   const receiverReplyPost = afterReply.messages.find((m) => m.id === replyEvent.post.message_id);
   assert.equal(receiverReplyPost.channelId, "demo-channel");
-  assert.match(receiverReplyPost.content, new RegExp(`^-# ⇄ Agent Reply from \\*\\*beta-gemini › Infra Check\\*\\* · ${requestIds[0]}`));
+  assert.match(extractMessageText(receiverReplyPost), new RegExp(`^-# ⇄ \\*\\*Agent Reply ← beta-gemini › Infra Check\\*\\* · ${requestIds[0]}`));
 });
 
 test("channel to own thread and thread to sibling thread require a self-grant", async () => {
@@ -524,16 +528,16 @@ test("an archived target thread returns target_closed whether or not a session i
   // Check headers & labels.
   const [idleMsg, liveMsg, offMsg] = state.messages;
   assert.match(
-    idleMsg.content,
-    /^-# ⇄ Agent Request to \*\*beta-codex › Old Task\*\* · req-[0-9a-f]{12} · not delivered: target_closed\nAre you still open\?$/,
+    extractMessageText(idleMsg),
+    /^-# ⇄ \*\*Agent Request → beta-codex › Old Task\*\* · req-[0-9a-f]{12} · 19 chars · not delivered: target_closed$/,
   );
   assert.match(
-    liveMsg.content,
-    /^-# ⇄ Agent Request to \*\*beta-gemini › Closing Task\*\* · req-[0-9a-f]{12} · not delivered: target_closed\nEven with listener connected$/,
+    extractMessageText(liveMsg),
+    /^-# ⇄ \*\*Agent Request → beta-gemini › Closing Task\*\* · req-[0-9a-f]{12} · 28 chars · not delivered: target_closed$/,
   );
   assert.match(
-    offMsg.content,
-    /^-# ⇄ Agent Request to \*\*beta-codex › Quiet Task\*\* · req-[0-9a-f]{12} · not delivered: target_offline\nSession stopped$/,
+    extractMessageText(offMsg),
+    /^-# ⇄ \*\*Agent Request → beta-codex › Quiet Task\*\* · req-[0-9a-f]{12} · 15 chars · not delivered: target_offline$/,
   );
   // The connected session on the archived thread received no agent_message event.
   await fenceOwnerMessage(workspace, archivedLive, "beta-archived-live", "fence-archived-live");
@@ -609,7 +613,7 @@ test("a thread archived while its request is open gets no further record, stays 
   // beta-channel got its replier-side reply record and ✅ on receiverPostA.
   const replierPostA = afterA.messages.find((m) => m.channelId === "beta-channel" && m.webhookId);
   assert.ok(replierPostA);
-  assert.equal(replierPostA.content, `-# ⇄ Agent Reply to **demo-claude › Sender Thread** · ${reqIdA}\nReply while sender archived`);
+  assert.equal(extractMessageText(replierPostA), `-# ⇄ **Agent Reply → demo-claude › Sender Thread** · ${reqIdA} · 27 chars`);
   assert.ok(
     (afterA.reactions ?? []).some((r) => r.channelId === "beta-channel" && r.messageId === receiverPostA.id && r.emoji === encodeURIComponent("✅")),
     `expected ✅ on receiverPostA: ${JSON.stringify(afterA.reactions)}`,
@@ -675,7 +679,7 @@ test("a thread archived while its request is open gets no further record, stays 
   assert.equal(afterB.threads["beta-thread"].archived, true);
   // demo-channel got the receiver-side reply record and ✅ on senderPostB.
   const receiverReplyB = afterB.messages.find((m) => m.id === replyEventB.post.message_id);
-  assert.equal(receiverReplyB.content, `-# ⇄ Agent Reply from **beta-codex › Target Thread** · ${reqIdB}\nReply while target archived`);
+  assert.equal(extractMessageText(receiverReplyB), `-# ⇄ **Agent Reply ← beta-codex › Target Thread** · ${reqIdB} · 27 chars`);
   assert.ok(
     (afterB.reactions ?? []).some((r) => r.channelId === "demo-channel" && r.messageId === senderPostB.id && r.emoji === encodeURIComponent("✅")),
     `expected ✅ on senderPostB: ${JSON.stringify(afterB.reactions)}`,
@@ -908,7 +912,7 @@ test("an Agent Request to a bound offline thread returns target_offline at once,
   // Wait for the sender-side ⚠️ record, then fence with an owner message in demo-channel.
   await waitFor(() => {
     const discord = readState(workspace.stateDir).fixtures.discord;
-    return (discord.messages ?? []).some((m) => m.channelId === "demo-channel" && m.content.includes("not delivered: target_offline"))
+    return (discord.messages ?? []).some((m) => m.channelId === "demo-channel" && extractMessageText(m).includes("not delivered: target_offline"))
       && (discord.reactions ?? []).some((r) => r.emoji === encodeURIComponent("⚠️"));
   }, () => `offline sender record: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord)}`);
   await fenceOwnerMessage(workspace, demo, "demo-channel", "fence-no-boot");

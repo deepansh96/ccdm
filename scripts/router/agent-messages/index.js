@@ -6,18 +6,26 @@
 // to the private ledger before it takes effect.
 const { envMs } = require("../deadlines.js");
 const { DiscordError, withDeadline } = require("../discord-rest.js");
+const { threadRoute } = require("../inbound.js");
 const { OpError } = require("../ops/errors.js");
 const { parsePeerPair } = require("../registry.js");
 const { channelName, isId, mintId } = require("./helpers.js");
 const { createAgentMessageLedger } = require("./ledger.js");
 const {
+  TOGGLE_CUSTOM_ID_PREFIX,
+  buildRecordCard,
   formatConversationLabel,
-  formatRecordChunks,
-  formatRecordHeader,
-  linkSuffixReserve,
   messageLink,
+  parseToggleCustomId,
 } = require("./record-format.js");
-const { editWebhookRecord, postRecord, reactMark } = require("./records.js");
+const {
+  editWebhookRecord,
+  postRecord,
+  reactMark,
+  respondInteractionEphemeral,
+  respondInteractionUpdate,
+  sendInteractionFollowup,
+} = require("./records.js");
 const {
   PEER_MARK_TAKEN,
   minuteMs,
@@ -229,18 +237,24 @@ function newExchange(overrides = {}) {
     sender_post_chunks: [],
     sender_post_done: false,
     sender_post_linked_url: null,
+    sender_post_expanded: false,
     receiver_post: null,
     receiver_post_chunks: [],
     receiver_post_done: false,
+    receiver_post_linked_url: null,
+    receiver_post_expanded: false,
     reply_info: null,
     reply_delivery_id: null,
     reply_sender_post: null,
     reply_sender_post_chunks: [],
     reply_sender_post_done: false,
     reply_sender_post_linked_url: null,
+    reply_sender_post_expanded: false,
     reply_receiver_post: null,
     reply_receiver_post_chunks: [],
     reply_receiver_post_done: false,
+    reply_receiver_post_linked_url: null,
+    reply_receiver_post_expanded: false,
     expired_delivery_id: null,
     expired_reason: null,
     expired_at_ms: null,
@@ -273,6 +287,10 @@ function createAgentMessages({
   const ledger = createAgentMessageLedger({ stateDir });
   // request_id -> exchange state
   const exchanges = new Map();
+  // request_id -> undelivered sender-side card metadata (retained with ledger)
+  const undeliveredCards = new Map();
+  // `${requestId}:${kind}:${side}` -> tail promise serializing link edits and toggle clicks
+  const cardEditLocks = new Map();
   // delivery_id -> delivery record
   const deliveries = new Map();
   // sending project -> timestamps (ms) of counted requests in the sliding window
@@ -439,6 +457,20 @@ function createAgentMessages({
       return await fn();
     } finally {
       if (projectSendLocks.get(project) === lock) projectSendLocks.delete(project);
+      release();
+    }
+  }
+
+  async function withCardEditLock(key, fn) {
+    const previous = cardEditLocks.get(key) ?? Promise.resolve();
+    let release;
+    const lock = new Promise(resolve => { release = resolve; });
+    cardEditLocks.set(key, lock);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      if (cardEditLocks.get(key) === lock) cardEditLocks.delete(key);
       release();
     }
   }
@@ -1034,6 +1066,8 @@ function createAgentMessages({
           setDone: value => { exchange.sender_post_done = value; },
           getLinkedUrl: () => exchange.sender_post_linked_url ?? null,
           setLinkedUrl: url => { exchange.sender_post_linked_url = url; },
+          isExpanded: () => Boolean(exchange.sender_post_expanded),
+          setExpanded: value => { exchange.sender_post_expanded = Boolean(value); },
         };
       }
       if (side === "receiver") {
@@ -1045,6 +1079,10 @@ function createAgentMessages({
           setChunks: chunks => { exchange.receiver_post_chunks = chunks; },
           isDone: () => exchange.receiver_post_done,
           setDone: value => { exchange.receiver_post_done = value; },
+          getLinkedUrl: () => exchange.receiver_post_linked_url ?? null,
+          setLinkedUrl: url => { exchange.receiver_post_linked_url = url; },
+          isExpanded: () => Boolean(exchange.receiver_post_expanded),
+          setExpanded: value => { exchange.receiver_post_expanded = Boolean(value); },
         };
       }
     } else if (kind === "reply") {
@@ -1059,6 +1097,8 @@ function createAgentMessages({
           setDone: value => { exchange.reply_sender_post_done = value; },
           getLinkedUrl: () => exchange.reply_sender_post_linked_url ?? null,
           setLinkedUrl: url => { exchange.reply_sender_post_linked_url = url; },
+          isExpanded: () => Boolean(exchange.reply_sender_post_expanded),
+          setExpanded: value => { exchange.reply_sender_post_expanded = Boolean(value); },
         };
       }
       if (side === "receiver") {
@@ -1070,6 +1110,10 @@ function createAgentMessages({
           setChunks: chunks => { exchange.reply_receiver_post_chunks = chunks; },
           isDone: () => exchange.reply_receiver_post_done,
           setDone: value => { exchange.reply_receiver_post_done = value; },
+          getLinkedUrl: () => exchange.reply_receiver_post_linked_url ?? null,
+          setLinkedUrl: url => { exchange.reply_receiver_post_linked_url = url; },
+          isExpanded: () => Boolean(exchange.reply_receiver_post_expanded),
+          setExpanded: value => { exchange.reply_receiver_post_expanded = Boolean(value); },
         };
       }
     }
@@ -1101,10 +1145,11 @@ function createAgentMessages({
     side,
     conversation,
     route = null,
-    header,
+    direction,
+    label,
     text,
+    counterpartUrl = null,
     contextPct,
-    reserveHeaderChars = 0,
     recordMissingRoute = false,
     markDoneOnFailure = false,
     keepPartialPostOnFailure = false,
@@ -1120,7 +1165,6 @@ function createAgentMessages({
           post: {
             ...existing,
             secret: null,
-            firstChunk: formatRecordChunks(header, text, { reserveHeaderChars })[0],
           },
         };
       }
@@ -1156,15 +1200,24 @@ function createAgentMessages({
       return { ok: false, post: null, reason: `${side} thread is archived` };
     }
 
+    const card = buildRecordCard({
+      kind,
+      side,
+      direction,
+      label,
+      requestId: exchange.request_id,
+      text,
+      expanded: false,
+      counterpartUrl,
+    });
+
     try {
       const posted = await postRecord(context, {
         mode: isWebhook ? "webhook" : "bot",
         route,
         channelId: conversation.conversation_id,
-        header,
-        text,
+        card,
         contextPct,
-        reserveHeaderChars,
         existingMessageIds: slot.getChunks(),
         onChunkPosted: ({ chunkIndex, chunkCount, messageId }) => recordPostChunk(exchange, {
           kind,
@@ -1177,6 +1230,7 @@ function createAgentMessages({
       });
       slot.setPost({ channel_id: posted.channel_id, message_id: posted.message_id });
       slot.setChunks([...posted.message_ids]);
+      if (counterpartUrl) slot.setLinkedUrl?.(counterpartUrl);
       slot.setDone(true);
       await appendBestEffort({
         type: "post",
@@ -1186,6 +1240,7 @@ function createAgentMessages({
         channel_id: posted.channel_id,
         message_id: posted.message_id,
         message_ids: posted.message_ids,
+        ...(counterpartUrl ? { linked_url: counterpartUrl } : {}),
       });
       return { ok: true, post: posted };
     } catch (error) {
@@ -1209,55 +1264,54 @@ function createAgentMessages({
 
   async function linkWebhookRecord(exchange, { kind, conversation, route, post, targetLabel, counterpartUrl }) {
     if (!post || !counterpartUrl || !route || (await isThreadArchived(conversation))) return;
-    const slot = postSlot(exchange, kind, "sender");
-    if (slot?.getLinkedUrl?.() === counterpartUrl) return;
-    const updatedHeader = formatRecordHeader({
-      kind,
-      direction: "to",
-      label: targetLabel,
-      requestId: exchange.request_id,
-      counterpartUrl,
-    });
-    try {
-      await editWebhookRecord({
-        context,
-        route,
-        secret: post.secret,
-        messageId: post.message_id,
-        firstChunk: post.firstChunk,
-        updatedHeader,
-      });
-      slot?.setLinkedUrl?.(counterpartUrl);
-      await appendBestEffort({
-        type: "post",
-        request_id: exchange.request_id,
+    await withCardEditLock(`${exchange.request_id}:${kind}:sender`, async () => {
+      const slot = postSlot(exchange, kind, "sender");
+      if (slot?.getLinkedUrl?.() === counterpartUrl) return;
+      const bodyText = kind === "reply" ? (exchange.reply_info?.text ?? "") : exchange.text;
+      const card = buildRecordCard({
         kind,
         side: "sender",
-        channel_id: post.channel_id,
-        message_id: post.message_id,
-        linked_url: counterpartUrl,
+        direction: "to",
+        label: targetLabel,
+        requestId: exchange.request_id,
+        text: bodyText,
+        expanded: Boolean(slot?.isExpanded?.()),
+        counterpartUrl,
       });
-    } catch (error) {
-      log?.(`agent_message_link_edit_failed id=${exchange.request_id} kind=${kind} error=${error.message}`);
-    }
+      try {
+        await editWebhookRecord({
+          context,
+          route,
+          secret: post.secret,
+          messageId: post.message_id,
+          card,
+        });
+        slot?.setLinkedUrl?.(counterpartUrl);
+        await appendBestEffort({
+          type: "post",
+          request_id: exchange.request_id,
+          kind,
+          side: "sender",
+          channel_id: post.channel_id,
+          message_id: post.message_id,
+          linked_url: counterpartUrl,
+        });
+      } catch (error) {
+        log?.(`agent_message_link_edit_failed id=${exchange.request_id} kind=${kind} error=${error.message}`);
+      }
+    });
   }
 
-  async function postRequestSenderSide(exchange, { guildId, senderRoute, contextPct, linkChannelId }) {
-    const header = formatRecordHeader({
-      kind: "request",
-      direction: "to",
-      label: formatConversationLabel(exchange.to),
-      requestId: exchange.request_id,
-    });
+  async function postRequestSenderSide(exchange, { guildId, senderRoute, contextPct }) {
     const result = await postExchangeRecord(exchange, {
       kind: "request",
       side: "sender",
       conversation: exchange.from,
       route: senderRoute,
-      header,
+      direction: "to",
+      label: formatConversationLabel(exchange.to),
       text: exchange.text,
       contextPct,
-      reserveHeaderChars: linkSuffixReserve(guildId, linkChannelId),
       keepPartialPostOnFailure: true,
     });
     if (!result.ok) {
@@ -1283,19 +1337,14 @@ function createAgentMessages({
   }
 
   async function postRequestReceiverSide(exchange, { guildId, senderUrl }) {
-    const header = formatRecordHeader({
-      kind: "request",
-      direction: "from",
-      label: formatConversationLabel(exchange.from),
-      requestId: exchange.request_id,
-      counterpartUrl: senderUrl,
-    });
     const result = await postExchangeRecord(exchange, {
       kind: "request",
       side: "receiver",
       conversation: exchange.to,
-      header,
+      direction: "from",
+      label: formatConversationLabel(exchange.from),
       text: exchange.text,
+      counterpartUrl: senderUrl ?? null,
       keepPartialPostOnFailure: true,
     });
     if (!result.ok) {
@@ -1373,22 +1422,16 @@ function createAgentMessages({
     await targetSide.deliver(exchange, { post: target.post });
   }
 
-  async function postReplyReplierSide(exchange, { guildId, replierRoute, from, text, contextPct, linkChannelId }) {
-    const header = formatRecordHeader({
-      kind: "reply",
-      direction: "to",
-      label: formatConversationLabel(exchange.from),
-      requestId: exchange.request_id,
-    });
+  async function postReplyReplierSide(exchange, { guildId, replierRoute, from, text, contextPct }) {
     const result = await postExchangeRecord(exchange, {
       kind: "reply",
       side: "sender",
       conversation: from,
       route: replierRoute,
-      header,
+      direction: "to",
+      label: formatConversationLabel(exchange.from),
       text,
       contextPct,
-      reserveHeaderChars: linkSuffixReserve(guildId, linkChannelId),
       recordMissingRoute: true,
       markDoneOnFailure: true,
     });
@@ -1411,19 +1454,14 @@ function createAgentMessages({
   }
 
   async function postReplyAskerSide(exchange, { guildId, from, text, replierUrl }) {
-    const header = formatRecordHeader({
-      kind: "reply",
-      direction: "from",
-      label: formatConversationLabel(from),
-      requestId: exchange.request_id,
-      counterpartUrl: replierUrl,
-    });
     const result = await postExchangeRecord(exchange, {
       kind: "reply",
       side: "receiver",
       conversation: exchange.from,
-      header,
+      direction: "from",
+      label: formatConversationLabel(from),
       text,
+      counterpartUrl: replierUrl ?? null,
       markDoneOnFailure: true,
     });
     const post = result.post;
@@ -1705,20 +1743,32 @@ function createAgentMessages({
       });
       return;
     }
-    const header = formatRecordHeader({
+    const label = formatConversationLabel(to);
+    const card = buildRecordCard({
       kind: "request",
+      side: "sender",
       direction: "to",
-      label: formatConversationLabel(to),
+      label,
       requestId,
+      text,
+      expanded: false,
       notDeliveredCode: code,
     });
     try {
       const posted = await postRecord(context, {
         mode: "webhook",
         route: senderRoute,
-        header,
-        text,
+        card,
         contextPct,
+      });
+      undeliveredCards.set(requestId, {
+        request_id: requestId,
+        channel_id: posted.channel_id,
+        message_id: posted.message_id,
+        label,
+        code,
+        text,
+        expanded: false,
       });
       await appendBestEffort({
         type: "post",
@@ -1728,6 +1778,9 @@ function createAgentMessages({
         channel_id: posted.channel_id,
         message_id: posted.message_id,
         message_ids: posted.message_ids,
+        text,
+        label,
+        not_delivered_code: code,
       });
       await markPost(posted.channel_id, posted.message_id, MARK_FAILED, requestId);
     } catch (error) {
@@ -2358,6 +2411,24 @@ function createAgentMessages({
             if (Array.isArray(record.message_ids)) slot.setChunks([...record.message_ids]);
             if (record.kind === "reply" || isComplete) slot.setDone(true);
             if (typeof record.linked_url === "string" && record.linked_url) slot.setLinkedUrl?.(record.linked_url);
+          } else if (
+            record.kind === "request"
+            && record.side === "sender"
+            && record.message_id
+            && !record.error
+            && !record.skipped
+            && typeof record.text === "string"
+            && atMs >= retentionCutoff
+          ) {
+            undeliveredCards.set(record.request_id, {
+              request_id: record.request_id,
+              channel_id: record.channel_id,
+              message_id: record.message_id,
+              label: record.label ?? "unknown",
+              code: record.not_delivered_code ?? "not_delivered",
+              text: record.text,
+              expanded: false,
+            });
           }
           break;
         }
@@ -2575,6 +2646,7 @@ function createAgentMessages({
       const compacted = await ledger.compact(keptRecords);
       if (!compacted.ok) {
         exchanges.clear();
+        undeliveredCards.clear();
         deliveries.clear();
         rateTimestamps.clear();
         idempotencyCache.clear();
@@ -2824,6 +2896,151 @@ function createAgentMessages({
     }
   }
 
+  async function isInteractionUserAllowed(table, channelId, channel, userId) {
+    if (!table || !userId || !channelId) return false;
+    if (userId === table.ownerId) return true;
+    if (table.rootChannels.has(channelId)) return table.rootAllowedUserIds.has(userId);
+    const channelRoute = table.channels.get(channelId);
+    if (channelRoute) return channelRoute.guests.includes(userId);
+    const thread = await threadRoute(table, channelId, channel, context.discord?.client);
+    if (thread) return thread.guests.includes(userId);
+    return false;
+  }
+
+  function resolveCardCounterpartUrl(exchange, slot, kind, side, guildId) {
+    const stored = slot?.getLinkedUrl?.();
+    if (stored) return stored;
+    if (kind === "request" && side === "sender" && exchange.receiver_post) {
+      return messageLink(guildId, exchange.receiver_post.channel_id, exchange.receiver_post.message_id);
+    }
+    if (kind === "request" && side === "receiver") {
+      const ref = exchange.sender_post ?? exchange.sender_post_ref;
+      if (ref?.channel_id && ref?.message_id) return messageLink(guildId, ref.channel_id, ref.message_id);
+    }
+    if (kind === "reply" && side === "sender" && exchange.reply_receiver_post) {
+      return messageLink(guildId, exchange.reply_receiver_post.channel_id, exchange.reply_receiver_post.message_id);
+    }
+    if (kind === "reply" && side === "receiver") {
+      const ref = exchange.reply_sender_post ?? exchange.peer_reply_post;
+      if (ref?.channel_id && ref?.message_id) return messageLink(guildId, ref.channel_id, ref.message_id);
+    }
+    return null;
+  }
+
+  function resolveCardSpec(parsed, channelId, messageId, table) {
+    const exchange = exchanges.get(parsed.requestId);
+    if (exchange) {
+      const slot = postSlot(exchange, parsed.kind, parsed.side);
+      const postRef = slot?.getPost?.();
+      if (!postRef || String(postRef.channel_id) !== channelId || String(postRef.message_id) !== messageId) {
+        return null;
+      }
+      if (parsed.kind === "reply" && !exchange.reply_info) return null;
+      const direction = parsed.side === "receiver" ? "from" : "to";
+      let label;
+      let text;
+      if (parsed.kind === "request") {
+        label = formatConversationLabel(parsed.side === "receiver" ? exchange.from : exchange.to);
+        text = exchange.text;
+      } else {
+        label = formatConversationLabel(parsed.side === "receiver" ? exchange.reply_info.from : exchange.from);
+        text = exchange.reply_info.text;
+      }
+      return {
+        kind: parsed.kind,
+        side: parsed.side,
+        direction,
+        label,
+        requestId: exchange.request_id,
+        text,
+        counterpartUrl: resolveCardCounterpartUrl(exchange, slot, parsed.kind, parsed.side, table?.guildId ?? null),
+        notDeliveredCode: null,
+        setExpanded: value => slot.setExpanded(value),
+      };
+    }
+
+    if (parsed.kind === "request" && parsed.side === "sender") {
+      const undelivered = undeliveredCards.get(parsed.requestId);
+      if (
+        undelivered
+        && String(undelivered.channel_id) === channelId
+        && String(undelivered.message_id) === messageId
+      ) {
+        return {
+          kind: "request",
+          side: "sender",
+          direction: "to",
+          label: undelivered.label,
+          requestId: undelivered.request_id,
+          text: undelivered.text,
+          counterpartUrl: null,
+          notDeliveredCode: undelivered.code,
+          setExpanded: value => { undelivered.expanded = Boolean(value); },
+        };
+      }
+    }
+    return null;
+  }
+
+  async function handleInteraction(interaction) {
+    if (closed || !interaction) return false;
+    const customId = interaction.customId ?? interaction.data?.custom_id ?? "";
+    if (typeof customId !== "string" || !customId.startsWith(TOGGLE_CUSTOM_ID_PREFIX)) return false;
+
+    const parsed = parseToggleCustomId(customId);
+    if (!parsed) {
+      await respondInteractionEphemeral(interaction, "This Agent Message button is invalid.");
+      return true;
+    }
+
+    const userId = String(interaction.user?.id ?? interaction.member?.user?.id ?? "");
+    const channelId = String(interaction.channelId ?? interaction.channel?.id ?? "");
+    const messageId = String(interaction.message?.id ?? "");
+    const table = getTable?.() ?? null;
+    if (!(await isInteractionUserAllowed(table, channelId, interaction.channel ?? null, userId))) {
+      await respondInteractionEphemeral(interaction, "You are not authorized to view this Agent Message.");
+      return true;
+    }
+
+    await withCardEditLock(`${parsed.requestId}:${parsed.kind}:${parsed.side}`, async () => {
+      if (closed) return;
+      const spec = resolveCardSpec(parsed, channelId, messageId, getTable?.() ?? table);
+      if (!spec) {
+        await respondInteractionEphemeral(
+          interaction,
+          "This Agent Message is no longer in the Router ledger.",
+        );
+        return;
+      }
+      const card = buildRecordCard({
+        kind: spec.kind,
+        side: spec.side,
+        direction: spec.direction,
+        label: spec.label,
+        requestId: spec.requestId,
+        text: spec.text,
+        expanded: parsed.expand,
+        counterpartUrl: spec.counterpartUrl,
+        notDeliveredCode: spec.notDeliveredCode,
+      });
+      await respondInteractionUpdate(interaction, card);
+      spec.setExpanded(parsed.expand);
+      if (parsed.expand && card.overflowChunks.length > 0) {
+        const appId = interaction.applicationId ?? context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+        if (appId) {
+          for (const chunk of card.overflowChunks) {
+            try {
+              await sendInteractionFollowup(appId, interaction.token, chunk);
+            } catch (error) {
+              log?.(`agent_message_overflow_followup_failed id=${spec.requestId} error=${error.message}`);
+            }
+          }
+        }
+      }
+    });
+    return true;
+  }
+
   return {
     load,
     request,
@@ -2831,6 +3048,7 @@ function createAgentMessages({
     targets,
     ack,
     status,
+    handleInteraction,
     onListenerHello,
     onRoutesRefreshed,
     onPeerStartupReady: rescheduleAllDiscordClockExchanges,

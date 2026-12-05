@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 
@@ -37,6 +38,9 @@ import {
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 import { startThreadSupervisor } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -528,7 +532,7 @@ test("inbound peer request waits behind an active Codex turn without steering or
   // Wait until B's receiver record lands in beta-win-channel, then send a mid-turn owner message.
   await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .some((m) => m.channelId === "beta-win-channel" && m.content.includes(peerReqId)),
+      .some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(peerReqId)),
     () => `win receiver post for ${peerReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
@@ -818,8 +822,8 @@ test("while a Codex session is paused, peer requests are held without ⏳, expir
   await waitFor(
     () => {
       const messages = readState(workspaceA.stateDir).fixtures.discord.messages ?? [];
-      return messages.some((m) => m.channelId === "beta-win-channel" && m.content.includes(expiringId))
-        && messages.some((m) => m.channelId === "beta-win-channel" && m.content.includes(freshId))
+      return messages.some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(expiringId))
+        && messages.some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(freshId))
         && alpha.events.some((e) => e.event === "agent_message" && e.kind === "notice" && e.request_id === expiringId && e.outcome === "expired");
     },
     () => `waiting for peer expiry notice for ${expiringId}: ${JSON.stringify(alpha.events)}`,
@@ -932,14 +936,14 @@ test("a Codex thread session holds an inbound peer request during bootstrap, exc
   // Receiver record lands in MAC_THREAD_ID while bootstrap holds the turn (no steer).
   const macRecPost = await waitFor(
     () => (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-      .find((m) => m.channelId === MAC_THREAD_ID && m.content.includes(inReqId)),
+      .find((m) => m.channelId === MAC_THREAD_ID && extractMessageText(m).includes(inReqId)),
     () => `mac thread receiver post for ${inReqId}: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages)}`,
     15000,
   );
   assert.equal(
-    macRecPost.content.startsWith(`-# ⇄ Agent Request from **beta-win-claude › win-fix @ win** · ${inReqId}`),
+    extractMessageText(macRecPost).startsWith(`-# ⇄ **Agent Request ← beta-win-claude › win-fix @ win** · ${inReqId}`),
     true,
-    macRecPost.content,
+    extractMessageText(macRecPost),
   );
   assert.equal(turnTexts(threadCodex).length, 1);
   assert.deepEqual(clientMessages(threadCodex, "turn/steer"), []);
@@ -988,12 +992,12 @@ test("a Codex thread session holds an inbound peer request during bootstrap, exc
   assert.equal(outReqEvent.from.machine, "mac");
 
   const winRecPost = (readState(workspaceA.stateDir).fixtures.discord.messages ?? [])
-    .find((m) => m.channelId === winThreadId && m.content.includes(outReqId));
+    .find((m) => m.channelId === winThreadId && extractMessageText(m).includes(outReqId));
   assert.ok(winRecPost, JSON.stringify(readState(workspaceA.stateDir).fixtures.discord.messages));
   assert.equal(
-    winRecPost.content.startsWith(`-# ⇄ Agent Request from **alpha-codex › fix-login @ mac** · ${outReqId}`),
+    extractMessageText(winRecPost).startsWith(`-# ⇄ **Agent Request ← alpha-codex › fix-login @ mac** · ${outReqId}`),
     true,
-    winRecPost.content,
+    extractMessageText(winRecPost),
   );
 
   // win's thread answers mac's Codex thread; reply starts a turn naming win-fix @ win.

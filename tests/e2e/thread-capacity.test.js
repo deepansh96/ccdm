@@ -14,6 +14,9 @@ import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 import { assertSupervisorStops, startThreadSupervisor, supervisorStateDir, supervisorStatus,
   waitForThreadIdle } from "./support/thread-supervisor.js";
 
+const require = createRequire(import.meta.url);
+const { extractMessageText, isAgentMessageRecord } = require("../../scripts/router/agent-messages/record-format.js");
+
 test.afterEach(cleanup);
 
 // Per-provider thread session caps end to end: the real Router, Thread
@@ -109,7 +112,7 @@ const discord = workspace => readState(workspace.stateDir).fixtures.discord;
 const claude = workspace => readState(workspace.stateDir).fixtures.claude;
 const posts = (workspace, thread) => (discord(workspace).messages ?? []).filter(post => post.channelId === thread.id);
 const replies = (workspace, thread) => posts(workspace, thread).filter(post => post.webhookId);
-const notices = (workspace, thread) => posts(workspace, thread).filter(post => !post.webhookId).map(post => post.content);
+const notices = (workspace, thread) => posts(workspace, thread).filter(post => !post.webhookId).map(post => extractMessageText(post));
 const stopHooks = workspace => (claude(workspace).hookRuns ?? []).filter(run => run.event === "Stop").length;
 const invocationsFor = (workspace, thread) =>
   claude(workspace).invocations.filter(invocation => invocation.args.some(arg => arg.replaceAll("\\", "/").includes(`/threads/${thread.id}/`)));
@@ -503,7 +506,7 @@ test("Claude thread: an Agent Message does not reset the idle clock, and a runni
   assert.ok(Date.now() - agentDoneAt < 2000, "A was evicted immediately without waiting a fresh 2 s idle window");
   await threadRow(workspace, THREADS.c, row => row.state === "live");
   assert.deepEqual([a.state, a.stop_reason], ["stopped", "evicted"]);
-  assert.deepEqual(notices(workspace, THREADS.a).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
+  assert.deepEqual(notices(workspace, THREADS.a).filter(text => !isAgentMessageRecord(text)), [PAUSED]);
   assert.equal((await threadRow(workspace, THREADS.b)).state, "live");
 });
 
@@ -583,7 +586,7 @@ test("Codex thread: an Agent Message does not reset the idle clock, and a runnin
   await codexZ.listen();
   await threadRow(workspace, z, row => row.state === "live");
   assert.deepEqual([x.state, x.stop_reason], ["stopped", "evicted"]);
-  assert.deepEqual(notices(workspace, THREADS.x).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
+  assert.deepEqual(notices(workspace, THREADS.x).filter(text => !isAgentMessageRecord(text)), [PAUSED]);
   assert.equal((await threadRow(workspace, THREADS.y)).state, "live");
 });
 
@@ -655,7 +658,7 @@ test("Gemini thread: an Agent Message does not reset the idle clock, and a runni
   await threadRow(workspace, g3, row => row.state === "live");
   await waitFor(() => replies(workspace, g3).length === 1, () => "G3 bootstrap reply", 20000);
   assert.deepEqual([evictedG1.state, evictedG1.stop_reason], ["stopped", "evicted"]);
-  assert.deepEqual(notices(workspace, g1).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
+  assert.deepEqual(notices(workspace, g1).filter(text => !isAgentMessageRecord(text)), [PAUSED]);
   assert.equal((await threadRow(workspace, g2)).state, "live");
 });
 
@@ -811,6 +814,6 @@ test("Claude thread: cross-machine Agent Message request, reply, and records do 
   assert.ok(Date.now() - agentDoneAt < 2000, "A was evicted immediately without waiting a fresh 2 s idle window");
   await threadRow(workspaceA, THREADS.c, row => row.state === "live");
   assert.deepEqual([a.state, a.stop_reason], ["stopped", "evicted"]);
-  assert.deepEqual(notices(workspaceA, THREADS.a).filter(text => !text.startsWith("-# ⇄ Agent ")), [PAUSED]);
+  assert.deepEqual(notices(workspaceA, THREADS.a).filter(text => !isAgentMessageRecord(text)), [PAUSED]);
   assert.equal((await threadRow(workspaceA, THREADS.b)).state, "live");
 });

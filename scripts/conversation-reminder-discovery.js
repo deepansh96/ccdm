@@ -4,7 +4,7 @@
 // owns eligibility; this module only reads Discord with the root observation
 // credentials and reduces each message to an identity, timestamp, and kind.
 // Message text is used for command classification and never leaves this process.
-const { isAgentMessageRecord } = require("./router/agent-messages/record-format.js");
+const { extractMessageText, isAgentMessageRecord } = require("./router/agent-messages/record-format.js");
 
 // Fixed CCDM management acknowledgments are command output, not answers.
 const COMMAND_OUTPUTS = new Set([
@@ -42,7 +42,7 @@ function agentReply(message, found) {
 
 function classify(message, found, rootUserId, isClose, isThread = false) {
   const author = String(message.author?.id || "");
-  const rawContent = String(message.content || "");
+  const rawContent = extractMessageText(message);
   const content = rawContent.trim();
   let kind = "other";
   if (message.type !== undefined && !USER_MESSAGE_TYPES.has(message.type)) {

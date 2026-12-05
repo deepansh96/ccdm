@@ -154,9 +154,11 @@ function fixtureMessage(client, raw) {
     }),
     channelId: raw.channelId,
     client,
+    components: raw.components ?? [],
     content: raw.content ?? "",
     createdTimestamp: raw.createdTimestamp ?? discordClockNowMs(),
     editedTimestamp: raw.editedTimestamp ?? null,
+    flags: raw.flags ?? 0,
     id: raw.id,
     type: raw.type ?? 0,
     reference: raw.replyTo ? { channelId: raw.channelId, messageId: raw.replyTo } : null,
@@ -229,6 +231,36 @@ function fixtureReaction(client, raw) {
     },
   };
   return { reaction, user };
+}
+
+function fixtureInteraction(client, raw) {
+  const channel = fixtureChannel(raw.channelId, {
+    ...(raw.channelType !== undefined ? { type: raw.channelType } : {}),
+    ...(raw.parentId ? { parentId: raw.parentId } : {}),
+  });
+  return {
+    id: raw.id,
+    token: raw.token,
+    applicationId: raw.applicationId ?? client.user.id,
+    type: raw.type ?? 3,
+    componentType: raw.componentType ?? 2,
+    customId: raw.customId ?? "",
+    channelId: raw.channelId,
+    guildId: raw.guildId ?? channel.guildId ?? "guild-id",
+    channel,
+    user: {
+      id: raw.user?.id ?? "owner-id",
+      username: raw.user?.username ?? "Owner",
+      bot: Boolean(raw.user?.bot),
+    },
+    member: raw.member ?? null,
+    message: {
+      id: raw.messageId,
+      channelId: raw.channelId,
+    },
+    isButton() { return this.type === 3 && this.componentType === 2; },
+    isMessageComponent() { return this.type === 3; },
+  };
 }
 
 // A Gateway thread channel: type 11 is a public thread and 12 a private one.
@@ -405,6 +437,7 @@ class Client extends EventEmitter {
       let deliveredReaction = null;
       let deliveredGateway = null;
       let deliveredThread = null;
+      let deliveredInteraction = null;
       updateState((state) => {
         const discord = state.fixtures.discord;
         if (discord.gatewayDown?.[userId]) return false;
@@ -416,6 +449,7 @@ class Client extends EventEmitter {
           { kind: "messageUpdate", items: discord.gatewayBotMessageUpdates ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
           { kind: "reaction", items: discord.injectedReactions ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
           { kind: "reaction", items: discord.gatewayBotReactions ?? [], sinceSeq: cursor.botSinceSeq, injected: false },
+          { kind: "interaction", items: discord.injectedInteractions ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
           { kind: "gateway", items: discord.injectedGatewayEvents ?? [], sinceSeq: cursor.injectedSinceSeq, injected: true },
         ];
         let best = null;
@@ -465,6 +499,16 @@ class Client extends EventEmitter {
             userId: entry.user?.id ?? null,
           });
           deliveredReaction = { ...entry };
+        } else if (queue.kind === "interaction") {
+          (discord.deliveredInteractions ||= []).push({
+            id: entry.id,
+            clientUserId: userId,
+            channelId: entry.channelId,
+            messageId: entry.messageId,
+            customId: entry.customId,
+            userId: entry.user?.id ?? null,
+          });
+          deliveredInteraction = { ...entry };
         } else if (queue.kind === "gateway") {
           (discord.deliveredGatewayEvents ||= []).push({
             event: entry.event,
@@ -488,6 +532,8 @@ class Client extends EventEmitter {
       } else if (deliveredReaction) {
         const { reaction, user } = fixtureReaction(this, deliveredReaction);
         this.emit("messageReactionAdd", reaction, user);
+      } else if (deliveredInteraction) {
+        this.emit("interactionCreate", fixtureInteraction(this, deliveredInteraction));
       } else if (deliveredGateway) {
         this.emit(deliveredGateway, 0);
       }

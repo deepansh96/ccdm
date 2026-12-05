@@ -351,6 +351,8 @@ function botMessagesForHistory(state, channelId, viewerBotId = null) {
         content: message.editedContent ?? message.content,
         type: 0,
         attachments: [],
+        ...(message.flags !== undefined ? { flags: message.flags } : {}),
+        ...(Array.isArray(message.components) ? { components: message.components } : {}),
         author: {
           id: message.authorId ?? authorForToken(message.authorization, state),
           ...(message.authorUsername ? { username: message.authorUsername } : {}),
@@ -487,6 +489,8 @@ function channelMessage(state, messageId, viewerBotId = null) {
   if (sent) {
     const reactions = reactionsSummaryForMessage(state, sent.channelId, sent.id, viewerBotId);
     return { id: sent.id, channel_id: sent.channelId, content: sent.editedContent ?? sent.content, type: 0,
+      ...(sent.flags !== undefined ? { flags: sent.flags } : {}),
+      ...(Array.isArray(sent.components) ? { components: sent.components } : {}),
       ...(sent.timestamp ? { timestamp: sent.timestamp } : {}),
       edited_timestamp: sent.editedTimestamp != null ? new Date(sent.editedTimestamp).toISOString() : null,
       ...(reactions.length > 0 ? { reactions } : {}),
@@ -513,6 +517,61 @@ function channelMessage(state, messageId, viewerBotId = null) {
     author: { id: injected.author.id, username: injected.author.username, bot: Boolean(injected.author.bot) },
     attachments: (injected.attachments ?? []).map(attachment => ({ id: attachment.id, filename: attachment.name,
       content_type: attachment.contentType, size: attachment.size, url: attachment.refreshedUrl ?? attachment.url })) };
+}
+
+const IS_COMPONENTS_V2 = 1 << 15;
+const COMPONENTS_V2_TEXT_LIMIT = 4000;
+
+function inspectComponentsV2(components, stats = { textChars: 0, error: null }) {
+  if (!Array.isArray(components)) return stats;
+  for (const node of components) {
+    if (stats.error) break;
+    if (!node || typeof node !== "object") {
+      stats.error = "component must be an object";
+      break;
+    }
+    if (node.type === 10) {
+      if (typeof node.content !== "string") {
+        stats.error = "TextDisplay content must be a string";
+        break;
+      }
+      stats.textChars += [...node.content].length;
+    } else if (node.type === 2 && node.style !== 5) {
+      if (typeof node.custom_id !== "string" || node.custom_id.length === 0 || node.custom_id.length > 100) {
+        stats.error = "button custom_id must be 1-100 characters";
+        break;
+      }
+    }
+    if (node.accessory) inspectComponentsV2([node.accessory], stats);
+    if (Array.isArray(node.components)) inspectComponentsV2(node.components, stats);
+  }
+  return stats;
+}
+
+function isComponentsV2Payload(parsedBody) {
+  return Boolean(Number(parsedBody?.flags || 0) & IS_COMPONENTS_V2);
+}
+
+function validateComponentsV2Payload(parsedBody, { isWebhook = false, query = null } = {}) {
+  if (!isComponentsV2Payload(parsedBody)) return null;
+  if (isWebhook && query?.get("with_components") !== "true") {
+    return "Components V2 on webhooks requires with_components=true";
+  }
+  if (typeof parsedBody.content === "string" && parsedBody.content.length > 0) {
+    return "content is not allowed with IS_COMPONENTS_V2";
+  }
+  if (Array.isArray(parsedBody.embeds) && parsedBody.embeds.length > 0) {
+    return "embeds are not allowed with IS_COMPONENTS_V2";
+  }
+  if (!Array.isArray(parsedBody.components) || parsedBody.components.length === 0) {
+    return "components must be a non-empty array with IS_COMPONENTS_V2";
+  }
+  const stats = inspectComponentsV2(parsedBody.components);
+  if (stats.error) return stats.error;
+  if (stats.textChars > COMPONENTS_V2_TEXT_LIMIT) {
+    return `TextDisplay components exceed ${COMPONENTS_V2_TEXT_LIMIT} characters`;
+  }
+  return null;
 }
 
 // Discord refuses webhook names and username overrides that contain these
@@ -581,21 +640,51 @@ function routeWebhooks(url, method, init) {
     const [, webhookId, webhookToken, messageId] = webhookEditMatch;
     const webhook = (readState().fixtures?.discord?.webhooks ?? []).find(entry => entry.id === webhookId);
     if (!webhook || webhook.token !== webhookToken) return json({ code: 10015, message: "Unknown Webhook" }, 404);
+    const v2Problem = validateComponentsV2Payload(parsedBody, { isWebhook: true, query: url.searchParams });
+    if (v2Problem) {
+      updateState((state) => {
+        state.fixtures.discord.malformedRequests ||= [];
+        state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: v2Problem });
+      });
+      return json({ code: 50035, message: "Invalid Form Body", errors: { components: v2Problem } }, 400);
+    }
+    const isV2 = isComponentsV2Payload(parsedBody);
     let edited = null;
     updateState((state) => {
       const message = (state.fixtures.discord.messages ?? []).find(entry =>
         entry.id === messageId && entry.webhookId === webhookId && !entry.deleted &&
         entry.channelId === (url.searchParams.get("thread_id") ?? webhook.channel_id));
       if (!message) return;
-      message.content = parsedBody.content ?? message.content;
+      if (isV2) {
+        message.content = "";
+        message.flags = parsedBody.flags;
+        message.components = parsedBody.components;
+      } else {
+        message.content = parsedBody.content ?? message.content;
+        if (parsedBody.flags !== undefined) message.flags = parsedBody.flags;
+        if (parsedBody.components !== undefined) message.components = parsedBody.components;
+      }
+      message.editedTimestamp = Date.now();
       state.fixtures.discord.webhookEdits ||= [];
-      state.fixtures.discord.webhookEdits.push({ webhookId, messageId, content: parsedBody.content,
-        ...(url.searchParams.has("thread_id") ? { channelId: message.channelId } : {}) });
+      state.fixtures.discord.webhookEdits.push({
+        webhookId,
+        messageId,
+        content: isV2 ? "" : parsedBody.content,
+        ...(isV2 ? { flags: parsedBody.flags, components: parsedBody.components } : {}),
+        ...(url.searchParams.has("thread_id") ? { channelId: message.channelId } : {}),
+      });
       edited = message;
     });
     if (!edited) return json({ code: 10008, message: "Unknown Message" }, 404);
-    return json({ id: edited.id, channel_id: edited.channelId, content: edited.content, webhook_id: webhookId,
-      author: { id: webhookId, username: edited.username, bot: true } });
+    return json({
+      id: edited.id,
+      channel_id: edited.channelId,
+      content: edited.content,
+      ...(edited.flags !== undefined ? { flags: edited.flags } : {}),
+      ...(Array.isArray(edited.components) ? { components: edited.components } : {}),
+      webhook_id: webhookId,
+      author: { id: webhookId, username: edited.username, bot: true },
+    });
   }
   const executeMatch = /^\/api\/v10\/webhooks\/([^/]+)\/([^/]+)$/.exec(url.pathname);
   if (executeMatch && method === "POST") {
@@ -604,11 +693,44 @@ function routeWebhooks(url, method, init) {
     const parsedBody = form ? JSON.parse(form.payload_json ?? "{}") : init.body ? JSON.parse(String(init.body)) : {};
     const uploads = form ? Object.keys(form).filter(key => /^files\[\d+\]$/.test(key))
       .map(key => ({ name: form[key].name, size: form[key].size })) : [];
-    const webhook = (readState().fixtures?.discord?.webhooks ?? []).find(entry => entry.id === executeMatch[1]);
+    const currentDiscord = readState().fixtures?.discord ?? {};
+    const matchingInteraction = (currentDiscord.injectedInteractions ?? []).find(entry =>
+      entry.token === executeMatch[2] && (entry.applicationId ?? "fixture-bot-user-id") === executeMatch[1]);
+    if (matchingInteraction) {
+      const content = parsedBody.content ?? "";
+      if (typeof content !== "string" || !content.trim() || [...content].length > 2000) {
+        return json({ code: 50035, message: "Invalid Form Body", errors: { content: "Must be 1-2000 characters" } }, 400);
+      }
+      let followup;
+      updateState((state) => {
+        state.fixtures.discord.interactionFollowups ||= [];
+        followup = {
+          id: `fake-followup-${state.fixtures.discord.interactionFollowups.length + 1}`,
+          interactionId: matchingInteraction.id,
+          channelId: matchingInteraction.channelId,
+          applicationId: executeMatch[1],
+          token: executeMatch[2],
+          content,
+          flags: parsedBody.flags ?? 0,
+        };
+        state.fixtures.discord.interactionFollowups.push(followup);
+      });
+      return json({
+        id: followup.id,
+        channel_id: followup.channelId,
+        content: followup.content,
+        flags: followup.flags,
+      });
+    }
+    const webhook = (currentDiscord.webhooks ?? []).find(entry => entry.id === executeMatch[1]);
     if (!webhook || webhook.token !== executeMatch[2]) return json({ code: 10015, message: "Unknown Webhook" }, 404);
     const problem = parsedBody.username === undefined ? null : webhookNameProblem(parsedBody.username);
-    const empty = !parsedBody.content && uploads.length === 0 ? "Cannot send an empty message"
-      : [...(parsedBody.content ?? "")].length > 2000 ? "Must be 2000 or fewer in length." : null;
+    const isV2 = isComponentsV2Payload(parsedBody);
+    const v2Problem = isV2 ? validateComponentsV2Payload(parsedBody, { isWebhook: true, query: url.searchParams }) : null;
+    const empty = isV2
+      ? v2Problem
+      : (!parsedBody.content && uploads.length === 0 ? "Cannot send an empty message"
+        : [...(parsedBody.content ?? "")].length > 2000 ? "Must be 2000 or fewer in length." : null);
     if (problem || empty) {
       updateState((state) => {
         state.fixtures.discord.webhookRejections ||= [];
@@ -625,7 +747,8 @@ function routeWebhooks(url, method, init) {
       created = {
         avatarUrl: parsedBody.avatar_url,
         channelId: url.searchParams.get("thread_id") ?? webhook.channel_id,
-        content: parsedBody.content,
+        content: isV2 ? "" : parsedBody.content,
+        ...(isV2 ? { flags: parsedBody.flags, components: parsedBody.components } : {}),
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
         username: parsedBody.username ?? webhook.name,
         webhookId: webhook.id,
@@ -636,9 +759,16 @@ function routeWebhooks(url, method, init) {
     if (url.searchParams.get("wait") !== "true") return response("", { status: 204 });
     // A test can make Discord attribute the returned message to another webhook.
     const returnedWebhookId = readState().fixtures?.discord?.webhookExecuteReturnsWebhookId ?? webhook.id;
-    return json({ id: created.id, channel_id: created.channelId, content: created.content, webhook_id: returnedWebhookId,
+    return json({
+      id: created.id,
+      channel_id: created.channelId,
+      content: created.content,
+      ...(created.flags !== undefined ? { flags: created.flags } : {}),
+      ...(Array.isArray(created.components) ? { components: created.components } : {}),
+      webhook_id: returnedWebhookId,
       timestamp: webhookTimestamp,
-      author: { id: returnedWebhookId, username: created.username, bot: true } });
+      author: { id: returnedWebhookId, username: created.username, bot: true },
+    });
   }
   return null;
 }
@@ -968,6 +1098,75 @@ function routeDiscordApi(url, init = {}) {
     });
   }
 
+  const interactionCallbackMatch = /^\/api\/v10\/interactions\/([^/]+)\/([^/]+)\/callback$/.exec(url.pathname);
+  if (url.hostname === "discord.com" && interactionCallbackMatch && method === "POST") {
+    const [, interactionId, interactionToken] = interactionCallbackMatch;
+    const json = (body, status = 200) => response(JSON.stringify(body), {
+      headers: { "content-type": "application/json" }, status,
+    });
+    let parsedBody;
+    try {
+      parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    } catch {
+      return json({ code: 50035, message: "Invalid Form Body" }, 400);
+    }
+    const interaction = (readState().fixtures?.discord?.injectedInteractions ?? []).find(entry =>
+      entry.id === interactionId && entry.token === interactionToken);
+    if (!interaction) return json({ code: 10062, message: "Unknown Interaction" }, 404);
+    const data = parsedBody.data ?? {};
+    if (parsedBody.type === 7) {
+      const v2Problem = validateComponentsV2Payload(data);
+      if (v2Problem) {
+        updateState((state) => {
+          state.fixtures.discord.malformedRequests ||= [];
+          state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: v2Problem });
+        });
+        return json({ code: 50035, message: "Invalid Form Body", errors: { components: v2Problem } }, 400);
+      }
+      updateState((state) => {
+        state.fixtures.discord.interactionCallbacks ||= [];
+        state.fixtures.discord.interactionCallbacks.push({
+          interactionId,
+          token: interactionToken,
+          type: 7,
+          channelId: interaction.channelId,
+          messageId: interaction.messageId,
+          data,
+        });
+        const target = (state.fixtures.discord.messages ?? []).find(entry =>
+          entry.id === interaction.messageId && entry.channelId === interaction.channelId && !entry.deleted);
+        if (target) {
+          if (isComponentsV2Payload(data)) {
+            target.content = "";
+            target.flags = data.flags;
+            target.components = data.components;
+          } else {
+            if (data.content !== undefined) target.content = data.content;
+            if (data.flags !== undefined) target.flags = data.flags;
+            if (data.components !== undefined) target.components = data.components;
+          }
+          target.editedTimestamp = Date.now();
+        }
+      });
+      return response("", { status: 204 });
+    }
+    if (parsedBody.type === 4) {
+      updateState((state) => {
+        state.fixtures.discord.interactionCallbacks ||= [];
+        state.fixtures.discord.interactionCallbacks.push({
+          interactionId,
+          token: interactionToken,
+          type: 4,
+          channelId: interaction.channelId,
+          messageId: interaction.messageId,
+          data,
+        });
+      });
+      return response("", { status: 204 });
+    }
+    return json({ code: 50035, message: `Unsupported interaction callback type: ${parsedBody.type}` }, 400);
+  }
+
   const webhookRoute = routeWebhooks(url, method, init);
   if (webhookRoute) return webhookRoute;
 
@@ -1086,10 +1285,23 @@ function routeDiscordApi(url, init = {}) {
       });
     }
     const hasEmbeds = Array.isArray(parsedBody.embeds) && parsedBody.embeds.length > 0;
+    const isV2 = isComponentsV2Payload(parsedBody);
     const rawContent = parsedBody.content ?? "";
     const trimmedContent = rawContent.trim();
     const contentLength = [...rawContent].length;
-    if ((!trimmedContent && !hasEmbeds) || contentLength > 2000) {
+    if (isV2) {
+      const v2Problem = validateComponentsV2Payload(parsedBody);
+      if (v2Problem) {
+        updateState((state) => {
+          state.fixtures.discord.malformedRequests ||= [];
+          state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: v2Problem });
+        });
+        return response(JSON.stringify({ code: 50035, message: "Invalid Form Body", errors: { components: v2Problem } }), {
+          headers: { "content-type": "application/json" },
+          status: 400,
+        });
+      }
+    } else if ((!trimmedContent && !hasEmbeds) || contentLength > 2000) {
       const reason = contentLength > 2000 ? "Must be 2000 or fewer in length." : "Cannot send an empty message";
       updateState((state) => {
         state.fixtures.discord.malformedRequests ||= [];
@@ -1142,7 +1354,8 @@ function routeDiscordApi(url, init = {}) {
         authorUsername: botUser.username,
         authorization,
         channelId: createMessageMatch[1],
-        content: trimmedContent,
+        content: isV2 ? "" : trimmedContent,
+        ...(isV2 ? { flags: parsedBody.flags, components: parsedBody.components } : {}),
         id: `fake-message-${state.fixtures.discord.messages.length + 1}`,
         messageReference: parsedBody.message_reference,
         timestamp: messageTimestamp,
@@ -1156,6 +1369,8 @@ function routeDiscordApi(url, init = {}) {
         id: created.id,
         channelId: created.channelId,
         content: created.content,
+        ...(created.flags !== undefined ? { flags: created.flags } : {}),
+        ...(Array.isArray(created.components) ? { components: created.components } : {}),
         type: 0,
         excludeUserId: botUser.id,
         deliveredTo: [],
@@ -1206,6 +1421,8 @@ function routeDiscordApi(url, init = {}) {
       id: created.id,
       channel_id: created.channelId,
       content: created.content,
+      ...(created.flags !== undefined ? { flags: created.flags } : {}),
+      ...(Array.isArray(created.components) ? { components: created.components } : {}),
       author: { id: botUser.id, username: botUser.username, bot: true },
       timestamp: created.timestamp,
     }), {

@@ -16,6 +16,9 @@ import { cleanup, registerTeardownCallback, workspaceOwnsPid } from "./support/t
 import { startThreadSupervisor, supervisorEnv, supervisorStateDir, supervisorStatus,
   waitForThreadIdle } from "./support/thread-supervisor.js";
 
+const require = createRequire(import.meta.url);
+const { extractMessageText, isAgentMessageRecord } = require("../../scripts/router/agent-messages/record-format.js");
+
 test.afterEach(cleanup);
 
 // Turn reactions end to end: the real Router, Thread Supervisor,
@@ -518,7 +521,7 @@ async function connectAgentSender(workspace, project = "beta") {
 async function sendAgentRequestToThread(workspace, sender, { text, idempotencyKey, threadId = THREAD_ID }) {
   const before = (discord(workspace).messages ?? [])
     .filter(message => message.channelId === threadId && !message.webhookId
-      && String(message.content || "").startsWith("-# ⇄ Agent ")).length;
+      && isAgentMessageRecord(message)).length;
   const result = await sender.client.request("agent_request", {
     target: `demo/${threadId}`,
     text,
@@ -529,7 +532,7 @@ async function sendAgentRequestToThread(workspace, sender, { text, idempotencyKe
   const record = await waitFor(() => {
     const records = (discord(workspace).messages ?? [])
       .filter(message => message.channelId === threadId && !message.webhookId
-        && String(message.content || "").startsWith("-# ⇄ Agent "));
+        && isAgentMessageRecord(message));
     return records.length > before ? records.at(-1) : null;
   }, () => `receiver record post for ${result.request_id}`, 15000);
   return { result, record };
@@ -1255,7 +1258,7 @@ test("Claude thread: cross-machine request, reply, and all four peer record form
 
   // Reply record post in THREAD_ID must have zero turn marks; request record post must never have ⏳.
   const threadRecords = (discord(workspaceA).messages ?? [])
-    .filter(m => m.channelId === THREAD_ID && String(m.content || "").includes(peerReq.result.request_id));
+    .filter(m => m.channelId === THREAD_ID && extractMessageText(m).includes(peerReq.result.request_id));
   const reqRec = threadRecords.find(m => !m.webhookId);
   const repRec = threadRecords.find(m => Boolean(m.webhookId));
   assert.ok(reqRec, "receiver request record posted");

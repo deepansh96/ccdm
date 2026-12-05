@@ -8,6 +8,7 @@ const { exportRange } = require("../../export-discord-range.js");
 const { privateTmpDir } = require("../../platform/privacy.js");
 const { isStale } = require("../attachments.js");
 const { discordRequest } = require("../discord-rest.js");
+const { extractMessageText } = require("../agent-messages/record-format.js");
 const { OpError } = require("./errors.js");
 const { scopedMessage } = require("./targets.js");
 
@@ -18,7 +19,8 @@ const MAX_READ = 10_000;
 function formatLine(message) {
   const author = message.author.bot ? "me" : message.author.username;
   const attachments = message.attachments?.length ? ` +${message.attachments.length}att` : "";
-  return `[${message.timestamp}] ${author}: ${message.content}${attachments} (id: ${message.id})`;
+  const content = extractMessageText(message);
+  return `[${message.timestamp}] ${author}: ${content}${attachments} (id: ${message.id})`;
 }
 
 // The newest `count` messages, newest first, one Discord page at a time.

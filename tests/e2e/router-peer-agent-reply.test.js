@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import { injectDiscordMessage } from "./support/bridge.js";
@@ -25,6 +26,9 @@ import {
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -115,9 +119,9 @@ test("Agent Reply crosses from B to A, links both conversations with ✅, marks 
         && r.authorization === `Bot ${MAC_TOKEN}` && decodeURIComponent(r.emoji) === "📥",
     );
     const aReqRepointed = aReqPost && bReqPost
-      && aReqPost.content.includes(`https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id}`);
+      && extractMessageText(aReqPost).includes(`https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id}`);
     const bReplyLinked = bReplyPost && peerReplyPart1
-      && bReplyPost.content.includes(`https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id}`);
+      && extractMessageText(bReplyPost).includes(`https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id}`);
 
     if (aReqPost && bReqPost && bReplyPost && peerReplyPart1 && aReplyPost
       && aMarkCheck && bMarkCheck && aTakenReply && aReqRepointed && bReplyLinked) {
@@ -131,8 +135,8 @@ test("Agent Reply crosses from B to A, links both conversations with ✅, marks 
   // B's conversation: replier-side record linked to Peer Channel reply message.
   assert.equal(bReplyPost.username, "beta-win-codex");
   assert.equal(
-    bReplyPost.content,
-    `-# ⇄ Agent Reply to **alpha-claude @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})\n${replyText}`,
+    extractMessageText(bReplyPost),
+    `-# ⇄ **Agent Reply → alpha-claude @ mac** · ${requestId} · ${replyText.length} chars · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerReplyPart1.id})`,
   );
 
   // Peer Channel reply envelope contract.
@@ -161,12 +165,12 @@ test("Agent Reply crosses from B to A, links both conversations with ✅, marks 
   assert.equal(aReplyPost.authorId, MAC_BOT_ID);
   assert.equal(aReplyPost.webhookId, undefined);
   assert.equal(
-    aReplyPost.content,
-    `-# ⇄ Agent Reply from **beta-win-codex @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReplyPost.id})\n${replyText}`,
+    extractMessageText(aReplyPost),
+    `-# ⇄ **Agent Reply ← beta-win-codex @ win** · ${requestId} · ${replyText.length} chars · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReplyPost.id})`,
   );
   assert.equal(
-    aReqPost.content,
-    `-# ⇄ Agent Request to **beta-win @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id})\nWhat is the Windows build status?`,
+    extractMessageText(aReqPost),
+    `-# ⇄ **Agent Request → beta-win @ win** · ${requestId} · 33 chars · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id})`,
   );
 
   // Every post and every edit uses empty allowed_mentions.
@@ -354,7 +358,7 @@ test("reverse round trip works from B to A with its own Grant on B and Accept on
       && reactionsByTokenOn(discord, "beta-win-channel", bReqPost.id, WIN_TOKEN).includes("✅")
       && reactionsByTokenOn(discord, "alpha-channel", aReqPost.id, MAC_TOKEN).includes("✅")
       && reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReply.id, WIN_TOKEN).includes("📥")
-      && bReqPost.content.includes(`https://discord.com/channels/guild-id/alpha-channel/${aReqPost.id}`)
+      && extractMessageText(bReqPost).includes(`https://discord.com/channels/guild-id/alpha-channel/${aReqPost.id}`)
     ) {
       return { bReqPost, aReqPost, aReplyPost, bReplyPost, peerReply };
     }
@@ -362,12 +366,12 @@ test("reverse round trip works from B to A with its own Grant on B and Accept on
   }, () => `settled reverse round trip: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord)}`);
 
   assert.equal(
-    settled.bReplyPost.content,
-    `-# ⇄ Agent Reply from **alpha-claude @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${settled.aReplyPost.id})\n${replyText}`,
+    extractMessageText(settled.bReplyPost),
+    `-# ⇄ **Agent Reply ← alpha-claude @ mac** · ${requestId} · ${replyText.length} chars · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${settled.aReplyPost.id})`,
   );
   assert.equal(
-    settled.aReplyPost.content,
-    `-# ⇄ Agent Reply to **beta-win-codex @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})\n${replyText}`,
+    extractMessageText(settled.aReplyPost),
+    `-# ⇄ **Agent Reply → beta-win-codex @ win** · ${requestId} · ${replyText.length} chars · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})`,
   );
 });
 
@@ -587,7 +591,7 @@ test("late reply (last part Discord timestamp after expiry) returns request_expi
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
     const bReqPost = msgs.find((m) => m.id === req1OnB.post.message_id);
-    const bReplyPost = msgs.find((m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(req1Id));
+    const bReplyPost = msgs.find((m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(req1Id));
     const peerLateReply = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(req1Id));
     if (
       bReqPost && bReplyPost && peerLateReply
@@ -673,12 +677,12 @@ test("late reply (last part Discord timestamp after expiry) returns request_expi
   );
   const discordAfter = readState(workspaceA.stateDir).fixtures.discord;
   const aReplyRecordsForLate = (discordAfter.messages ?? []).filter(
-    (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && (m.content.includes(req1Id) || m.content.includes(req2Id)),
+    (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && (extractMessageText(m).includes(req1Id) || extractMessageText(m).includes(req2Id)),
   );
   assert.deepEqual(aReplyRecordsForLate, []);
 
-  const aReq1Post = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(req1Id));
-  const aReq2Post = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(req2Id));
+  const aReq1Post = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(req1Id));
+  const aReq2Post = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(req2Id));
   assert.deepEqual(reactionsByTokenOn(discordAfter, "alpha-channel", aReq1Post.id, MAC_TOKEN), []);
   assert.deepEqual(reactionsByTokenOn(discordAfter, "alpha-channel", aReq2Post.id, MAC_TOKEN), []);
   assert.deepEqual(reactionsByTokenOn(discordAfter, PEER_CHANNEL_ID, bMarked.peerLateReply.id, MAC_TOKEN), []);
@@ -867,10 +871,10 @@ test("A ignores crafted/untrusted reply envelopes (unknown ID, closed request, w
 
   // Only one reply record in alpha-channel for openReqId (the real one) and one for closedReqId.
   const alphaReplyMsgs = (discord.messages ?? []).filter(
-    (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.startsWith("-# ⇄ Agent Reply"),
+    (m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).startsWith("-# ⇄ **Agent Reply"),
   );
   assert.equal(alphaReplyMsgs.length, 2, `expected 2 reply records in alpha-channel, got ${alphaReplyMsgs.length}`);
-  assert.ok(alphaReplyMsgs.some((m) => m.content.includes(realReplyText)));
+  assert.ok(alphaReplyMsgs.some((m) => extractMessageText(m).includes(openReqId) && extractMessageText(m).includes(`${realReplyText.length} chars`)));
 });
 
 test("when the asking launch has been replaced, A still posts the reply record, ✅, link re-point, and 📥, while the new launch gets nothing", async () => {
@@ -923,21 +927,22 @@ test("when the asking launch has been replaced, A still posts the reply record, 
   const settled = await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
-    const aReqPost = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
-    const aReplyPost = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+    const aReqPost = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
+    const aReplyPost = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId));
     const peerReply = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
     if (
       aReqPost && aReplyPost && peerReply
       && reactionsByTokenOn(discord, "alpha-channel", aReqPost.id, MAC_TOKEN).includes("✅")
       && reactionsByTokenOn(discord, PEER_CHANNEL_ID, peerReply.id, MAC_TOKEN).includes("📥")
-      && aReqPost.content.includes(`https://discord.com/channels/guild-id/beta-win-channel/${reqOnB.post.message_id}`)
+      && extractMessageText(aReqPost).includes(`https://discord.com/channels/guild-id/beta-win-channel/${reqOnB.post.message_id}`)
     ) {
       return { aReqPost, aReplyPost, peerReply };
     }
     return null;
   }, () => `settled replaced-launch reply: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord)}`);
 
-  assert.ok(settled.aReplyPost.content.includes(replyText));
+  assert.ok(extractMessageText(settled.aReplyPost).includes(requestId));
+  assert.ok(extractMessageText(settled.aReplyPost).includes(`${replyText.length} chars`));
 
   // Fence with an ordinary owner message to alphaLaunch2 to prove no agent_message reply reached the new launch.
   injectDiscordMessage(workspaceA, {
@@ -1196,10 +1201,10 @@ test("when B's Peer Channel reply post fails with a non-late error, B places ⚠
       (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === MAC_BOT_ID && m.content.includes(requestId) && m.content.includes('"kind":"request"'),
     );
     const senderReqMsg = msgs.find(
-      (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     const receiverReqMsg = msgs.find(
-      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId),
     );
     if (
       peerReqPart1 && senderReqMsg && receiverReqMsg
@@ -1234,7 +1239,7 @@ test("when B's Peer Channel reply post fails with a non-late error, B places ⚠
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const replyRecOnB = (discord.messages ?? []).find(
-      (m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(requestId),
+      (m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(requestId),
     );
     return (
       replyRecOnB

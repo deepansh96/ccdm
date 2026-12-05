@@ -24,9 +24,6 @@ const {
 } = require("../peer-channel/index.js");
 const {
   formatConversationLabel,
-  formatRecordChunks,
-  formatRecordHeader,
-  linkSuffixReserve,
   messageLink,
 } = require("./record-format.js");
 
@@ -1129,18 +1126,9 @@ function createPeerExchanges({
 
     if (exchange.sender_post && requestPost?.channel_id && requestPost?.message_id) {
       const senderRoute = records.routeForConversation(table, exchange.from, exchange.from_channel_id);
-      const initialHeader = formatRecordHeader({
-        kind: "request",
-        direction: "to",
-        label: formatConversationLabel(exchange.to),
-        requestId: exchange.request_id,
-      });
-      const firstChunk = formatRecordChunks(initialHeader, exchange.text, {
-        reserveHeaderChars: linkSuffixReserve(guildId, exchange.peer_channel_id),
-      })[0];
       await records.linkRequestSenderSide(exchange, {
         senderRoute,
-        senderPost: { ...exchange.sender_post, secret: null, firstChunk },
+        senderPost: { ...exchange.sender_post, secret: null },
         counterpartUrl: messageLink(guildId, requestPost.channel_id, requestPost.message_id),
       });
     }

@@ -72,6 +72,9 @@ function validateRecord(record) {
       if (!isNonEmptyString(record.request_id)) return "post missing request_id";
       if (!VALID_POST_KINDS.has(record.kind) || !VALID_POST_SIDES.has(record.side)) return "post invalid kind or side";
       if (!isNonEmptyString(record.channel_id)) return "post missing channel_id";
+      if (record.text !== undefined && typeof record.text !== "string") return "post invalid text";
+      if (record.label !== undefined && !isNonEmptyString(record.label)) return "post invalid label";
+      if (record.not_delivered_code !== undefined && !isNonEmptyString(record.not_delivered_code)) return "post invalid not_delivered_code";
       return null;
     case "post_chunk":
       if (!isNonEmptyString(record.request_id)) return "post_chunk missing request_id";
