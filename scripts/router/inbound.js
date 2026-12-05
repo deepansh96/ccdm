@@ -243,7 +243,7 @@ async function classifyReaction(table, reaction, user, botId = null, thread = nu
       // can tell its own replies apart.
       message_author_id: authorId,
       message_from_bot: Boolean(botId) && !webhookId && authorId === String(botId),
-      message_content: String(reaction.message.content || ""),
+      message_content: extractMessageText(reaction.message),
       user: author,
       ts: new Date().toISOString(),
     },

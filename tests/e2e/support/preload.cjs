@@ -638,6 +638,47 @@ function routeWebhooks(url, method, init) {
   if (webhookEditMatch && method === "PATCH") {
     const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
     const [, webhookId, webhookToken, messageId] = webhookEditMatch;
+    if (messageId === "@original") {
+      const currentDiscord = readState().fixtures?.discord ?? {};
+      const matchingInteraction = (currentDiscord.injectedInteractions ?? []).find(entry =>
+        entry.token === webhookToken && (entry.applicationId ?? "fixture-bot-user-id") === webhookId);
+      if (matchingInteraction) {
+        const v2Problem = validateComponentsV2Payload(parsedBody, { isWebhook: true, query: url.searchParams });
+        if (v2Problem) {
+          updateState((state) => {
+            state.fixtures.discord.malformedRequests ||= [];
+            state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: v2Problem });
+          });
+          return json({ code: 50035, message: "Invalid Form Body", errors: { components: v2Problem } }, 400);
+        }
+        const isV2 = isComponentsV2Payload(parsedBody);
+        let edited = null;
+        updateState((state) => {
+          const target = (state.fixtures.discord.messages ?? []).find(entry =>
+            entry.id === matchingInteraction.messageId && entry.channelId === matchingInteraction.channelId && !entry.deleted);
+          if (!target) return;
+          if (isV2) {
+            target.content = "";
+            target.flags = parsedBody.flags;
+            target.components = parsedBody.components;
+          } else {
+            if (parsedBody.content !== undefined) target.content = parsedBody.content;
+            if (parsedBody.flags !== undefined) target.flags = parsedBody.flags;
+            if (parsedBody.components !== undefined) target.components = parsedBody.components;
+          }
+          target.editedTimestamp = Date.now();
+          edited = target;
+        });
+        if (!edited) return json({ code: 10008, message: "Unknown Message" }, 404);
+        return json({
+          id: edited.id,
+          channel_id: edited.channelId,
+          content: edited.content,
+          ...(edited.flags !== undefined ? { flags: edited.flags } : {}),
+          ...(Array.isArray(edited.components) ? { components: edited.components } : {}),
+        });
+      }
+    }
     const webhook = (readState().fixtures?.discord?.webhooks ?? []).find(entry => entry.id === webhookId);
     if (!webhook || webhook.token !== webhookToken) return json({ code: 10015, message: "Unknown Webhook" }, 404);
     const v2Problem = validateComponentsV2Payload(parsedBody, { isWebhook: true, query: url.searchParams });
@@ -1147,6 +1188,20 @@ function routeDiscordApi(url, init = {}) {
           }
           target.editedTimestamp = Date.now();
         }
+      });
+      return response("", { status: 204 });
+    }
+    if (parsedBody.type === 6) {
+      updateState((state) => {
+        state.fixtures.discord.interactionCallbacks ||= [];
+        state.fixtures.discord.interactionCallbacks.push({
+          interactionId,
+          token: interactionToken,
+          type: 6,
+          channelId: interaction.channelId,
+          messageId: interaction.messageId,
+          data: {},
+        });
       });
       return response("", { status: 204 });
     }

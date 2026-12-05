@@ -4,7 +4,8 @@
 // Builds collapsible Components V2 accent cards for project channels and threads,
 // preserves legacy plain-text record helpers for Peer Channel envelopes and
 // history compatibility, and recognises both forms via `extractMessageText`.
-const { MESSAGE_LIMIT, splitMessage } = require("../chunks.js");
+const crypto = require("node:crypto");
+const { MESSAGE_LIMIT } = require("../chunks.js");
 
 const RECORD_PREFIX = "-# ⇄ Agent ";
 const CARD_RECORD_PREFIX = "-# ⇄ **Agent ";
@@ -13,10 +14,13 @@ const EPHEMERAL_FLAG = 1 << 6;
 const ACCENT_REQUEST = 0x5865F2;
 const ACCENT_REPLY = 0x23A55A;
 const ACCENT_FAILED = 0xED4245;
-// Discord's cap across all Type 10 TextDisplay components in one Components V2 message.
-const COMPONENTS_V2_TEXT_LIMIT = 4000;
+// Safe headroom under Discord's 4000-char cap across all display text in a
+// Components V2 message (leaving room for button labels and formatting).
+const COMPONENTS_V2_TEXT_LIMIT = 3900;
+const COUNTERPART_LINK_RESERVE = 110;
 const TOGGLE_CUSTOM_ID_PREFIX = "ccdm:am:";
-const TOGGLE_CUSTOM_ID_RE = /^ccdm:am:([qp]):([sr]):([A-Za-z0-9_-]+):([01])$/;
+const SAFE_REQUEST_KEY_RE = /^[A-Za-z0-9_-]{1,70}$/;
+const TOGGLE_CUSTOM_ID_RE = /^ccdm:am:([qp]):([sr]):([A-Za-z0-9_-]{1,70}):([01])$/;
 
 // Room reserved on a sender-side first chunk for the counterpart message ID
 // added by the link edit once the receiver-side record exists.
@@ -64,7 +68,7 @@ function isAgentMessageRecord(messageOrText) {
 // Discord subtext look-alikes (`-#` + 1-3 non-letter/non-digit symbols +
 // optional markdown emphasis + `Agent`, any case and spacing) without changing
 // exact record classification.
-const RECORD_LOOKALIKE_RE = /^-#[^\S\r\n]+(?:[^\p{L}\p{N}\s]{1,3}[^\S\r\n]+|\p{S}[\p{S}\ufe0e\ufe0f]{0,2})(?:[*_~`]{1,3})?agent\b/iu;
+const RECORD_LOOKALIKE_RE = /^-#[^\S\r\n]+(?:[^\p{L}\p{N}\s]{1,3}[^\S\r\n]+|\p{S}[\p{S}\ufe0e\ufe0f]{0,2})(?:[*_~`]{1,6})?agent\b/iu;
 
 function looksLikeAgentMessageRecord(text) {
   if (isAgentMessageRecord(text)) return true;
@@ -106,11 +110,18 @@ function formatCardHeader({ kind, direction, label, requestId, charCount, counte
   return header;
 }
 
+function toggleKeyForRequestId(requestId) {
+  const id = String(requestId ?? "");
+  if (SAFE_REQUEST_KEY_RE.test(id)) return id;
+  return `h_${crypto.createHash("sha256").update(id).digest("hex").slice(0, 16)}`;
+}
+
 function buildToggleCustomId({ kind, side, requestId, action }) {
   const kindCode = kind === "reply" ? "p" : "q";
   const sideCode = side === "receiver" ? "r" : "s";
   const actionCode = action === "hide" ? "0" : "1";
-  return `${TOGGLE_CUSTOM_ID_PREFIX}${kindCode}:${sideCode}:${requestId}:${actionCode}`;
+  const key = toggleKeyForRequestId(requestId);
+  return `${TOGGLE_CUSTOM_ID_PREFIX}${kindCode}:${sideCode}:${key}:${actionCode}`;
 }
 
 function parseToggleCustomId(customId) {
@@ -125,11 +136,35 @@ function parseToggleCustomId(customId) {
   };
 }
 
+function clampToCodePointBoundary(text, index) {
+  if (index <= 0 || index >= text.length) return index;
+  const code = text.charCodeAt(index - 1);
+  if (code >= 0xD800 && code <= 0xDBFF) {
+    return index > 1 ? index - 1 : Math.min(text.length, index + 1);
+  }
+  return index;
+}
+
+function splitCodePointSafe(text, limit) {
+  const chunks = [];
+  let remaining = text;
+  while (remaining.length > 0) {
+    if (remaining.length <= limit) {
+      chunks.push(remaining);
+      break;
+    }
+    const splitAt = sliceChunk(remaining, limit);
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt);
+  }
+  return chunks;
+}
+
 function formatOverflowFollowups(kind, requestId, remainder) {
   const kindWord = kind === "reply" ? "Reply" : "Request";
   const prefix = `${RECORD_PREFIX}${kindWord} · ${requestId} · continued\n`;
-  const limit = Math.max(1, MESSAGE_LIMIT - prefix.length);
-  return splitMessage(remainder, limit).map(chunk => `${prefix}${chunk}`);
+  const limit = Math.max(2, MESSAGE_LIMIT - prefix.length);
+  return splitCodePointSafe(remainder, limit).map(chunk => `${prefix}${chunk}`);
 }
 
 function buildRecordCard({
@@ -181,7 +216,11 @@ function buildRecordCard({
   }
 
   const body = safeText.length > 0 ? safeText : "(empty)";
-  if (header.length + body.length <= COMPONENTS_V2_TEXT_LIMIT) {
+  // Reserve room for a future counterpart link on unlinked cards so a later
+  // link edit never shrinks an expanded card's inline body.
+  const linkReserve = (!counterpartUrl && !notDeliveredCode) ? COUNTERPART_LINK_RESERVE : 0;
+  const effectiveBudget = COMPONENTS_V2_TEXT_LIMIT - linkReserve;
+  if (header.length + body.length <= effectiveBudget) {
     return {
       flags: IS_COMPONENTS_V2,
       components: [{
@@ -198,7 +237,8 @@ function buildRecordCard({
   }
 
   const overflowNote = `-# *(Continued below — ${safeText.length} chars total)*`;
-  const inlineLimit = Math.max(1, COMPONENTS_V2_TEXT_LIMIT - header.length - overflowNote.length);
+  const available = effectiveBudget - header.length - overflowNote.length;
+  const inlineLimit = Math.max(2, available);
   const splitAt = sliceChunk(body, inlineLimit);
   const inlineBody = body.slice(0, splitAt);
   const remainder = body.slice(splitAt);
@@ -242,7 +282,8 @@ function continuationMeta(header, options) {
 function sliceChunk(remaining, limit) {
   if (remaining.length <= limit) return remaining.length;
   const splitAt = remaining.lastIndexOf("\n", limit);
-  return splitAt < limit * 0.3 ? limit : splitAt;
+  const raw = splitAt < limit * 0.3 ? limit : splitAt;
+  return clampToCodePointBoundary(remaining, raw);
 }
 
 function formatRecordChunks(header, text, options = {}) {
@@ -306,5 +347,6 @@ module.exports = {
   looksLikeAgentMessageRecord,
   messageLink,
   parseToggleCustomId,
+  toggleKeyForRequestId,
   withCounterpartLink,
 };

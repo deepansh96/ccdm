@@ -17,11 +17,14 @@ const {
   formatConversationLabel,
   messageLink,
   parseToggleCustomId,
+  toggleKeyForRequestId,
 } = require("./record-format.js");
 const {
+  editInteractionOriginal,
   editWebhookRecord,
   postRecord,
   reactMark,
+  respondInteractionDeferUpdate,
   respondInteractionEphemeral,
   respondInteractionUpdate,
   sendInteractionFollowup,
@@ -1264,7 +1267,7 @@ function createAgentMessages({
 
   async function linkWebhookRecord(exchange, { kind, conversation, route, post, targetLabel, counterpartUrl }) {
     if (!post || !counterpartUrl || !route || (await isThreadArchived(conversation))) return;
-    await withCardEditLock(`${exchange.request_id}:${kind}:sender`, async () => {
+    await withCardEditLock(`${toggleKeyForRequestId(exchange.request_id)}:${kind}:sender`, async () => {
       const slot = postSlot(exchange, kind, "sender");
       if (slot?.getLinkedUrl?.() === counterpartUrl) return;
       const bodyText = kind === "reply" ? (exchange.reply_info?.text ?? "") : exchange.text;
@@ -1283,6 +1286,7 @@ function createAgentMessages({
           context,
           route,
           secret: post.secret,
+          fallbackBot: Boolean(post.fallbackBot),
           messageId: post.message_id,
           card,
         });
@@ -2927,8 +2931,26 @@ function createAgentMessages({
     return null;
   }
 
+  function findExchangeByToggleKey(toggleKey) {
+    const direct = exchanges.get(toggleKey);
+    if (direct) return direct;
+    for (const candidate of exchanges.values()) {
+      if (toggleKeyForRequestId(candidate.request_id) === toggleKey) return candidate;
+    }
+    return null;
+  }
+
+  function findUndeliveredByToggleKey(toggleKey) {
+    const direct = undeliveredCards.get(toggleKey);
+    if (direct) return direct;
+    for (const candidate of undeliveredCards.values()) {
+      if (toggleKeyForRequestId(candidate.request_id) === toggleKey) return candidate;
+    }
+    return null;
+  }
+
   function resolveCardSpec(parsed, channelId, messageId, table) {
-    const exchange = exchanges.get(parsed.requestId);
+    const exchange = findExchangeByToggleKey(parsed.requestId);
     if (exchange) {
       const slot = postSlot(exchange, parsed.kind, parsed.side);
       const postRef = slot?.getPost?.();
@@ -2960,7 +2982,7 @@ function createAgentMessages({
     }
 
     if (parsed.kind === "request" && parsed.side === "sender") {
-      const undelivered = undeliveredCards.get(parsed.requestId);
+      const undelivered = findUndeliveredByToggleKey(parsed.requestId);
       if (
         undelivered
         && String(undelivered.channel_id) === channelId
@@ -2982,10 +3004,21 @@ function createAgentMessages({
     return null;
   }
 
+  function isButtonInteraction(interaction) {
+    if (typeof interaction.isButton === "function") return interaction.isButton();
+    if (interaction.type !== undefined && interaction.type !== 3) return false;
+    return true;
+  }
+
   async function handleInteraction(interaction) {
-    if (closed || !interaction) return false;
+    if (!interaction || !isButtonInteraction(interaction)) return false;
     const customId = interaction.customId ?? interaction.data?.custom_id ?? "";
     if (typeof customId !== "string" || !customId.startsWith(TOGGLE_CUSTOM_ID_PREFIX)) return false;
+
+    if (closed) {
+      await respondInteractionEphemeral(interaction, "Router is shutting down.").catch(() => {});
+      return true;
+    }
 
     const parsed = parseToggleCustomId(customId);
     if (!parsed) {
@@ -2996,20 +3029,44 @@ function createAgentMessages({
     const userId = String(interaction.user?.id ?? interaction.member?.user?.id ?? "");
     const channelId = String(interaction.channelId ?? interaction.channel?.id ?? "");
     const messageId = String(interaction.message?.id ?? "");
-    const table = getTable?.() ?? null;
-    if (!(await isInteractionUserAllowed(table, channelId, interaction.channel ?? null, userId))) {
+    const appId = interaction.applicationId ?? context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    const initialTable = getTable?.() ?? null;
+    if (!(await isInteractionUserAllowed(initialTable, channelId, interaction.channel ?? null, userId))) {
       await respondInteractionEphemeral(interaction, "You are not authorized to view this Agent Message.");
       return true;
     }
 
-    await withCardEditLock(`${parsed.requestId}:${parsed.kind}:${parsed.side}`, async () => {
-      if (closed) return;
-      const spec = resolveCardSpec(parsed, channelId, messageId, getTable?.() ?? table);
+    const lockKey = `${parsed.requestId}:${parsed.kind}:${parsed.side}`;
+    let deferred = false;
+    if (cardEditLocks.has(lockKey) && appId) {
+      await respondInteractionDeferUpdate(interaction);
+      deferred = true;
+    }
+
+    const replyError = async text => {
+      if (deferred && appId) {
+        await sendInteractionFollowup(appId, interaction.token, text);
+      } else {
+        await respondInteractionEphemeral(interaction, text);
+      }
+    };
+
+    let overflowToSend = [];
+    let overflowRequestId = parsed.requestId;
+
+    await withCardEditLock(lockKey, async () => {
+      if (closed) {
+        await replyError("Router is shutting down.").catch(() => {});
+        return;
+      }
+      const latestTable = getTable?.() ?? initialTable;
+      if (!(await isInteractionUserAllowed(latestTable, channelId, interaction.channel ?? null, userId))) {
+        await replyError("You are not authorized to view this Agent Message.").catch(() => {});
+        return;
+      }
+      const spec = resolveCardSpec(parsed, channelId, messageId, latestTable);
       if (!spec) {
-        await respondInteractionEphemeral(
-          interaction,
-          "This Agent Message is no longer in the Router ledger.",
-        );
+        await replyError("This Agent Message is no longer in the Router ledger.");
         return;
       }
       const card = buildRecordCard({
@@ -3023,21 +3080,37 @@ function createAgentMessages({
         counterpartUrl: spec.counterpartUrl,
         notDeliveredCode: spec.notDeliveredCode,
       });
-      await respondInteractionUpdate(interaction, card);
+      try {
+        if (deferred && appId) {
+          await editInteractionOriginal(appId, interaction.token, card);
+        } else {
+          await respondInteractionUpdate(interaction, card);
+        }
+      } catch (error) {
+        if (isArchivedThreadError(error) || (error instanceof DiscordError && error.status === 404)) {
+          await replyError("This Agent Message card can no longer be updated (message deleted or thread archived).").catch(() => {});
+          return;
+        }
+        throw error;
+      }
       spec.setExpanded(parsed.expand);
       if (parsed.expand && card.overflowChunks.length > 0) {
-        const appId = interaction.applicationId ?? context.bot?.id ?? context.discord?.client?.user?.id ?? null;
-        if (appId) {
-          for (const chunk of card.overflowChunks) {
-            try {
-              await sendInteractionFollowup(appId, interaction.token, chunk);
-            } catch (error) {
-              log?.(`agent_message_overflow_followup_failed id=${spec.requestId} error=${error.message}`);
-            }
-          }
-        }
+        overflowToSend = card.overflowChunks;
+        overflowRequestId = spec.requestId;
       }
     });
+
+    // Send overflow follow-ups outside the card lock so long messages never
+    // stall subsequent clicks or counterpart link edits.
+    if (overflowToSend.length > 0 && appId) {
+      for (const chunk of overflowToSend) {
+        try {
+          await sendInteractionFollowup(appId, interaction.token, chunk);
+        } catch (error) {
+          log?.(`agent_message_overflow_followup_failed id=${overflowRequestId} error=${error.message}`);
+        }
+      }
+    }
     return true;
   }
 

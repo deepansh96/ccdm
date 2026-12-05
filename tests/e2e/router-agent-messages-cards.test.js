@@ -19,7 +19,7 @@ import {
   writeRootKey,
   writeThreadKey,
 } from "./support/router.js";
-import { readState } from "./support/state.js";
+import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 const require = createRequire(import.meta.url);
@@ -30,9 +30,16 @@ const {
   COMPONENTS_V2_TEXT_LIMIT,
   EPHEMERAL_FLAG,
   IS_COMPONENTS_V2,
+  buildRecordCard,
+  buildToggleCustomId,
   collectComponentText,
   extractMessageText,
+  looksLikeAgentMessageRecord,
+  parseToggleCustomId,
+  toggleKeyForRequestId,
 } = require("../../scripts/router/agent-messages/record-format.js");
+const { majorParameter, routeKey } = require("../../scripts/router/discord-rest.js");
+const { classifyReaction } = require("../../scripts/router/inbound.js");
 const { classify: classifyReminderMessage } = require("../../scripts/conversation-reminder-discovery.js");
 
 test.afterEach(cleanup);
@@ -640,4 +647,154 @@ test("readers (fetch_messages, export_message_range), edit/react guards, thread 
     () => `supervisor events: ${JSON.stringify(supervisor.events)}`,
   );
   assert.equal(supEvent.author_class, "agent_message");
+});
+
+test("review hardening: token-safe routeKey, surrogate-safe emoji overflow, bounded peer custom_id, look-alike emphasis, classifyReaction, and contended type-6 deferred click", async () => {
+  // 1. Interaction and webhook tokens are stripped from rate-limit routeKey & majorParameter.
+  assert.equal(
+    routeKey("POST", "/interactions/12345/secret-interaction-token/callback"),
+    "POST /interactions/:id/:token/callback",
+  );
+  assert.equal(majorParameter("/interactions/12345/secret-interaction-token/callback"), "");
+  assert.equal(
+    routeKey("POST", "/webhooks/app-123/secret-interaction-token"),
+    "POST /webhooks/app-123/:token",
+  );
+  assert.equal(
+    routeKey("PATCH", "/webhooks/app-123/secret-interaction-token/messages/@original"),
+    "PATCH /webhooks/app-123/:token/messages/:id",
+  );
+  assert.equal(majorParameter("/webhooks/app-123/secret-interaction-token"), "app-123");
+
+  // 2. Surrogate-pair-safe emoji overflow never bisects a UTF-16 pair and stays under COMPONENTS_V2_TEXT_LIMIT.
+  const emojiBody = "😀".repeat(2050);
+  const expanded = buildRecordCard({
+    kind: "request",
+    side: "sender",
+    direction: "to",
+    label: "beta-codex",
+    requestId: "req-112233445566",
+    text: emojiBody,
+    expanded: true,
+    counterpartUrl: "https://discord.com/channels/guild-id/beta-channel/fake-99",
+  });
+  const totalV2Chars = collectComponentText(expanded.components).reduce((sum, s) => sum + s.length, 0);
+  assert.ok(totalV2Chars <= COMPONENTS_V2_TEXT_LIMIT, `expected <= ${COMPONENTS_V2_TEXT_LIMIT}, got ${totalV2Chars}`);
+  assert.ok(expanded.overflowChunks.length >= 1);
+  const inlineBody = expanded.components[0].components[2].content;
+  const remainder = expanded.overflowChunks
+    .map((chunk) => chunk.slice(chunk.indexOf("\n") + 1))
+    .join("");
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(inlineBody), false);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(remainder), false);
+  assert.equal(inlineBody + remainder, emojiBody);
+
+  // 3. Long / non-alphanumeric peer request IDs get bounded, parseable custom_ids <= 100 chars.
+  const weirdPeerId = `peer/${"x".repeat(120)}?weird=1`;
+  const weirdCustomId = buildToggleCustomId({
+    kind: "request",
+    side: "receiver",
+    requestId: weirdPeerId,
+    action: "show",
+  });
+  assert.ok(weirdCustomId.length <= 100, `custom_id too long: ${weirdCustomId.length}`);
+  const parsedWeird = parseToggleCustomId(weirdCustomId);
+  assert.ok(parsedWeird);
+  assert.equal(parsedWeird.requestId, toggleKeyForRequestId(weirdPeerId));
+
+  // 4. Multi-emphasis look-alike guard blocks `-# ⇄ __**Agent ...**__`.
+  assert.equal(looksLikeAgentMessageRecord("-# ⇄ __**Agent Request**__ · fake"), true);
+
+  // 5. classifyReaction extracts V2 card text into message_content.
+  const card = buildRecordCard({
+    kind: "request",
+    side: "sender",
+    direction: "to",
+    label: "beta-codex",
+    requestId: "req-aabbccddeeff",
+    text: "body",
+    expanded: false,
+  });
+  const table = {
+    ownerId: OWNER_ID,
+    rootAllowedUserIds: new Set(),
+    rootChannels: new Set(),
+    projects: new Map([["demo", { project: "demo", channel_id: "demo-channel", guests: [] }]]),
+    channels: new Map([["demo-channel", { project: "demo", channel_id: "demo-channel", guests: [] }]]),
+  };
+  const classifiedReaction = await classifyReaction(
+    table,
+    {
+      emoji: { name: "👍" },
+      message: {
+        id: "msg-1",
+        channelId: "demo-channel",
+        content: "",
+        flags: card.flags,
+        components: card.components,
+        webhookId: "wh-1",
+        author: { id: "wh-1", bot: true },
+      },
+    },
+    { id: OWNER_ID, username: "owner", bot: false },
+    "fixture-bot-user-id",
+    null,
+  );
+  assert.ok(classifiedReaction?.event?.message_content?.includes("req-aabbccddeeff"));
+
+  // 6. Contended Show click during a rate-limited link PATCH uses deferred type 6 + PATCH @original cleanly.
+  const workspace = createRouterWorkspace({
+    ...routerRegistry({
+      demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
+      beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
+    }),
+  });
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+  const demo = await connectAgentProject(workspace, "demo");
+  const beta = await connectAgentProject(workspace, "beta");
+
+  const wh = (readState(workspace.stateDir).fixtures.discord.webhooks ?? []).find((w) => w.channel_id === "demo-channel");
+  assert.ok(wh);
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.rateLimits = [
+      { method: "PATCH", path: `/api/v10/webhooks/${wh.id}/${wh.token}/messages/fake-message-1`, count: 1, retryAfter: 0.4 },
+    ];
+    state.fixtures.discord.rateLimitHits = [];
+  });
+
+  const sent = await demo.request("agent_request", {
+    target: "beta",
+    text: "Contended click body",
+    idempotency_key: "card-contend-1",
+  });
+  assert.equal(sent.ok, true);
+
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.rateLimitHits ?? []).length >= 1,
+    () => "link PATCH hit rate limit hold",
+  );
+  const senderCard = (readState(workspace.stateDir).fixtures.discord.messages ?? [])
+    .find((m) => m.channelId === "demo-channel" && m.webhookId);
+  assert.ok(senderCard);
+
+  const contendedClick = injectDiscordInteraction(workspace, {
+    channelId: "demo-channel",
+    messageId: senderCard.id,
+    customId: cardButton(senderCard).custom_id,
+    user: { id: OWNER_ID, username: "Owner" },
+  });
+
+  const cb = await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.interactionCallbacks ?? [])
+      .find((entry) => entry.interactionId === contendedClick.id),
+    () => "deferred type-6 callback on contended click",
+  );
+  assert.equal(cb.type, 6, `expected deferred update type 6, got ${JSON.stringify(cb)}`);
+
+  await waitFor(() => {
+    const updated = (readState(workspace.stateDir).fixtures.discord.messages ?? []).find((m) => m.id === senderCard.id);
+    const text = extractMessageText(updated);
+    return text.includes("Contended click body") && text.includes("[counterpart](");
+  }, () => `expanded card with counterpart link after deferred update: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`);
+  assert.equal(beta.events.some((e) => e.event === "agent_message" && e.kind === "request"), true);
 });
