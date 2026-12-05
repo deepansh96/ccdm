@@ -9,7 +9,7 @@ edges:
     condition: when selecting the home for a registered project
   - target: context/discord-security.md
     condition: when handling credentials or testing Discord integration
-last_updated: 2026-11-10
+last_updated: 2026-12-05
 ---
 
 # Set Up MiMo For Codex
@@ -19,6 +19,7 @@ last_updated: 2026-11-10
 2. Run the helper. Supply credentials through the hidden prompt, environment, or stdin, never command arguments. Existing homes are refused.
    - macOS: `python3 scripts/setup-codex-mimo.py --home <external-home> --billing payg|token-plan`.
    - Windows: `python scripts/setup-codex-mimo.py --home <external-home> --billing payg|token-plan`. Windows has no `/bin/cat`, so the helper writes `node` as the auth command, with the `api-key` path as its last argument. Node must be on `PATH` for a session that uses the home.
+   - **After** the helper creates the home (it refuses pre-existing homes), link the user's machine-wide global `AGENTS.md` (not this repo's `AGENTS.md`; see `.mex/context/session-management.md`) to `<external-home>/AGENTS.md` before testing.
 3. Test `codex exec --strict-config` with that `CODEX_HOME`, first for a short answer, then a disposable file edit. Explicitly tell the test agent not to use Discord and to return only to the parent.
 4. Verify app-server/tool compatibility with a local test tool before claiming bridge compatibility. Default E2E tests must use local fixtures and no live provider or Discord credentials.
 5. Add an alias to ignored `registry.json` using structured JSON, preserving all defaults and unrelated project selectors. Assign/restart only explicitly requested projects, with `scripts/ccdm stop-session <project>` and `scripts/ccdm start-codex-session <project>`.
@@ -32,6 +33,7 @@ last_updated: 2026-11-10
 - A successful inference does not establish remaining balance, and ChatGPT usage dashboards do not report MiMo quota.
 
 ## Verify
+- [ ] `<external-home>/AGENTS.md` is linked to the user's machine-wide global `AGENTS.md`.
 - [ ] The home and its generated files are private.
   - macOS: the home is `0700` and the files are `0600`.
   - Windows: the home's access list names only the current user (and SYSTEM) and inherits nothing. The helper sets this and stops if it cannot; `--rotate-key` sets it again before it writes the key.

@@ -10,18 +10,18 @@ edges:
     condition: when selecting the new home on a registered project
   - target: context/discord-security.md
     condition: when handling credentials or testing Discord integration
-last_updated: 2026-11-10
+last_updated: 2026-12-05
 ---
 
 # Add A ChatGPT Codex Account
 
 Use this when the request is a subscription (ChatGPT) account, not an API-key
 provider. API-key providers have their own patterns (`setup-mimo-codex`,
-`setup-deepseek-codex`).
+`setup-deepseek-codex`, `setup-openrouter-codex`).
 
 ## Steps
 1. Confirm the target alias and an external home path. Never create a home inside the checkout, and never reuse an existing home for a second account.
-2. Create the private home, then write `cli_auth_credentials_store = "file"` to `<home>/config.toml` to select file-backed credentials.
+2. Create the private home, link the user's machine-wide global `AGENTS.md` (outside any repo checkout — never this repo's `AGENTS.md`; see `.mex/context/session-management.md`) to `<home>/AGENTS.md` (symlink on macOS; symlink or hard link on Windows), then write `cli_auth_credentials_store = "file"` to `<home>/config.toml` to select file-backed credentials.
    - macOS: create it with `mkdir -m 700 -p <home>` and give `config.toml` mode `0600`.
    - Windows: create it with `mkdir -p <home>` inside the user profile folder. POSIX modes do not apply there.
 3. Authenticate the account. In a Discord-mediated session use `codex login --device-auth`, which prints a URL and a one-time code and keeps polling; a plain `codex login` needs a local browser. Park it in an ad-hoc session so it survives between messages: `scripts/ccdm session new ccdm_codex_login --env CODEX_HOME=<home> -- codex login --device-auth`. Then read the URL and the code with `scripts/ccdm session capture ccdm_codex_login --join`.
@@ -47,6 +47,7 @@ provider. API-key providers have their own patterns (`setup-mimo-codex`,
 - Capture the live rollout *before* stopping the old session. Once the listener is down, recover the thread by picking the newest `sessions/**/rollout-*.jsonl` under the old home whose `session_meta.cwd` matches the project path (cross-check that the file mentions the channel ID), because the bridge does not record the thread ID in `registry.json`. A restart launched without `--resume` also leaves a small throwaway rollout in the new home; ignore it.
 
 ## Verify
+- [ ] `<home>/AGENTS.md` is linked to the machine's global `AGENTS.md` instruction file.
 - [ ] No credential contents were printed or copied.
 - [ ] macOS: the home is `0700` and `config.toml` is `0600`.
 - [ ] `codex login status` for the new home reports ChatGPT, and the account is the intended one.

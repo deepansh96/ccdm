@@ -1,7 +1,7 @@
 ---
 name: agents
 description: Always-loaded project anchor for CCDM.
-last_updated: 2026-12-04
+last_updated: 2026-12-05
 ---
 
 # CCDM - Claude Code Discord Manager
@@ -30,6 +30,7 @@ CCDM manages isolated Claude Code, Codex and Gemini (Antigravity CLI) Discord se
 - Send free text (a login code, a message) to a session with `scripts/ccdm session send <name> --stdin` or `--file <path>`, never as a command argument.
 - Project Codex conversations can resume across homes/accounts: copy the verified rollout into the target home's matching `sessions/` path, then start with `--resume <thread_uuid>`.
 - Follow `.mex/context/session-management.md` for the stop/copy/account-switch sequence; retain the source rollout, never overwrite a target rollout, and never copy credentials.
+- Whenever a new account home is created for any provider (Claude, Codex, or Gemini), symlink the user's machine-wide global `AGENTS.md` (outside any repo checkout — never this repository's `AGENTS.md`/`CLAUDE.md`; check `CLAUDE.local.md` or an existing default home's symlink target, and never overwrite an existing canonical file) into the new home: `<claude_home>/CLAUDE.md`, `<codex_home>/AGENTS.md` (after `scripts/setup-codex-*.py`, which refuses pre-existing homes), and `<gemini_home>/.gemini/AGENTS.md` (on Windows, use a symlink or hard link for extra Claude/Codex homes; Windows runs Gemini only under the user's own home). Never copy or expose credentials when linking instructions.
 
 ## Commands
 - Test: `npm test`

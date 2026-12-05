@@ -9,7 +9,7 @@ edges:
     condition: when selecting the home on a registered project
   - target: context/discord-security.md
     condition: when handling credentials or testing Discord integration
-last_updated: 2026-12-04
+last_updated: 2026-12-05
 ---
 
 # Set Up OpenRouter For Codex
@@ -26,6 +26,7 @@ OpenRouter exposes an OpenAI-compatible Responses endpoint. Codex uses the
    stdin. Existing homes and checkout paths are refused.
    - macOS: `python3 scripts/setup-codex-openrouter.py --home <external-home>`.
    - Windows: `python scripts/setup-codex-openrouter.py --home <external-home>`. Windows has no `/bin/cat`, so the helper writes `node` as the auth command, with the `api-key` path as its last argument. Node must be on `PATH` for a session that uses the home.
+   - **After** the helper creates the home (it refuses pre-existing homes), link the user's machine-wide global `AGENTS.md` (not this repo's `AGENTS.md`; see `.mex/context/session-management.md`) to `<external-home>/AGENTS.md` before running step 3.
 3. Test with the isolated home before assigning it to a project:
 
    ```bash
@@ -60,6 +61,7 @@ OpenRouter exposes an OpenAI-compatible Responses endpoint. Codex uses the
   Codex quota windows.
 
 ## Verify
+- [ ] `<external-home>/AGENTS.md` is linked to the user's machine-wide global `AGENTS.md`.
 - [ ] No credential contents were printed or copied.
 - [ ] The generated home and files are private:
   - macOS: `0700`/`0600`.
