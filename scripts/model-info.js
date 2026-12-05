@@ -61,14 +61,18 @@ function accountAlias(registry, provider, home) {
   return match ? match[0] : null;
 }
 
-// `provider` is "codex" or "claude"; `model` and `effort` are what root was
-// launched with, if anything; `home` its provider home.
+// `provider` is "codex", "claude", or "gemini"; `model` and `effort` are what
+// root was launched with, if anything; `home` its provider home.
 function describe({ provider, home, model, effort, registry }) {
-  const defaults = provider === "codex" ? codexHomeDefaults(home) : claudeHomeDefaults(home);
+  const defaults = provider === "codex"
+    ? codexHomeDefaults(home)
+    : provider === "claude"
+      ? claudeHomeDefaults(home)
+      : {};
   const pick = (launched, fallback) => (launched ? [launched, "launch"] : fallback ? [fallback, "home config"] : [null, null]);
   const [modelValue, modelSource] = pick(model, defaults.model);
   const [effortValue, effortSource] = pick(effort, defaults.effort);
-  const unset = provider === "codex" ? "default" : "account default";
+  const unset = provider === "claude" ? "account default" : "default";
   const shown = (value, source) => (value ? `${value} (${source})` : unset);
   const account = [accountAlias(registry, provider, home), displayPath(home)].filter(Boolean).join(" · ");
   return [

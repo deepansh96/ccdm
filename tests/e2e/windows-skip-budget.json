@@ -1,5 +1,5 @@
 {
-  "budget": 150,
+  "budget": 152,
   "skips": [
     {
       "file": "codex-start.test.js",
@@ -261,6 +261,13 @@
     {
       "file": "stop-restart.test.js",
       "test": "restart-root-codex-agent keeps ROOT_CODEX_HOME above the shared home",
+      "tag": "posix",
+      "category": "windows-refused-d2",
+      "reason": "root Codex stays POSIX until D2"
+    },
+    {
+      "file": "stop-restart.test.js",
+      "test": "restart-root-codex-agent uses root_codex_account above default_codex_account and below ROOT_CODEX_HOME",
       "tag": "posix",
       "category": "windows-refused-d2",
       "reason": "root Codex stays POSIX until D2"
@@ -919,6 +926,17 @@
       "windows_test": {
         "file": "gemini-session.test.js",
         "test": "Windows refuses a gemini_account whose home is not the user's own, before launching"
+      }
+    },
+    {
+      "file": "gemini-root.test.js",
+      "test": "restart-root --provider gemini resolves root_gemini_account, --account, and ROOT_GEMINI_HOME and refuses bad settings before teardown",
+      "tag": "posix",
+      "category": "posix-pair",
+      "reason": "agy on Windows does not take its account from HOME, so an account home other than the user's own is refused there",
+      "windows_test": {
+        "file": "gemini-root.test.js",
+        "test": "Windows refuses a non-home root_gemini_account or ROOT_GEMINI_HOME before launching"
       }
     },
     {

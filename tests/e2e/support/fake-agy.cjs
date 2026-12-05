@@ -296,12 +296,20 @@ async function runPrompt(session, params) {
   }
   session.cancel = null;
   if (turn.text) update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: turn.text } });
+  const channelIdMatch = /^channel_id: (.+)$/m.exec(text);
+  const channelScopeMatch = /^channel_scope_token: (.+)$/m.exec(text);
   if (Array.isArray(turn.mcpCalls)) {
     const discord = session.mcp.find((server) => server.name.startsWith("discord-"));
     const reqMatch = /^\[Agent Request (req-[0-9a-f]{12}) /.exec(text);
     for (const call of turn.mcpCalls) {
       const resolvedArgs = { ...(call.args || {}) };
       if (call.withScopeToken) resolvedArgs.scope_token = session.scopeToken;
+      if (call.withChannelScope) {
+        if (channelIdMatch && resolvedArgs.channel_id === undefined) resolvedArgs.channel_id = channelIdMatch[1].trim();
+        if (channelScopeMatch && resolvedArgs.channel_scope_token === undefined) {
+          resolvedArgs.channel_scope_token = channelScopeMatch[1].trim();
+        }
+      }
       if (call.extractRequestId && reqMatch) resolvedArgs.request_id = reqMatch[1];
       const toolName = `mcp_${discord?.name}_${call.name}`;
       const toolCallId = randomUUID();
@@ -318,7 +326,16 @@ async function runPrompt(session, params) {
     if (turn.replyFails) {
       update(session.id, { sessionUpdate: "tool_call_update", toolCallId, name: toolName, status: "failed", kind: "other" });
     } else {
-      await discord?.call("reply", { text: turn.reply, scope_token: session.scopeToken });
+      const replyArgs = { text: turn.reply, scope_token: session.scopeToken };
+      if (discord?.name === "discord-root") {
+        if (turn.channelId !== undefined || channelIdMatch) {
+          replyArgs.channel_id = turn.channelId ?? channelIdMatch[1].trim();
+        }
+        if (turn.channelScopeToken !== undefined || channelScopeMatch) {
+          replyArgs.channel_scope_token = turn.channelScopeToken ?? channelScopeMatch[1].trim();
+        }
+      }
+      await discord?.call("reply", replyArgs);
       update(session.id, { sessionUpdate: "tool_call_update", toolCallId, name: toolName, status: "completed", kind: "other" });
     }
   }

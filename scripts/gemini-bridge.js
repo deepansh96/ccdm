@@ -39,16 +39,19 @@
 // (ZDOTDIR and BASH_ENV), and the Discord MCP server is given it directly.
 
 const { spawn } = require("child_process");
-const { randomBytes, randomUUID } = require("crypto");
-const { accessSync, closeSync, constants: fsConstants, openSync, readSync, renameSync, writeFileSync } = require("fs");
+const { createHmac, randomBytes, randomUUID } = require("crypto");
+const { accessSync, closeSync, constants: fsConstants, openSync, readSync, renameSync, rmSync, writeFileSync } = require("fs");
 const { mkdir, mkdtemp, readFile, rm, writeFile } = require("fs/promises");
 const net = require("net");
 const os = require("os");
 const path = require("path");
+const { writeFileAtomic } = require("./platform/atomic.js");
 const { samePath } = require("./platform/paths.js");
+const { privateTmpDir } = require("./platform/privacy.js");
 const { killTree, killTreeSync, onShutdown, processIdentity, rememberSpawn } = require("./platform/process.js");
 const { resolveCommand } = require("./platform/tools.js");
-const { scheduleProjectRestart } = require("./lib/restart-helper.js");
+const { scheduleProjectRestart, scheduleRootRestart } = require("./lib/restart-helper.js");
+const modelInfo = require("./model-info.js");
 
 const WIN32 = process.platform === "win32";
 
@@ -88,19 +91,20 @@ if (keyFileFlag !== -1) {
     process.exit(1);
   }
 }
-const ROUTER_PROJECT = process.env.CCDM_GEMINI_PROJECT || "";
-const DISCORD_THREAD_ID = process.env.CCDM_THREAD_ID || "";
+const ROUTER_ROOT = process.env.CCDM_ROUTER_ROLE === "root";
+const ROUTER_PROJECT = ROUTER_ROOT ? "" : process.env.CCDM_GEMINI_PROJECT || "";
+const DISCORD_THREAD_ID = ROUTER_ROOT ? "" : process.env.CCDM_THREAD_ID || "";
 const THREAD_MODE = Boolean(DISCORD_THREAD_ID);
 const THREAD_ACTIVITY_FILE = THREAD_MODE ? process.env.CCDM_THREAD_ACTIVITY_FILE || "" : "";
 const LAUNCH_READY_FILE = process.env.CCDM_CHANNEL_READY_FILE || "";
-const ROUTER_LAUNCH_DIR = path.join(routerPaths.stateDir(), "launches", ROUTER_PROJECT,
+const ROUTER_LAUNCH_DIR = path.join(routerPaths.stateDir(), "launches", ROUTER_ROOT ? ".root" : ROUTER_PROJECT,
   ...(THREAD_MODE ? ["threads", DISCORD_THREAD_ID] : []));
 // agy's own defaults can change between releases; CCDM pins its own.
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_EFFORT = "high";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || DEFAULT_MODEL;
 const GEMINI_EFFORT = process.env.GEMINI_EFFORT || (process.env.GEMINI_MODEL ? "" : DEFAULT_EFFORT);
-const RESUME_SESSION_ID = process.env.GEMINI_RESUME_SESSION_ID || "";
+const RESUME_SESSION_ID = ROUTER_ROOT ? "" : process.env.GEMINI_RESUME_SESSION_ID || "";
 const REAL_HOME = os.homedir();
 const AGY_HOME = process.env.CCDM_AGY_HOME && path.resolve(process.env.CCDM_AGY_HOME) !== path.resolve(REAL_HOME)
   ? path.resolve(process.env.CCDM_AGY_HOME) : "";
@@ -134,24 +138,41 @@ const AUTO_COMPACT_PCT = parseNonNegativeIntEnv("GEMINI_AUTO_COMPACT_PCT", {
 });
 const AUTO_COMPACT_TOKENS = parseNonNegativeIntEnv("GEMINI_AUTO_COMPACT_TOKENS");
 const DISCORD_REPLY_TOKEN = randomBytes(16).toString("hex");
-const DISCORD_MCP_NAME = `discord-${CHANNEL_ID}`;
+const DISCORD_CHANNEL_SCOPE_SECRET = randomBytes(32).toString("hex");
+const ALLOWED_USER_IDS = new Set(
+  (process.env.ALLOWED_USER_IDS || "").split(",").map((id) => id.trim()).filter(Boolean),
+);
+const BOT_APP_ID = process.env.BOT_APP_ID || process.env.ROOT_BOT_APP_ID || "";
+const DISCORD_MCP_NAME = ROUTER_ROOT ? "discord-root" : `discord-${CHANNEL_ID}`;
 const EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh)$/;
 
-if (!ROUTER_KEY_FILE || !ROUTER_PROJECT || !CHANNEL_ID || !PROJECT_DIR) {
-  console.error("Missing required env vars: CCDM_ROUTER_KEY_FILE, CCDM_GEMINI_PROJECT, CHANNEL_ID, PROJECT_DIR");
+if (!ROUTER_KEY_FILE || (!ROUTER_ROOT && !ROUTER_PROJECT) || !CHANNEL_ID || !PROJECT_DIR) {
+  console.error(
+    `Missing required env vars: CCDM_ROUTER_KEY_FILE, ${ROUTER_ROOT ? "" : "CCDM_GEMINI_PROJECT, "}CHANNEL_ID, PROJECT_DIR`,
+  );
   process.exit(1);
 }
 
-const SYSTEM_INSTRUCTION = [
-  `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact: call its \`reply\` tool to send messages to the user.`,
-  `Every Discord write call (\`reply\`, \`edit_message\`, \`react\`, \`send_agent_request\`, or \`send_agent_reply\`) must include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share this scope token with subagents; tell any subagent not to use Discord tools and to return only to you.`,
-  "Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment" +
-    (THREAD_MODE ? "" : ", create_thread") +
-    ", send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>; no label means local), send_agent_reply, list_agent_targets. Use `reply` with the `files` parameter to send file attachments.",
-  AGENT_MESSAGE_TRUST_NOTE,
-  "You don't have to reply for every little thing: reply when you're done, or when something must be confirmed with the user. Use simple language.",
-  "Never reconstruct the Discord transport through shell commands, read its credentials, or launch a replacement MCP server to send a reply.",
-].join("\n");
+const SYSTEM_INSTRUCTION = (ROUTER_ROOT
+  ? [
+    `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact: call its \`reply\` tool to send messages to the user.`,
+    "Incoming messages include a Discord routing metadata block; pass its `channel_id` and `channel_scope_token` on every Discord MCP call.",
+    `Every Discord write call (\`reply\`, \`edit_message\`, or \`react\`) must also include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share these tokens with subagents; tell any subagent not to use Discord tools and to return only to you.`,
+    "Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment. Use `reply` with the `files` parameter to send file attachments.",
+    "You don't have to reply for every little thing: reply when you're done, or when something must be confirmed with the user. Use simple language.",
+    "Never reconstruct the Discord transport through shell commands, read its credentials, or launch a replacement MCP server to send a reply.",
+  ]
+  : [
+    `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact: call its \`reply\` tool to send messages to the user.`,
+    `Every Discord write call (\`reply\`, \`edit_message\`, \`react\`, \`send_agent_request\`, or \`send_agent_reply\`) must include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share this scope token with subagents; tell any subagent not to use Discord tools and to return only to you.`,
+    "Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment" +
+      (THREAD_MODE ? "" : ", create_thread") +
+      ", send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>; no label means local), send_agent_reply, list_agent_targets. Use `reply` with the `files` parameter to send file attachments.",
+    AGENT_MESSAGE_TRUST_NOTE,
+    "You don't have to reply for every little thing: reply when you're done, or when something must be confirmed with the user. Use simple language.",
+    "Never reconstruct the Discord transport through shell commands, read its credentials, or launch a replacement MCP server to send a reply.",
+  ]
+).join("\n");
 
 // ---- state ---------------------------------------------------------------
 
@@ -183,6 +204,8 @@ let lastOwnerInteraction = null;
 let pendingInputNeededResumeTurnId = null;
 let sessionTerminationPromise = null;
 let activeTurnPromise = null;
+let discordChannelScopeDir = null;
+let discordChannelScopeFile = null;
 
 function setBridgePaused(paused) {
   bridgePaused = paused;
@@ -192,11 +215,81 @@ markPaused(THREAD_ACTIVITY_FILE, false);
 clearAgentStarted(THREAD_ACTIVITY_FILE);
 
 const discordTransport = createRouterTransport({
-  project: ROUTER_PROJECT, role: THREAD_MODE ? "thread" : "project", keyFile: ROUTER_KEY_FILE,
+  project: ROUTER_PROJECT, role: ROUTER_ROOT ? "root" : THREAD_MODE ? "thread" : "project", keyFile: ROUTER_KEY_FILE,
   launchDir: ROUTER_LAUNCH_DIR, registryPath: REGISTRY_PATH, primaryChannelId: CHANNEL_ID,
   threadId: DISCORD_THREAD_ID || null, provider: PROVIDER,
-  capabilities: ["agent_messages"],
+  capabilities: ROUTER_ROOT ? null : ["agent_messages"],
 });
+
+async function initializeDiscordChannelScope() {
+  if (!ROUTER_ROOT) return;
+  discordChannelScopeDir = privateTmpDir("gemini-discord-scope-");
+  discordChannelScopeFile = path.join(discordChannelScopeDir, "active");
+  await writeFileAtomic(discordChannelScopeFile, "");
+}
+
+function createDiscordChannelScopeToken(msg) {
+  const encoded = Buffer.from(JSON.stringify({
+    author_id: msg.author.id,
+    channel_id: msg.channel.id,
+    nonce: randomBytes(16).toString("hex"),
+  })).toString("base64url");
+  const signature = createHmac("sha256", DISCORD_CHANNEL_SCOPE_SECRET)
+    .update(encoded)
+    .digest("base64url");
+  return `${encoded}.${signature}`;
+}
+
+async function activateDiscordChannelScope(token) {
+  if (!ROUTER_ROOT) return;
+  if (!discordChannelScopeFile || !token) {
+    throw new Error("Missing Discord channel scope for root turn");
+  }
+  await writeFileAtomic(discordChannelScopeFile, token);
+}
+
+async function clearDiscordChannelScope() {
+  if (ROUTER_ROOT && discordChannelScopeFile) {
+    await writeFileAtomic(discordChannelScopeFile, "").catch(() => {});
+  }
+}
+
+function cleanupDiscordChannelScopeSync() {
+  if (!discordChannelScopeDir) return;
+  try {
+    rmSync(discordChannelScopeDir, { recursive: true, force: true });
+  } catch { /* ignore */ }
+  discordChannelScopeDir = null;
+  discordChannelScopeFile = null;
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripThisBotMention(text) {
+  if (!ROUTER_ROOT || !BOT_APP_ID) return text;
+  return text.replace(new RegExp(`<@!?${escapeRegExp(BOT_APP_ID)}>`, "g"), "").trim();
+}
+
+function rootRoutingContext(msg, text, channelScopeToken) {
+  const channelName = msg.channel?.name || msg.channel?.id || "unknown";
+  return [
+    "Discord routing metadata:",
+    `channel_id: ${msg.channel.id}`,
+    `channel_name: ${channelName}`,
+    `message_id: ${msg.id}`,
+    `author_id: ${msg.author.id}`,
+    `author_name: ${msg.author.username}`,
+    `reply_mcp_server: ${DISCORD_MCP_NAME}`,
+    `channel_scope_token: ${channelScopeToken}`,
+    "",
+    "Use the reply_mcp_server with channel_id and channel_scope_token for every Discord MCP call for this message.",
+    "",
+    "Message:",
+    text || "(no text)",
+  ].join("\n");
+}
 
 // ---- ACP connection ------------------------------------------------------
 
@@ -364,6 +457,7 @@ function startAgy() {
 }
 
 process.on("exit", () => {
+  cleanupDiscordChannelScopeSync();
   if (agyProcess && agyProcess.exitCode === null && agyProcess.signalCode === null) {
     if (WIN32) killTreeSync(agyProcess);
     else agyProcess.kill();
@@ -446,10 +540,20 @@ function discordMcpServer() {
     HOME: REAL_HOME,
     CCDM_ROUTER_KEY_FILE: ROUTER_KEY_FILE,
     CCDM_ROUTER_STATE_DIR: routerPaths.stateDir(),
-    // The scoped MCP server names its project with the Codex variable.
-    CCDM_CODEX_PROJECT: ROUTER_PROJECT,
-    ...(THREAD_MODE ? { CCDM_THREAD_ID: DISCORD_THREAD_ID } : {}),
-    CCDM_THREAD_PROVIDER: PROVIDER,
+    ...(ROUTER_ROOT
+      ? {
+        CCDM_ROUTER_ROLE: "root",
+        DISCORD_CHANNEL_OVERRIDE: "1",
+        DISCORD_CHANNEL_SCOPE_FILE: discordChannelScopeFile,
+        DISCORD_CHANNEL_SCOPE_SECRET,
+        DISCORD_GLOBAL_USER_IDS: [...ALLOWED_USER_IDS].join(","),
+      }
+      : {
+        // The scoped MCP server names its project with the Codex variable.
+        CCDM_CODEX_PROJECT: ROUTER_PROJECT,
+        ...(THREAD_MODE ? { CCDM_THREAD_ID: DISCORD_THREAD_ID } : {}),
+        CCDM_THREAD_PROVIDER: PROVIDER,
+      }),
     CHANNEL_ID,
     DISCORD_REPLY_TOKEN,
     CCDM_REMINDER_PROJECT_ROOT: ROOT_DIR,
@@ -598,6 +702,9 @@ function stopTyping() {
 // ---- reminders -----------------------------------------------------------
 
 async function reminderAssignmentFor(channelId) {
+  if (ROUTER_ROOT) {
+    return reminderAdapter.resolveAssignmentForChannel(channelId);
+  }
   if (THREAD_MODE) {
     return channelId === DISCORD_THREAD_ID ? reminderAdapter.resolveThreadAssignment(ROUTER_PROJECT, DISCORD_THREAD_ID) : null;
   }
@@ -608,14 +715,14 @@ async function reminderAssignmentFor(channelId) {
 function reminderEventContext(assignment, turnId = null) {
   return {
     ...assignment,
-    provider: PROVIDER,
+    provider: ROUTER_ROOT ? "ccdm-root" : PROVIDER,
     ...(sessionId ? { provider_session_id: sessionId } : {}),
     ...(turnId ? { provider_turn_id: turnId } : {}),
   };
 }
 
 function recordSessionTermination() {
-  if (!sessionId) return Promise.resolve();
+  if (ROUTER_ROOT || !sessionId) return Promise.resolve();
   if (!sessionTerminationPromise) {
     const endingSessionId = sessionId;
     sessionTerminationPromise = (async () => {
@@ -656,7 +763,7 @@ function effectiveAutoCompactThreshold(contextSize) {
 // One ACP prompt. `source` is the owner message it answers, for Conversation
 // Reminders; `suppress` hides its text (a /compact). The caller has checked
 // that no other prompt runs: ACP takes one at a time per session.
-async function runTurn(blocks, channelId, source = null, { suppress = false, agentStarted = false, isCompaction = false } = {}) {
+async function runTurn(blocks, channelId, source = null, { suppress = false, agentStarted = false, channelScopeToken = null, isCompaction = false } = {}) {
   turnActive = true;
   turnIsCompaction = Boolean(isCompaction);
   turnUsedTokens = 0;
@@ -673,7 +780,7 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
     : blocks;
   if (!suppress) pendingThreadPreamble = "";
   markTurn(THREAD_ACTIVITY_FILE, true, "completed", { agentStarted: Boolean(agentStarted) });
-  if (source?.reminderAssignment) {
+  if (!ROUTER_ROOT && source?.reminderAssignment) {
     activeReminderContext = {
       ...reminderEventContext(source.reminderAssignment, turnId),
       interaction_id: source.id,
@@ -696,6 +803,9 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
   let outcome = "completed";
   let errorText = null;
   try {
+    if (ROUTER_ROOT && !suppress) {
+      await activateDiscordChannelScope(channelScopeToken);
+    }
     // A /clear or stop that began while this turn was setting up has
     // already sent its cancel, so the prompt never starts.
     const result = sessionResetting || bridgeStopping
@@ -712,6 +822,8 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
     outcome = "failed";
     errorText = error.message || String(error);
     console.error(`[turn] session/prompt failed: ${errorText}`);
+  } finally {
+    await clearDiscordChannelScope();
   }
   stopTyping();
 
@@ -763,7 +875,7 @@ async function runTurn(blocks, channelId, source = null, { suppress = false, age
       const pctLimit = AUTO_COMPACT_PCT > 0 && turnContextSize > 0
         ? Math.floor((turnContextSize * AUTO_COMPACT_PCT) / 100)
         : 0;
-      pendingCompactionChannelId = outputChannelId();
+      pendingCompactionChannelId = ROUTER_ROOT ? projectChannelId : outputChannelId();
       pendingCompactionAuto = {
         used: turnUsedTokens,
         pct: turnContextSize > 0 ? Math.round((turnUsedTokens / turnContextSize) * 100) : null,
@@ -829,6 +941,14 @@ function processQueue() {
     startTurn(item.blocks, item.channelId, null, { agentStarted: true });
     return;
   }
+  // Root messages can arrive from different channels or authors, each with its
+  // own signed channel scope token, so root runs one queued message per turn.
+  if (ROUTER_ROOT) {
+    const item = messageQueue.shift();
+    if (item.msg && !item.msg.synthetic) discordTransport.removeOwnReaction(item.msg, "⏳").catch(() => {});
+    startTurn(item.blocks, item.channelId, null, { channelScopeToken: item.channelScopeToken });
+    return;
+  }
   const queued = [];
   while (messageQueue.length > 0 && !messageQueue[0].agentMessage) {
     queued.push(messageQueue.shift());
@@ -846,15 +966,15 @@ function processQueue() {
   startTurn(blocks, queued.at(-1).channelId, source);
 }
 
-async function routeInput(blocks, msg, channelId) {
+async function routeInput(blocks, msg, channelId, channelScopeToken = null) {
   if (bridgeStopping) return;
   if (!canPrompt() || messageQueue.length > 0) {
-    messageQueue.push({ blocks, msg, channelId });
+    messageQueue.push({ blocks, msg, channelId, channelScopeToken });
     if (msg && !msg.synthetic) await discordTransport.react(msg, "⏳").catch(() => {});
     if (canPrompt()) processQueue();
     return;
   }
-  startTurn(blocks, channelId, msg);
+  startTurn(blocks, channelId, msg, { channelScopeToken });
 }
 
 async function startCompaction(channelId, autoInfo = null) {
@@ -1053,6 +1173,7 @@ async function scheduleRestart(projectName, screenName) {
 }
 
 async function noteManagementCommand(msg, channelId) {
+  if (ROUTER_ROOT) return;
   const assignment = await reminderAssignmentFor(channelId).catch(() => null);
   if (assignment && msg.author.id === assignment.owner_id) {
     await reminderAdapter.emitEvent("owner_activity", reminderEventContext(assignment), {
@@ -1141,6 +1262,18 @@ async function handleCommand(msg, text, channelId) {
     case "/restart":
       await discordTransport.react(msg, "🔄").catch(() => {});
       try {
+        if (ROUTER_ROOT) {
+          const { pid, startedAt } = processIdentity();
+          const logPath = await scheduleRootRestart(CHANNEL_ID, {
+            provider: "gemini",
+            afterPid: pid,
+            afterStartedAt: startedAt,
+          });
+          await sendToDiscord("Restarting root session — fresh session coming up.", channelId);
+          console.log(`Root Gemini restart scheduled; log: ${logPath}`);
+          await shutdown(0);
+          return;
+        }
         const { projectName, screenName } = await findCurrentProject();
         const logPath = await scheduleRestart(projectName, screenName);
         await sendToDiscord("Restarting session — fresh session coming up.", channelId);
@@ -1169,9 +1302,22 @@ const inOrder = (handler) => (event) => {
 };
 
 async function onDiscordMessage(msg) {
-  if (bridgeStopping || msg.author.bot || msg.channel.id !== projectChannelId) return;
+  if (bridgeStopping || msg.author.bot || (!ROUTER_ROOT && msg.channel.id !== projectChannelId)) return;
   const channelId = msg.channel.id;
-  const text = (msg.content || "").trim();
+  const text = stripThisBotMention((msg.content || "").trim());
+  const bridgeSlashCommand = !ROUTER_ROOT || channelId === CHANNEL_ID;
+  // Root answers `/model` itself; the Thread Supervisor answers it for projects.
+  if (ROUTER_ROOT && modelInfo.isModelCommand(text)) {
+    const current = (category) => configOption(category)?.currentValue;
+    await sendToDiscord(modelInfo.describe({
+      provider: PROVIDER,
+      home: AGY_HOME || REAL_HOME,
+      model: current("model") || GEMINI_MODEL,
+      effort: current("thought_level") || GEMINI_EFFORT,
+      registry: modelInfo.readRegistry(REGISTRY_PATH),
+    }), channelId);
+    return;
+  }
   if (text === "/close") {
     const assignment = await reminderAssignmentFor(channelId).catch(() => null);
     if (assignment && msg.author.id === assignment.owner_id) {
@@ -1181,28 +1327,32 @@ async function onDiscordMessage(msg) {
     }
     return;
   }
-  if (COMMANDS.has(text)) {
+  if (bridgeSlashCommand && COMMANDS.has(text)) {
     console.log(`[discord] ${text} requested`);
     await handleCommand(msg, text, channelId);
     return;
   }
-  const blocks = await buildBlocks(msg, text);
+  const channelScopeToken = ROUTER_ROOT ? createDiscordChannelScopeToken(msg) : null;
+  const promptText = ROUTER_ROOT ? rootRoutingContext(msg, text, channelScopeToken) : text;
+  const blocks = await buildBlocks(msg, promptText);
   if (blocks.length === 0) return;
-  const assignment = await reminderAssignmentFor(channelId).catch(() => null);
-  if (assignment && msg.author.id === assignment.owner_id) {
-    msg.reminderAssignment = assignment;
-    lastOwnerInteraction = { id: msg.id, assignment_generation: assignment.assignment_generation };
-    await reminderAdapter.emitEvent("owner_activity", reminderEventContext(assignment), {
-      actor_id: msg.author.id, source_message_id: msg.id,
-      activity_kind: msg.attachments.length > 0 && !text ? "attachment" : "message",
-    }).catch(() => {});
+  if (!ROUTER_ROOT) {
+    const assignment = await reminderAssignmentFor(channelId).catch(() => null);
+    if (assignment && msg.author.id === assignment.owner_id) {
+      msg.reminderAssignment = assignment;
+      lastOwnerInteraction = { id: msg.id, assignment_generation: assignment.assignment_generation };
+      await reminderAdapter.emitEvent("owner_activity", reminderEventContext(assignment), {
+        actor_id: msg.author.id, source_message_id: msg.id,
+        activity_kind: msg.attachments.length > 0 && !text ? "attachment" : "message",
+      }).catch(() => {});
+    }
   }
   console.log(`[discord] ${msg.author.username}: ${text || "(attachment)"} [${blocks.length} part(s)]`);
-  await routeInput(blocks, msg, channelId);
+  await routeInput(blocks, msg, channelId, channelScopeToken);
 }
 
 async function onDiscordReaction(event) {
-  if (bridgeStopping || event.user.bot || event.channelId !== projectChannelId) return;
+  if (bridgeStopping || event.user.bot || (!ROUTER_ROOT && event.channelId !== projectChannelId)) return;
   let reaction;
   try {
     reaction = await event.load();
@@ -1211,24 +1361,38 @@ async function onDiscordReaction(event) {
     return;
   }
   const { user } = reaction;
-  const assignment = await reminderAssignmentFor(event.channelId).catch(() => null);
-  if (assignment && user.id === assignment.owner_id) {
-    await reminderAdapter.emitEvent("owner_activity", reminderEventContext(assignment), {
-      actor_id: user.id, source_message_id: reaction.message.id, activity_kind: "reaction",
-      reaction_emoji: String(reaction.emoji.id || reaction.emoji.name || "") || undefined,
-    }).catch(() => {});
+  let assignment = null;
+  if (!ROUTER_ROOT) {
+    assignment = await reminderAssignmentFor(event.channelId).catch(() => null);
+    if (assignment && user.id === assignment.owner_id) {
+      await reminderAdapter.emitEvent("owner_activity", reminderEventContext(assignment), {
+        actor_id: user.id, source_message_id: reaction.message.id, activity_kind: "reaction",
+        reaction_emoji: String(reaction.emoji.id || reaction.emoji.name || "") || undefined,
+      }).catch(() => {});
+    }
+    if (await reminderAdapter.isRecordedReminderMessage(reaction.message.id)) return;
   }
-  if (await reminderAdapter.isRecordedReminderMessage(reaction.message.id)) return;
   if (!reaction.emoji?.name || !(await discordTransport.isOwnMessage(reaction.message))) return;
   const excerptSource = reaction.message.content.trim().replace(/\s+/g, " ");
   const excerpt = excerptSource.length > 80 ? `${excerptSource.slice(0, 77)}...` : excerptSource;
-  const text = `User ${user.globalName || user.username || user.id} reacted ${reaction.emoji.name} to your message${excerpt ? `: "${excerpt}"` : ""} (message ID: ${reaction.message.id}).`;
-  const source = assignment && user.id === assignment.owner_id &&
+  const reactionText = `User ${user.globalName || user.username || user.id} reacted ${reaction.emoji.name} to your message${excerpt ? `: "${excerpt}"` : ""} (message ID: ${reaction.message.id}).`;
+  let channelScopeToken = null;
+  let text = reactionText;
+  if (ROUTER_ROOT) {
+    const syntheticMsg = {
+      id: reaction.message.id,
+      channel: { id: event.channelId, name: reaction.message.channel?.name || event.channelId },
+      author: { id: user.id, username: user.globalName || user.username || user.id },
+    };
+    channelScopeToken = createDiscordChannelScopeToken(syntheticMsg);
+    text = rootRoutingContext(syntheticMsg, reactionText, channelScopeToken);
+  }
+  const source = !ROUTER_ROOT && assignment && user.id === assignment.owner_id &&
     lastOwnerInteraction?.assignment_generation === assignment.assignment_generation
     ? { id: lastOwnerInteraction.id, author: user, reminderAssignment: assignment, synthetic: true }
     : null;
   console.log(`[discord] ${user.username}: ${reaction.emoji.name} on ${reaction.message.id}`);
-  await routeInput([{ type: "text", text }], source, event.channelId);
+  await routeInput([{ type: "text", text }], source, event.channelId, channelScopeToken);
 }
 
 // The Router moved this project's channel: later messages come from there,
@@ -1337,6 +1501,7 @@ async function shutdown(code = 0) {
   stopTyping();
   await recordSessionTermination();
   await reminderAdapter.clearActiveContext().catch(() => {});
+  cleanupDiscordChannelScopeSync();
   discordTransport.destroy();
   await stopAgy();
   process.exit(code);
@@ -1390,25 +1555,36 @@ async function onAgentMessage(event) {
 }
 
 async function connectDiscord() {
-  discordTransport.onScopeChange(applyProjectScope);
-  const deliverAgentMessage = holdUntilBootstrap("agent_message", inOrder(onAgentMessage));
-  discordTransport.onAgentMessage(createAgentDeliveryHandler({
-    shouldIgnore: () => bridgeStopping,
-    ack: (deliveryId) => discordTransport.ackAgentMessage(deliveryId),
-    deliver: deliverAgentMessage,
-    onError: (message) => console.error(`[agent-message] ${message}`),
-  }));
+  if (!ROUTER_ROOT) {
+    discordTransport.onScopeChange(applyProjectScope);
+    const deliverAgentMessage = holdUntilBootstrap("agent_message", inOrder(onAgentMessage));
+    discordTransport.onAgentMessage(createAgentDeliveryHandler({
+      shouldIgnore: () => bridgeStopping,
+      ack: (deliveryId) => discordTransport.ackAgentMessage(deliveryId),
+      deliver: deliverAgentMessage,
+      onError: (message) => console.error(`[agent-message] ${message}`),
+    }));
+  }
   discordTransport.onMessage(holdUntilBootstrap("message", inOrder(onDiscordMessage)));
   discordTransport.onReaction(holdUntilBootstrap("reaction", inOrder(onDiscordReaction)));
   const { userTag, scope } = await discordTransport.connect();
   console.log(`Discord connected as ${userTag}`);
-  if (!THREAD_MODE && scope?.channel_id) applyProjectScope(scope);
+  if (!ROUTER_ROOT && !THREAD_MODE && scope?.channel_id) applyProjectScope(scope);
   const channel = await discordTransport.fetchChannel(projectChannelId);
   if (!channel) throw new Error("Discord channel unavailable");
   console.log(`Listening in #${channel.name}`);
+  if (ROUTER_ROOT) {
+    const registry = JSON.parse(await readFile(REGISTRY_PATH, "utf8"));
+    const rootChannels = (registry.root_channels || []).map(String);
+    if (!rootChannels.includes(CHANNEL_ID)) {
+      throw new Error(`Primary root channel ${CHANNEL_ID} is not in root_channels in ${REGISTRY_PATH}`);
+    }
+    console.log(`Root routing active for ${rootChannels.length} configured channel(s)`);
+  }
 }
 
 async function main() {
+  await initializeDiscordChannelScope();
   await reminderAdapter.clearActiveContext().catch(() => {});
   await reminderAdapter.drainOutbox();
   startAgy();

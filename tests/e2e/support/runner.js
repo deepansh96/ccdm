@@ -501,7 +501,10 @@ function parseGeminiBridgeLaunch(shellCommand) {
   for (const envMatch of match[2].matchAll(/([A-Z_]+)=(?:'([^']*)'|([^\\s]+))/g)) {
     env[envMatch[1]] = envMatch[2] ?? envMatch[3];
   }
-  for (const name of ["CCDM_ROUTER_KEY_FILE", "CCDM_GEMINI_PROJECT", "CCDM_ROUTER_STATE_DIR", "CHANNEL_ID", "PROJECT_DIR"]) {
+  const required = env.CCDM_ROUTER_ROLE === "root"
+    ? ["CCDM_ROUTER_KEY_FILE", "CCDM_ROUTER_STATE_DIR", "CHANNEL_ID", "PROJECT_DIR"]
+    : ["CCDM_ROUTER_KEY_FILE", "CCDM_GEMINI_PROJECT", "CCDM_ROUTER_STATE_DIR", "CHANNEL_ID", "PROJECT_DIR"];
+  for (const name of required) {
     if (!env[name]) {
       throw new Error(\`\${name} is required for Gemini bridge launch\`);
     }
