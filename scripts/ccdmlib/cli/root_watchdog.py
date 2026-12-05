@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -452,6 +453,12 @@ def _log_line(now_iso: str, message: str) -> str:
     return f"{now_iso} {_NAME}: {message}"
 
 
+class _WatchdogInterrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
 def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tuple[int, str, str]:
     cmd = [sys.executable, str(root / "scripts" / "ccdm.py"), "restart-root"]
     if provider == "codex":
@@ -466,7 +473,7 @@ def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tupl
     timeout_s = _restart_timeout_seconds(provider)
 
     try:
-        completed = subprocess.run(
+        child = subprocess.Popen(
             cmd,
             cwd=str(root),
             env=env,
@@ -476,15 +483,74 @@ def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tupl
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
             creationflags=exe.child_console_flags(),
-            check=False,
         )
-        return completed.returncode, completed.stdout, completed.stderr
-    except subprocess.TimeoutExpired as error:
-        return 1, "", f"restart-root timed out after {timeout_s}s: {error}"
     except OSError as error:
         return 1, "", f"failed to execute restart-root: {error}"
+
+    interrupted: List[int] = []
+    previous_handlers: Dict[int, Any] = {}
+
+    def _forward_signal(signum: int, _frame: Any) -> None:
+        if interrupted:
+            return
+        interrupted.append(signum)
+        raise _WatchdogInterrupted(signum)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous_handlers[sig] = signal.signal(sig, _forward_signal)
+        except (OSError, ValueError):
+            pass
+
+    try:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+            return 1, "", f"restart-root timed out after {timeout_s}s"
+        except _WatchdogInterrupted as exc:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+            try:
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                child.communicate()
+            raise SystemExit(128 + exc.signum)
+        return child.returncode, stdout, stderr
+    finally:
+        if child.poll() is None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                child.wait()
+        for sig, handler in previous_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
 
 
 def _backoff_seconds(cooldown: int, max_backoff: int, count: int) -> int:

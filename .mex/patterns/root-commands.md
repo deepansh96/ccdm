@@ -39,7 +39,7 @@ edges:
     condition: when the request is to register or deregister a project
   - target: patterns/debug-discord-session.md
     condition: when a command here fails or a session does not answer
-last_updated: 2026-11-30
+last_updated: 2026-12-03
 ---
 
 # Root Commands
@@ -124,7 +124,7 @@ When the login is missing or stale, the two live sections print "Could not fetch
 Triggers: `restart yourself`, `restart root`, `restart self`. Do this only when the user explicitly asks to restart root.
 
 1. Send the user your message that you are restarting first. The command exits before the restart is done, and the restart stops you, so you cannot report afterwards.
-2. Run `scripts/ccdm restart-root` for root Claude. For root Codex, run `scripts/ccdm restart-root --provider codex`, and add the root channel id as the last argument when the registry lists more than one root channel. A channel id without `--provider codex` is a usage error (exit 2).
+2. Run `scripts/ccdm restart-root` for root Claude, `scripts/ccdm restart-root --provider codex` for root Codex, or `scripts/ccdm restart-root --provider gemini` for root Gemini. Add `--account <alias>` to override the configured `root_<provider>_account`, and add the root channel id as the last argument for Codex or Gemini when the registry lists more than one root channel. A channel id for root Claude is a usage error (exit 2).
 3. Run it as a normal foreground command and do nothing else. It detaches itself: it hands the restart to a detached copy, prints that copy's log path (`~/.local/state/ccdm/logs/restart-root-root_agent.log`) and exits 0. The copy then stops you and starts a fresh root in the `root_agent` session.
 
 Never put the command in the background yourself, and never wrap it in another launcher.
@@ -133,8 +133,8 @@ The command checks the Router before it hands off. If the Router does not answer
 
 If the new root does not come up, the user can read that log and watch the session from a terminal with `scripts/ccdm attach root`.
 
-- macOS: from a terminal, `./restart-root-agent.sh` and `./restart-root-codex-agent.sh [<channel_id>]` run the same command.
-- Windows: root Codex is not supported yet, so `--provider codex` is refused.
+- macOS: from a terminal, `./restart-root-agent.sh`, `./restart-root-codex-agent.sh [<channel_id>]`, and `./restart-root-gemini-agent.sh [<channel_id>]` run the same command.
+- Windows: root Claude and root Gemini work; root Codex is not supported yet, so `--provider codex` is refused.
 
 ### Agent Message Grants and Accepts
 Triggers: `agent messages`, `allow agent messages`, `accept agent messages`, `revoke agent messages`, `agent message grants`, `agent message accepts`.

@@ -181,12 +181,21 @@ def resolve_codex_home(registry: dict[str, Any], project: str, thread_account: s
     return validate_home(selected_home, selected_label)
 
 
-def resolve_root_codex_home(registry: dict[str, Any]) -> str:
+def resolve_root_codex_home(registry: dict[str, Any], account: str | None = None) -> str:
     root_override = environment_selector("ROOT_CODEX_HOME", "ROOT_CODEX_HOME")
     if root_override is not None:
         return validate_home(root_override, "ROOT_CODEX_HOME")
 
     accounts = codex_accounts(registry)
+    if account is not None:
+        if not isinstance(account, str) or not account.strip():
+            raise ResolverError("root account must be a non-empty alias")
+        return resolve_account_home(accounts, account, "root account")
+
+    root_account = selector_value(registry, "root_codex_account", "root_codex_account")
+    if root_account is not None:
+        return resolve_account_home(accounts, root_account, "root_codex_account")
+
     global_home = selector_value(registry, "codex_home", "top-level codex_home")
     global_account = selector_value(registry, "default_codex_account", "default_codex_account")
     if global_account is not None and global_home is not None:
@@ -204,11 +213,11 @@ def resolve_root_codex_home(registry: dict[str, Any]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    thread_account = None
-    if len(argv) == 5 and argv[3] == "--account" and argv[2] != "--root":
-        thread_account = argv[4]
+    account = None
+    if len(argv) == 5 and argv[3] == "--account":
+        account = argv[4]
     elif len(argv) != 3:
-        print(f"Usage: {argv[0]} <registry.json> <project> [--account <alias>]|--root", file=sys.stderr)
+        print(f"Usage: {argv[0]} <registry.json> <project>|--root [--account <alias>]", file=sys.stderr)
         return 2
 
     try:
@@ -217,9 +226,9 @@ def main(argv: list[str]) -> int:
         if not isinstance(registry, dict):
             raise ResolverError("registry.json must contain a JSON object")
         if argv[2] == "--root":
-            resolved_home = resolve_root_codex_home(registry)
+            resolved_home = resolve_root_codex_home(registry, account)
         else:
-            resolved_home = resolve_codex_home(registry, argv[2], thread_account)
+            resolved_home = resolve_codex_home(registry, argv[2], account)
     except ResolverError as error:
         print(f"Codex Home validation failed: {error}", file=sys.stderr)
         return 1

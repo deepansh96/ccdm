@@ -36,7 +36,7 @@ import time
 from ccdmlib.cli import start_thread_session
 from ccdmlib.platform import session_host
 
-from . import capacity, lifecycle, ports, registry, store, turns
+from . import capacity, history, lifecycle, ports, registry, store, turns
 from .clock import now
 from .link import LinkError
 from .paths import router_state_dir, write_private
@@ -331,6 +331,15 @@ def on_session_live(context, event: dict) -> None:
     except OSError as error:
         return fail(context, thread_id, boot, f"the bootstrap could not be written: {error.strerror or error}")
     store.finish_boot(context.db, thread_id, "live")
+    try:
+        history.finalize_source_cleanup(
+            context.state_dir,
+            thread_id,
+            active_home=row["provider_home"],
+            active_session_id=row["provider_conversation_id"],
+        )
+    except OSError as error:
+        _log(f"could not remove migrated Claude source transcript for {thread_id}: {error}")
     turns.baseline(context, thread_id)
     boot.live = True
     if boot.launched:

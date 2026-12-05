@@ -234,6 +234,8 @@ test("installer renders a secret-free LaunchAgent for the supervised worker and 
 </dict>
 <key>ThrottleInterval</key>
 <integer>30</integer>
+<key>AbandonProcessGroup</key>
+<true/>
 <key>Umask</key>
 <integer>63</integer>
 <key>EnvironmentVariables</key>
@@ -302,6 +304,19 @@ test("a failing preflight refuses installation before launchctl and touches noth
     assert.equal(fs.existsSync(path.dirname(plistPath(workspace))), false, scenario.name);
     assert.equal(fs.existsSync(supervisorStateDir(workspace)), false, scenario.name);
   }
+
+  // A template missing AbandonProcessGroup is refused before launchctl.
+  const noAbandonWorkspace = createRouterWorkspace();
+  await routerWithWebhooks(noAbandonWorkspace, ["demo", "beta"]);
+  const templateFile = path.join(noAbandonWorkspace.repoDir, "scripts", "com.ccdm.thread-supervisor.plist.in");
+  const withoutKey = fs.readFileSync(templateFile, "utf8")
+    .replace("<key>AbandonProcessGroup</key>\n<true/>\n", "");
+  fs.writeFileSync(templateFile, withoutKey);
+  const noAbandon = await install(noAbandonWorkspace);
+  assert.equal(noAbandon.exitCode, 1, noAbandon.stderr || noAbandon.stdout);
+  assert.match(noAbandon.stderr, /AbandonProcessGroup/);
+  assert.deepEqual(readState(noAbandonWorkspace.stateDir).fixtures.launchctl.invocations, []);
+  assert.equal(fs.existsSync(plistPath(noAbandonWorkspace)), false);
 });
 
 test("an unusable store fails the preflight and leaves the working installation intact", async () => {
