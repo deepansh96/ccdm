@@ -94,7 +94,7 @@ const rect = (page, sel) => page.evaluate(s => {
 function staticChecks() {
   const code = SRC.replace(/const CSS = `[\s\S]*?`;/, "");
   const css = (SRC.match(/const CSS = `([\s\S]*?)`;/) || [])[1] || "";
-  check("metadata: @name AgentsPanel @version 1.5.1", /@name AgentsPanel\b/.test(SRC) && /@version 1\.5\.1\b/.test(SRC));
+  check("metadata: @name AgentsPanel @version 1.5.2", /@name AgentsPanel\b/.test(SRC) && /@version 1\.5\.2\b/.test(SRC));
   check("source: no innerHTML / outerHTML / insertAdjacentHTML / document.write", !/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(code));
   check("source: no network APIs", !/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|BdApi\.Net|https?:\/\/(?!www\.w3\.org)/.test(code));
   check("source: only fs and path via require()", [...code.matchAll(/\brequire\(["']([^"']+)["']\)/g)].map(m => m[1]).sort().join(",") === "fs,path");
@@ -115,7 +115,10 @@ function staticChecks() {
       const sel = buf.trim(); buf = "";
       if (sel.startsWith("@media") || sel.startsWith("@keyframes")) continue;
       for (const s of sel.split(",")) {
-        if (!/^(html\[data-cv-nosidebar\] )?\.ap-(root|strip|nav-card|toasts|cmdbar|builder|cb-menu|cb-editor|where)\b/.test(s.trim())) bad.push(s.trim());
+        const trimmed = s.trim();
+        const isApScoped = /^(html\[data-cv-nosidebar\] )?\.ap-(root|strip|nav-card|toasts|cmdbar|builder|cb-menu|cb-editor|where)\b/.test(trimmed);
+        const isStripHeader = /^(?:section|div)\[class\*="(?:title|upperContainer|children)_"\]:has\((?:> )?\.ap-strip\)$/.test(trimmed);
+        if (!isApScoped && !isStripHeader) bad.push(trimmed);
       }
       let d = 1;
       while (d && i < clean.length) { const c = clean[i++]; if (c === "{") d++; else if (c === "}") d--; }
@@ -496,17 +499,17 @@ async function stripAndCompactRules(browser) {
     return {
       kind: s.getAttribute("data-kind"),
       status: s.getAttribute("data-status"),
-      word: s.querySelector(".ap-strip-word") ? s.querySelector(".ap-strip-word").textContent : null,
+      hasStatusEl: !!s.querySelector(".ap-strip-st, .ap-strip-dot, .ap-strip-word"),
       model: s.querySelector(".ap-strip-model") ? s.querySelector(".ap-strip-model").textContent : null,
       ctxClass: ctx ? ctx.className : null,
       ctxPct: ctx ? ctx.querySelector(".ap-ctx-pct").textContent : null,
     };
   });
 
-  // 204: working 12 min, 52% ok
+  // 204: working, full model label (no status text/dot), green 52%
   let s = await stripInfo();
-  check("strip (working): 'Working 12 min', full model label, green 52%",
-    s && s.word === "Working 12 min" && s.model === "claude · opus-4-5 · high · work-max" && s.ctxClass.includes("ap-ctx-ok") && s.ctxPct === "52%", JSON.stringify(s));
+  check("strip (working): no status/dot, full model label, green 52%",
+    s && !s.hasStatusEl && s.status === "working" && s.model === "claude · opus-4-5 · high · work-max" && s.ctxClass.includes("ap-ctx-ok") && s.ctxPct === "52%", JSON.stringify(s));
 
   // Item 11: clicking context bar while WORKING inserts "queue compact using tmux send keys" without sending!
   await page.locator(".ap-strip .ap-ctx").click();
@@ -521,58 +524,58 @@ async function stripAndCompactRules(browser) {
     comp.inserts.length === 1 && comp.inserts[0].box === "main-box" && comp.inserts[0].text === "queue compact using tmux send keys" &&
     comp.sends === 0 && comp.paneText === "", JSON.stringify(comp));
 
-  // 201: your-turn (live) -> "Your turn 2h 10m", amber 74%, compact click inserts "/compact"!
+  // 201: your-turn (live) -> no status/dot, amber 74%, compact click inserts "/compact"!
   await page.evaluate(() => { document.getElementById("main-box").textContent = ""; window.__selectChannel("201"); });
   s = await stripInfo();
-  check("strip (your-turn live): 'Your turn 2h 10m', amber 74%",
-    s && s.word === "Your turn 2h 10m" && s.ctxClass.includes("ap-ctx-amber") && s.ctxPct === "74%", JSON.stringify(s));
+  check("strip (your-turn live): no status/dot, full model label, amber 74%",
+    s && !s.hasStatusEl && s.status === "your-turn" && s.model && s.ctxClass.includes("ap-ctx-amber") && s.ctxPct === "74%", JSON.stringify(s));
   await page.locator(".ap-strip .ap-ctx").click();
   await page.waitForTimeout(80);
   comp = await page.evaluate(() => ({last: window.__inserts[window.__inserts.length - 1], sends: window.__sends}));
   check("compact click while not working inserts '/compact' without sending",
     comp.last && comp.last.text === "/compact" && comp.sends === 0, JSON.stringify(comp));
 
-  // 202: your-turn (stopped) -> "Your turn 45 min · agent not running, wakes when you reply", red 88%
+  // 202: your-turn (stopped) -> no status/dot, red 88%
   await page.evaluate(() => window.__selectChannel("202"));
   s = await stripInfo();
-  check("strip (your-turn stopped): plain-English 'agent not running, wakes when you reply', red 88%",
-    s && s.word === "Your turn 45 min · agent not running, wakes when you reply" && s.ctxClass.includes("ap-ctx-red") && s.ctxPct === "88%", JSON.stringify(s));
+  check("strip (your-turn stopped): no status/dot, full model label, red 88%",
+    s && !s.hasStatusEl && s.status === "your-turn" && s.model && s.ctxClass.includes("ap-ctx-red") && s.ctxPct === "88%", JSON.stringify(s));
 
-  // 208: stuck -> "Stuck 7 h"
+  // 208: stuck -> data-status="stuck", no status/dot
   await page.evaluate(() => window.__selectChannel("208"));
   s = await stripInfo();
-  check("strip (stuck): 'Stuck 7 h'", s && s.word === "Stuck 7 h", JSON.stringify(s));
+  check("strip (stuck): data-status='stuck', no status/dot", s && !s.hasStatusEl && s.status === "stuck", JSON.stringify(s));
 
-  // 209: unanswered (stopped) -> "Your message not picked up yet"
+  // 209: unanswered (stopped) -> data-status="unanswered", no status/dot
   await page.evaluate(() => window.__selectChannel("209"));
   s = await stripInfo();
-  check("strip (unanswered stopped): 'Your message not picked up yet'", s && s.word === "Your message not picked up yet", JSON.stringify(s));
+  check("strip (unanswered stopped): data-status='unanswered', no status/dot", s && !s.hasStatusEl && s.status === "unanswered", JSON.stringify(s));
 
-  // 207: unanswered (queued) -> "Queued #2", no context bar
+  // 207: unanswered (queued) -> no context bar, no status/dot
   await page.evaluate(() => window.__selectChannel("207"));
   s = await stripInfo();
-  check("strip (unanswered queued): 'Queued #2', no context bar", s && s.word === "Queued #2" && s.ctxClass === null, JSON.stringify(s));
+  check("strip (unanswered queued): no context bar, no status/dot", s && !s.hasStatusEl && s.status === "unanswered" && s.ctxClass === null, JSON.stringify(s));
 
-  // 206: failed -> "Failed", red 91%
+  // 206: failed -> data-status="failed", red 91%
   await page.evaluate(() => window.__selectChannel("206"));
   s = await stripInfo();
-  check("strip (failed): 'Failed', red 91%", s && s.word === "Failed" && s.ctxClass.includes("ap-ctx-red"), JSON.stringify(s));
+  check("strip (failed): data-status='failed', red 91%", s && !s.hasStatusEl && s.status === "failed" && s.ctxClass.includes("ap-ctx-red"), JSON.stringify(s));
 
-  // 210: paused -> "Paused"
+  // 210: paused -> data-status="paused", no status/dot
   await page.evaluate(() => window.__selectChannel("210"));
   s = await stripInfo();
-  check("strip (paused): 'Paused'", s && s.word === "Paused", JSON.stringify(s));
+  check("strip (paused): data-status='paused', no status/dot", s && !s.hasStatusEl && s.status === "paused", JSON.stringify(s));
 
-  // 212: idle -> "No messages yet"
+  // 212: idle -> data-status="idle", no status/dot
   await page.evaluate(() => window.__selectChannel("212"));
   s = await stripInfo();
-  check("strip (idle): 'No messages yet'", s && s.word === "No messages yet", JSON.stringify(s));
+  check("strip (idle): data-status='idle', no status/dot", s && !s.hasStatusEl && s.status === "idle", JSON.stringify(s));
 
   // Item 10: project channel 301 (with context_pct=61) -> strip shows ONLY context %, no status/model, clicks /compact
   await page.evaluate(() => { document.getElementById("main-box").textContent = ""; window.__selectChannel("301"); });
   s = await stripInfo();
   check("strip (project channel with context.json): shows ONLY context % (61%), no status or model",
-    s && s.kind === "channel" && s.word === null && s.model === null && s.ctxPct === "61%", JSON.stringify(s));
+    s && s.kind === "channel" && !s.hasStatusEl && s.model === null && s.ctxPct === "61%", JSON.stringify(s));
   await page.locator(".ap-strip .ap-ctx").click();
   await page.waitForTimeout(80);
   const chanInsert = await page.evaluate(() => window.__inserts[window.__inserts.length - 1]);
@@ -1184,13 +1187,15 @@ async function reviewFindingsW2b(browser) {
       d206: getComputedStyle(document.querySelector('[data-list-item-id="channels___206"] [class*="name_"]'), "::before").backgroundColor,
       d208: getComputedStyle(document.querySelector('[data-list-item-id="channels___208"] [class*="name_"]'), "::before").backgroundColor,
       d1001: getComputedStyle(document.querySelector('[data-list-item-id="channels___1001"] [class*="name_"]'), "::before").backgroundColor,
-      stripWord: document.querySelector(".ap-strip-word") ? document.querySelector(".ap-strip-word").textContent : null,
+      stripHasStatus: !!document.querySelector(".ap-strip-st, .ap-strip-dot, .ap-strip-word"),
+      stripModelTip: document.querySelector(".ap-strip-model") ? document.querySelector(".ap-strip-model").title : null,
     }));
     check("W2b F1: old (>3d) failed 206 & operator-stopped 208 do not trigger badge (badge hidden, orb is blue for working 205)",
       !orbInfo.badge && orbInfo.ring.includes("ap-orb-blue"), JSON.stringify(orbInfo));
     check("W2b F1: old failed 206, operator-stopped 208, and parent 1001 do NOT get red problem dots",
       orbInfo.d206 === "rgba(0, 0, 0, 0)" && orbInfo.d208 === "rgba(0, 0, 0, 0)" && orbInfo.d1001 === "rgba(0, 0, 0, 0)", JSON.stringify(orbInfo));
-    check("W2b F1: operator-stopped 208 strip shows calm 'Stopped by you'", orbInfo.stripWord === "Stopped by you", JSON.stringify(orbInfo));
+    check("W2b F1: operator-stopped 208 strip omits status/dot and keeps stop reason in model tooltip",
+      !orbInfo.stripHasStatus && orbInfo.stripModelTip && orbInfo.stripModelTip.includes("Stopped by you"), JSON.stringify(orbInfo));
 
     // Expand panel -> Problems = 0, Older = 2 (both 206 and 208)
     await page.locator('[data-act="collapse"]').click();
@@ -1211,24 +1216,24 @@ async function reviewFindingsW2b(browser) {
       (await page.locator(".ap-toast").count()) === 0 &&
       (await page.evaluate(() => document.querySelector('.ap-section[data-fold="problems"] .ap-count').textContent === "0")));
 
-    // Finding 11: working under 1 min stays 'Working under 1 min' with 0 strip rebuilds across 15 s & 30 s, and clicking strip text doesn't reach Discord header
+    // Finding 11: working strip has 0 DOM rebuilds across 15 s & 30 s ticks, and clicking strip model text doesn't reach Discord header
     await page.evaluate(raw => { window.__setFile(raw, 3000); window.plugin.tick(); window.__selectChannel("205"); }, JSON.stringify(f1));
     const w0 = await page.evaluate(() => ({
-      word: document.querySelector(".ap-strip-word").textContent,
+      model: document.querySelector(".ap-strip-model").textContent,
       writes: window.plugin.stripWrites,
     }));
     await page.evaluate(ts => { window.__setNow(ts); window.plugin.tick(); }, NOW + 15000);
     await page.evaluate(ts => { window.__setNow(ts); window.plugin.tick(); }, NOW + 30000);
     const w1 = await page.evaluate(() => ({
-      word: document.querySelector(".ap-strip-word").textContent,
+      model: document.querySelector(".ap-strip-model").textContent,
       writes: window.plugin.stripWrites,
     }));
-    check("W2b F11: first-minute strip shows 'Working under 1 min' with 0 DOM rebuilds across 30 s",
-      w0.word === "Working under 1 min" && w1.word === "Working under 1 min" && w1.writes === w0.writes, JSON.stringify({w0, w1}));
+    check("W2b F11: working strip keeps full model label with 0 DOM rebuilds across 30 s",
+      w0.model && w1.model === w0.model && w1.writes === w0.writes, JSON.stringify({w0, w1}));
 
-    await page.locator(".ap-strip-word").click();
+    await page.locator(".ap-strip-model").click();
     const hdrClicks = await page.evaluate(() => window.__headerClicks);
-    check("W2b F11: clicking strip status text does not reach Discord's header (0 header clicks)", hdrClicks === 0, hdrClicks);
+    check("W2b F11: clicking strip model text does not reach Discord's header (0 header clicks)", hdrClicks === 0, hdrClicks);
 
     check("no page errors (W2b F1/F11)", errors.length === 0, errors.join("; "));
     await context.close();
@@ -3056,7 +3061,7 @@ async function finalFixesW6(browser) {
     await context.close();
   }
 
-  // ---- Part 3: Narrow header crowding order with PinnedChannels (c1 model -> c2 icon -> c3 NN%; status dot always stays) ----
+  // ---- Part 3: Narrow header crowding order with PinnedChannels (c2 icon -> c3 NN%; model/effort/account always visible & wraps to row 2 cleanly) ----
   {
     const pinsState = {
       version: 2,
@@ -3068,39 +3073,99 @@ async function finalFixesW6(browser) {
       groups: [],
     };
     const {context, page, errors} = await open(browser, {
-      viewport: {width: 1020, height: 760},
+      viewport: {width: 1180, height: 760},
       withPins: true,
       bootPinsFirst: true,
       selected: "201",
       store: {PinnedChannels: {state: pinsState}, AgentsPanel: {state: {collapsed: true}}},
-      wait: 300,
+      wait: 700,
     });
     const crowd = await page.evaluate(() => {
       const s = document.querySelector(".ap-strip");
-      const dot = s.querySelector(".ap-strip-dot");
       const mod = s.querySelector(".ap-strip-model");
       const wbTxt = s.querySelector(".ap-wb-txt");
       const wbIco = s.querySelector(".ap-wb-ico");
-      const st = s.querySelector(".ap-strip-st");
-      const pc = document.querySelector(".pc-root");
-      const r = n => { const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height)}; };
+      const pcRow = document.querySelector(".pc-row.pc-on");
+      const hdr = document.querySelector('section[class*="title_"]');
+      const ch = document.querySelector('div[class*="children_"]');
+      const r = n => { if (!n) return null; const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height), bottom: Math.round(b.bottom)}; };
       return {
         cls: s.className,
-        dotRect: r(dot),
+        role: s.getAttribute("role"),
+        hasStatusEl: !!s.querySelector(".ap-strip-st, .ap-strip-dot, .ap-strip-word"),
         modDisplay: getComputedStyle(mod).display,
-        stTip: st.title,
+        modWhiteSpace: getComputedStyle(mod).whiteSpace,
+        modText: mod.textContent,
+        modRect: r(mod),
         wbTxtDisplay: getComputedStyle(wbTxt).display,
         wbIcoRect: r(wbIco),
         stripRect: r(s),
-        pinsRect: r(pc),
+        pinsRect: r(pcRow),
+        hdrRect: r(hdr),
+        childrenRect: r(ch),
       };
     });
-    check("W6 header crowding (1020 px + pins): model moves into tooltip (c1), Where was I compacts to icon (c2), status dot stays visible, zero pin overlap",
-      crowd.cls.includes("ap-strip-c1") && crowd.modDisplay === "none" && crowd.stTip.includes("claude") &&
-      crowd.cls.includes("ap-strip-c2") && crowd.wbTxtDisplay === "none" && crowd.wbIcoRect.width > 0 &&
-      crowd.dotRect.width >= 6 && !overlap(crowd.stripRect, crowd.pinsRect),
+    check("W6 header crowding (1180 px + pins): title stays 1 row, header <= 120px, model stays visible, real .pc-row.pc-on visible with zero overlap",
+      !crowd.hasStatusEl && crowd.role === "group" && crowd.modDisplay !== "none" && crowd.modWhiteSpace === "normal" &&
+      crowd.modText.includes("claude") && crowd.modRect.width >= 80 && crowd.modRect.height > 0 &&
+      crowd.wbIcoRect.width > 0 && crowd.childrenRect && crowd.childrenRect.height <= 40 &&
+      crowd.hdrRect && crowd.hdrRect.height <= 120 &&
+      crowd.pinsRect && crowd.pinsRect.width > 0 && !overlap(crowd.stripRect, crowd.pinsRect),
       JSON.stringify(crowd));
+
+    // Where was I card clears grown header completely (no header overlap)
+    await page.locator(".ap-strip .ap-where-btn").click();
+    await page.waitForTimeout(120);
+    const whereClear = await page.evaluate(() => {
+      const hdr = document.querySelector('section[class*="title_"]').getBoundingClientRect();
+      const w = document.querySelector(".ap-where").getBoundingClientRect();
+      return {hdrBottom: Math.round(hdr.bottom), whereTop: Math.round(w.top)};
+    });
+    check("W6 grown header: Where was I card sits cleanly below header bottom",
+      whereClear.whereTop >= whereClear.hdrBottom, JSON.stringify(whereClear));
     check("no page errors (W6 narrow header crowding)", errors.length === 0, errors.join("; "));
+    await context.close();
+  }
+
+  // ---- Part 4: Narrow docked mode (1180 px attached) wraps cleanly to row 2 (no 500px blowup) and recovers on detach ----
+  {
+    const {context, page, errors} = await open(browser, {
+      viewport: {width: 1180, height: 760},
+      selected: "204",
+      store: {AgentsPanel: {state: {collapsed: false, mode: "attached"}}},
+      wait: 300,
+    });
+    const docked = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const mod = s.querySelector(".ap-strip-model");
+      const hdr = document.querySelector('section[class*="title_"]');
+      const tb = document.querySelector('[class*="toolbar_"]');
+      const r = n => { const b = n.getBoundingClientRect(); return {x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height)}; };
+      return {cls: s.className, maxW: parseInt(s.style.maxWidth, 10) || 0, hdrRect: r(hdr), stripRect: r(s), modRect: r(mod), tbRect: r(tb)};
+    });
+    check("W6 narrow docked (1180 px): wraps to row 2 cleanly (header <= 120px, readable model width, zero toolbar overlap)",
+      docked.cls.includes("ap-strip-wrapped") && docked.hdrRect.height <= 120 &&
+      docked.modRect.width >= 100 && !overlap(docked.stripRect, docked.tbRect),
+      JSON.stringify(docked));
+
+    // Detach to float -> fitStrip() runs immediately and widens maxWidth (no stale narrow cap)
+    await page.locator('[data-act="mode"]').click();
+    await page.waitForTimeout(200);
+    const detached = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const hdr = document.querySelector('section[class*="title_"]');
+      return {cls: s.className, maxW: parseInt(s.style.maxWidth, 10) || 0, hdrH: Math.round(hdr.getBoundingClientRect().height)};
+    });
+    await page.setViewportSize({width: 1320, height: 760});
+    await page.waitForTimeout(200);
+    const wide = await page.evaluate(() => {
+      const s = document.querySelector(".ap-strip");
+      const hdr = document.querySelector('section[class*="title_"]');
+      return {cls: s.className, hdrH: Math.round(hdr.getBoundingClientRect().height)};
+    });
+    check("W6 dock detach & widen: fitStrip updates immediately on detach and unwraps cleanly at 1320 px",
+      detached.maxW > docked.maxW + 200 && !wide.cls.includes("ap-strip-wrapped") && wide.hdrH <= 60, JSON.stringify({dockedMaxW: docked.maxW, detached, wide}));
+    check("no page errors (W6 narrow docked & detach)", errors.length === 0, errors.join("; "));
     await context.close();
   }
 }
