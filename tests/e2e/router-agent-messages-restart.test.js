@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -24,6 +25,9 @@ import {
 } from "./support/router.js";
 import { readState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -387,8 +391,8 @@ test("an overdue request expires at Router start with ⚠️ and an expired noti
     () => `four request records: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`,
   );
   const allMsgs = readState(workspace.stateDir).fixtures.discord.messages;
-  const shortMsgs = allMsgs.filter((m) => m.content.includes(shortId));
-  const longMsgs = allMsgs.filter((m) => m.content.includes(longId));
+  const shortMsgs = allMsgs.filter((m) => extractMessageText(m).includes(shortId));
+  const longMsgs = allMsgs.filter((m) => extractMessageText(m).includes(longId));
   assert.equal(shortMsgs.length, 2);
   assert.equal(longMsgs.length, 2);
   const shortSenderMsg = shortMsgs.find((m) => m.channelId === "demo-channel");

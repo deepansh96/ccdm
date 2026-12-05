@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import { injectDiscordMessage } from "./support/bridge.js";
@@ -25,6 +26,9 @@ import {
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -91,8 +95,8 @@ test("with Discord clock ahead or behind machines' clock, peer requests expire o
     // Both A's sender-side record and B's receiver-side record get ⚠️.
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
-      const bReq = (discord.messages ?? []).find((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
+      const bReq = (discord.messages ?? []).find((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId));
       return aReq && bReq
         && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️")
         && reactionsByTokenOn(discord, "beta-win-channel", bReq.id, WIN_TOKEN).includes("⚠️");
@@ -183,7 +187,7 @@ test("with Discord clock ahead or behind machines' clock, peer requests expire o
 
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const bReq = (discord.messages ?? []).find((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
+      const bReq = (discord.messages ?? []).find((m) => m.channelId === "beta-win-channel" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(requestId));
       return bReq && reactionsByTokenOn(discord, "beta-win-channel", bReq.id, WIN_TOKEN).includes("⚠️");
     }, () => `B marked ⚠️ on expiry (behind)`);
   }
@@ -315,7 +319,7 @@ test("reply stamped exactly at expiry counts and delivers on A; reply stamped 1m
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
     const bReq = msgs.find((m) => m.id === lateOnB.post.message_id);
-    const bRep = msgs.find((m) => m.channelId === "beta-win-channel" && m.webhookId && m.content.includes(lateId));
+    const bRep = msgs.find((m) => m.channelId === "beta-win-channel" && m.webhookId && extractMessageText(m).includes(lateId));
     const peerLate = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(lateId));
     if (
       bReq && bRep && peerLate
@@ -363,11 +367,11 @@ test("reply stamped exactly at expiry counts and delivers on A; reply stamped 1m
   );
   const finalDiscord = readState(workspaceA.stateDir).fixtures.discord;
   assert.equal(
-    (finalDiscord.messages ?? []).some((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(lateId)),
+    (finalDiscord.messages ?? []).some((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(lateId)),
     false,
   );
   assert.deepEqual(reactionsByTokenOn(finalDiscord, PEER_CHANNEL_ID, bLateState.peerLate.id, MAC_TOKEN), []);
-  const aExactPost = (finalDiscord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(exactId));
+  const aExactPost = (finalDiscord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(exactId));
   assert.ok(aExactPost);
   assert.ok(reactionsByTokenOn(finalDiscord, "alpha-channel", aExactPost.id, MAC_TOKEN).includes("✅"));
 });
@@ -443,7 +447,7 @@ test("B ignores an already-expired request by Discord's clock with no mark even 
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   assert.deepEqual(reactionsByTokenOn(discord, PEER_CHANNEL_ID, "peer-expired-discord-clock", WIN_TOKEN), []);
   assert.equal(
-    (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && m.content.includes(expiredReqId)),
+    (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(expiredReqId)),
     false,
   );
 });
@@ -583,10 +587,10 @@ test("pre-expiry read on A finds a missed timely reply (single-part and multi-pa
   const settled = await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
-    const aReq1 = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(req1Id));
-    const aReq2 = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(req2Id));
-    const aRep1 = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(req1Id));
-    const aRep2 = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && m.content.includes(req2Id));
+    const aReq1 = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(req1Id));
+    const aReq2 = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(req2Id));
+    const aRep1 = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(req1Id));
+    const aRep2 = msgs.find((m) => m.channelId === "alpha-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(req2Id));
     if (
       aReq1 && aReq2 && aRep1 && aRep2
       && reactionsByTokenOn(discord, "alpha-channel", aReq1.id, MAC_TOKEN).includes("✅")
@@ -692,8 +696,8 @@ test("pre-expiry read on A finds a missed peer refusal mark (ignoring non-peer m
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const a1 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(markedId));
-    const a2 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(unansweredId));
+    const a1 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(markedId));
+    const a2 = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(unansweredId));
     return a1 && a2
       && reactionsByTokenOn(discord, "alpha-channel", a1.id, MAC_TOKEN).includes("⚠️")
       && reactionsByTokenOn(discord, "alpha-channel", a2.id, MAC_TOKEN).includes("⚠️");
@@ -756,7 +760,7 @@ test("an incomplete multi-part request whose last part never arrives is never de
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
     return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
   }, () => `A sender-side record marked ⚠️`);
 
@@ -784,7 +788,7 @@ test("an incomplete multi-part request whose last part never arrives is never de
   const discord = readState(workspaceA.stateDir).fixtures.discord;
   assert.deepEqual(reactionsByTokenOn(discord, PEER_CHANNEL_ID, part1Msg.id, WIN_TOKEN), []);
   assert.equal(
-    (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && m.content.includes(requestId)),
+    (discord.messages ?? []).some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(requestId)),
     false,
   );
 });
@@ -930,8 +934,8 @@ test("a local request on one machine with peer settings and skewed Discord clock
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
-    const aReq = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
-    const gReq = msgs.find((m) => m.channelId === "gamma-channel" && m.authorId === MAC_BOT_ID && m.content.includes(requestId));
+    const aReq = msgs.find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
+    const gReq = msgs.find((m) => m.channelId === "gamma-channel" && m.authorId === MAC_BOT_ID && extractMessageText(m).includes(requestId));
     return aReq && gReq
       && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️")
       && reactionsByTokenOn(discord, "gamma-channel", gReq.id, MAC_TOKEN).includes("⚠️");
@@ -1044,7 +1048,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
 
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
       const peerReply = (discord.messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
       return aReq && peerReply
         && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("✅")
@@ -1059,7 +1063,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
       0,
     );
     const discordAfter = readState(workspaceA.stateDir).fixtures.discord;
-    const aReqAfter = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    const aReqAfter = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
     assert.deepEqual(reactionsByTokenOn(discordAfter, "alpha-channel", aReqAfter.id, MAC_TOKEN), ["✅"]);
 
     await cleanup();
@@ -1312,7 +1316,7 @@ test("a failed Peer Channel read before expiry keeps the request open and retrie
     assert.equal(expNotice.outcome, "expired");
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
       return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
     }, () => `A sender record marked ⚠️ after read succeeds`);
   }
@@ -1421,7 +1425,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
 
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
       return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
     }, () => `A sender record marked ⚠️ on channel 404`);
 
@@ -1476,7 +1480,7 @@ test("pre-expiry Peer Channel 404 (deleted channel or deleted part 1) expires on
       1,
     );
     const discordAfter = readState(workspaceA.stateDir).fixtures.discord;
-    const aReqAfter = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    const aReqAfter = (discordAfter.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
     assert.deepEqual(reactionsByTokenOn(discordAfter, "alpha-channel", aReqAfter.id, MAC_TOKEN), ["⚠️"]);
 
     await cleanup();
@@ -1660,7 +1664,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
 
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
       return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
     }, () => `A sender record marked ⚠️ after 403 retry window elapsed`);
 
@@ -1779,7 +1783,7 @@ test("pre-expiry 403 retries inside the retry window (delivering a timely reply 
 
     await waitFor(() => {
       const discord = readState(workspaceA.stateDir).fixtures.discord;
-      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+      const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
       const peerReply = (discord.messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.includes(requestId));
       return aReq && peerReply
         && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("✅")
@@ -1894,7 +1898,7 @@ test("restarting Router A during the pre-expiry retry window does not restart th
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
     return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
   }, () => `A sender record marked ⚠️ after restart window elapsed`);
 
@@ -2028,7 +2032,7 @@ test("pre-expiry Peer Channel read hitting the 10-page cap with a full last page
 
   await waitFor(() => {
     const discord = readState(workspaceA.stateDir).fixtures.discord;
-    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(requestId));
+    const aReq = (discord.messages ?? []).find((m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(requestId));
     return aReq && reactionsByTokenOn(discord, "alpha-channel", aReq.id, MAC_TOKEN).includes("⚠️");
   }, () => `A sender record marked ⚠️ after capped retry window elapsed`);
 

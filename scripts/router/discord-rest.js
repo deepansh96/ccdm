@@ -36,17 +36,31 @@ function rateLimitSettings(env = process.env) {
 }
 
 // Discord limits per route, split by its major parameter (channel, guild, or
-// webhook id and token): the ids after these collections share the limit.
+// webhook/application id): the ids after these collections share the limit, and
+// interaction/webhook tokens are normalized out so per-interaction tokens never
+// accumulate in `bucketHashes` or `bucketResets`.
 const MINOR = new Set(["messages", "reactions", "members", "roles", "permissions", "invites", "users"]);
 function routeKey(method, route) {
+  if (/^\/interactions\/[^/]+\/[^/]+\/callback$/.test(route)) {
+    return `${method} /interactions/:id/:token/callback`;
+  }
   const parts = route.split("/");
+  if (parts[1] === "webhooks" && parts.length >= 4) {
+    const normalized = parts.map((part, index) => {
+      if (index === 3) return ":token";
+      if (MINOR.has(parts[index - 1])) return ":id";
+      return part;
+    });
+    return `${method} ${normalized.join("/")}`;
+  }
   return `${method} ${parts.map((part, index) => (MINOR.has(parts[index - 1]) ? ":id" : part)).join("/")}`;
 }
 
 function majorParameter(route) {
-  const match = /^\/(channels|guilds|webhooks)\/([^/]+)(?:\/([^/]+))?/.exec(route);
+  if (/^\/interactions\//.test(route)) return "";
+  const match = /^\/(channels|guilds|webhooks)\/([^/]+)/.exec(route);
   if (!match) return "";
-  return match[1] === "webhooks" ? `${match[2]}/${match[3] ?? ""}` : match[2];
+  return match[2];
 }
 
 // route key -> Discord's bucket hash; bucket id -> when it resets (ms epoch).
@@ -190,4 +204,4 @@ async function discordRequest(method, route, { token, body, query } = {}) {
   return run;
 }
 
-module.exports = { DEFAULT_RATE_LIMIT, DiscordError, currentDeadline, discordRequest, onDiscordResponse, rateLimitSettings, withDeadline };
+module.exports = { DEFAULT_RATE_LIMIT, DiscordError, currentDeadline, discordRequest, majorParameter, onDiscordResponse, rateLimitSettings, routeKey, withDeadline };

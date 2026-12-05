@@ -550,6 +550,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     handlePeerReaction(reaction, user) {
       return peerChannel.handleReaction(reaction, user);
     },
+    handleInteraction(interaction) {
+      return agentMessages.handleInteraction(interaction);
+    },
     catchUpPeerChannel(trigger) {
       return peerChannel.catchUp(trigger);
     },

@@ -172,6 +172,11 @@ async function serve() {
     }
   });
 
+  client.on("interactionCreate", interaction => {
+    server.handleInteraction(interaction)
+      .catch(error => log(`interaction_failed id=${interaction?.id ?? "-"} error=${error.message}`));
+  });
+
   // Thread lifecycle, for eligible threads only, is the supervisor's. A
   // repeated THREAD_CREATE (after a bot unarchive) is passed on as it comes.
   const threadEvent = async (event, thread, fields = () => ({})) => {

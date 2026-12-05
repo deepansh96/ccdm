@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -30,6 +31,9 @@ import {
   startThreadSupervisor,
   supervisorStatus,
 } from "./support/thread-supervisor.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -515,7 +519,7 @@ test("Claude receives an Agent Request notification, answers with send_agent_rep
 
   const state = readState(workspace.stateDir);
   const receiverPost = state.fixtures.discord.messages.find(
-    (msg) => msg.channelId === "demo-channel" && msg.content.startsWith(`-# ⇄ Agent Request from **beta-codex** · ${reqId}`),
+    (msg) => msg.channelId === "demo-channel" && extractMessageText(msg).startsWith(`-# ⇄ **Agent Request ← beta-codex** · ${reqId}`),
   );
   assert.ok(receiverPost, JSON.stringify(state.fixtures.discord.messages));
 
@@ -622,7 +626,7 @@ test("Claude receives Agent Reply and expiry notice notifications with their kin
     (n) => n.meta.agent_message === "reply" && n.meta.request_id === req1Event.request_id,
   );
   const replyPost = state.fixtures.discord.messages.find(
-    (msg) => msg.channelId === "demo-channel" && msg.content.startsWith(`-# ⇄ Agent Reply from **beta-codex** · ${req1Event.request_id}`),
+    (msg) => msg.channelId === "demo-channel" && extractMessageText(msg).startsWith(`-# ⇄ **Agent Reply ← beta-codex** · ${req1Event.request_id}`),
   );
   assert.ok(replyPost, JSON.stringify(state.fixtures.discord.messages));
   assert.equal(replyNotif.content, "Here is beta's answer");
@@ -636,7 +640,7 @@ test("Claude receives Agent Reply and expiry notice notifications with their kin
     (n) => n.meta.agent_message === "notice" && n.meta.request_id === req2Event.request_id,
   );
   const senderReq2Post = state.fixtures.discord.messages.find(
-    (msg) => msg.channelId === "demo-channel" && msg.content.startsWith(`-# ⇄ Agent Request to **beta-codex** · ${req2Event.request_id}`),
+    (msg) => msg.channelId === "demo-channel" && extractMessageText(msg).startsWith(`-# ⇄ **Agent Request → beta-codex** · ${req2Event.request_id}`),
   );
   assert.ok(senderReq2Post, JSON.stringify(state.fixtures.discord.messages));
   assert.match(noticeNotif.content, /expired/i);

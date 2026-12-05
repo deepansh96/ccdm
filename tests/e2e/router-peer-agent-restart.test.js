@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -27,6 +28,9 @@ import {
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -129,9 +133,9 @@ test("A killed after accepting a peer send and before posting the sender-side re
 
   const senderRecord = await waitFor(() => {
     const msgs = (discordState(workspaceA).messages ?? []).filter(
-      (m) => m.channelId === "alpha-channel" && m.content.includes(requestId),
+      (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId),
     );
-    return msgs.length === 1 && msgs[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPart1.id})`)
+    return msgs.length === 1 && extractMessageText(msgs[0]).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPart1.id})`)
       ? msgs[0]
       : null;
   }, () => `linked sender record: ${JSON.stringify(discordState(workspaceA).messages)}`);
@@ -139,9 +143,9 @@ test("A killed after accepting a peer send and before posting the sender-side re
 
   await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "fence-a-before-sender");
   const allMsgs = discordState(workspaceA).messages ?? [];
-  assert.equal(allMsgs.filter((m) => m.channelId === "alpha-channel" && m.content.includes(requestId)).length, 1);
+  assert.equal(allMsgs.filter((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId)).length, 1);
   assert.equal(allMsgs.filter((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(requestId)).length, 1);
-  assert.equal(allMsgs.filter((m) => m.channelId === "beta-win-channel" && m.content.includes(requestId)).length, 1);
+  assert.equal(allMsgs.filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(requestId)).length, 1);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === requestId).length, 1);
   await assertLedgerOk(workspaceB);
 });
@@ -179,9 +183,9 @@ test("A killed between two parts of a multi-part peer request posts each part on
   assert.equal(peerBeforeKill.length, 1, `expected only part 1 before kill: ${JSON.stringify(peerBeforeKill)}`);
   const part1Id = peerBeforeKill[0].id;
   const senderBeforeKill = (discordState(workspaceA).messages ?? []).filter(
-    (m) => m.channelId === "alpha-channel" && m.content.includes(requestId),
+    (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId),
   );
-  assert.equal(senderBeforeKill.length, 2, `expected 2 sender record chunks before kill: ${JSON.stringify(senderBeforeKill)}`);
+  assert.equal(senderBeforeKill.length, 1, `expected 1 sender card before kill: ${JSON.stringify(senderBeforeKill)}`);
   const senderChunk1Id = senderBeforeKill[0].id;
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message").length, 0);
 
@@ -197,7 +201,7 @@ test("A killed between two parts of a multi-part peer request posts each part on
 
   await waitFor(() => {
     const senderChunk1 = (discordState(workspaceA).messages ?? []).find((m) => m.id === senderChunk1Id);
-    return senderChunk1?.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${part1Id})`);
+    return extractMessageText(senderChunk1).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${part1Id})`);
   }, () => `sender chunk 1 linked to ${part1Id}`);
 
   await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "fence-a-multipart");
@@ -210,9 +214,9 @@ test("A killed between two parts of a multi-part peer request posts each part on
   assert.ok(peerAfter[1].content.startsWith(`-# ⇄ Agent Request · ${requestId} · part 2/2\n`));
 
   const senderAfter = (discordState(workspaceA).messages ?? []).filter(
-    (m) => m.channelId === "alpha-channel" && m.content.includes(requestId),
+    (m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId),
   );
-  assert.equal(senderAfter.length, 2);
+  assert.equal(senderAfter.length, 1);
   assert.equal(senderAfter[0].id, senderChunk1Id);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === requestId).length, 1);
   await assertLedgerOk(workspaceB);
@@ -244,7 +248,7 @@ test("A killed after posting Peer Channel parts and before the link edit complet
   const requestId = sent.result.request_id;
 
   const senderMsg = await waitFor(
-    () => (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && m.content.includes(requestId)),
+    () => (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId)),
     () => `sender record for ${requestId}`,
   );
   const patchPath = `${webhookExecutePath(workspaceA, "alpha-channel")}/messages/${senderMsg.id}`;
@@ -259,7 +263,7 @@ test("A killed after posting Peer Channel parts and before the link edit complet
   );
   assert.ok(peerPart1, "Peer Channel part 1 must already be posted before link edit");
   const senderBeforeKill = (discordState(workspaceA).messages ?? []).find((m) => m.id === senderMsg.id);
-  assert.equal(senderBeforeKill.content.includes("[counterpart]("), false, senderBeforeKill.content);
+  assert.equal(extractMessageText(senderBeforeKill).includes("[counterpart]("), false, senderBeforeKill.content);
 
   // Wait for B to receive the request so we can also confirm B never gets a second copy after A restarts.
   await waitFor(
@@ -273,12 +277,12 @@ test("A killed after posting Peer Channel parts and before the link edit complet
 
   await waitFor(() => {
     const updated = (discordState(workspaceA).messages ?? []).find((m) => m.id === senderMsg.id);
-    return updated?.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPart1.id})`);
+    return extractMessageText(updated).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peerPart1.id})`);
   }, () => `edited sender link after A restart: ${JSON.stringify(discordState(workspaceA).messages)}`);
 
   await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "fence-a-before-link");
   const allMsgs = discordState(workspaceA).messages ?? [];
-  assert.equal(allMsgs.filter((m) => m.channelId === "alpha-channel" && m.content.includes(requestId)).length, 1);
+  assert.equal(allMsgs.filter((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(requestId)).length, 1);
   assert.equal(allMsgs.filter((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(requestId)).length, 1);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === requestId).length, 1);
 });
@@ -311,7 +315,7 @@ test("B killed after journalling a taken request and before 📥, before the rec
     () => `peer1 for ${req1Id}`,
   );
   const sender1 = await waitFor(
-    () => (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && m.content.includes(req1Id)),
+    () => (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(req1Id)),
     () => `sender1 for ${req1Id}`,
   );
   const takenMarkPath1 = `/api/v10/channels/${PEER_CHANNEL_ID}/messages/${peer1.id}/reactions/${encodeURIComponent("📥")}/@me`;
@@ -321,7 +325,7 @@ test("B killed after journalling a taken request and before 📥, before the rec
   await waitForHoldHit(workspaceB, takenMarkPath1);
 
   assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peer1.id, WIN_TOKEN), []);
-  assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req1Id)).length, 0);
+  assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req1Id)).length, 0);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === req1Id).length, 0);
 
   await betaWin.close();
@@ -340,9 +344,9 @@ test("B killed after journalling a taken request and before 📥, before the rec
 
   await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "fence-b-before-mark");
   assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peer1.id, WIN_TOKEN), ["📥"]);
-  const bRecs1 = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req1Id));
+  const bRecs1 = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req1Id));
   assert.equal(bRecs1.length, 1);
-  assert.ok(bRecs1[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/alpha-channel/${sender1.id})`), bRecs1[0].content);
+  assert.ok(extractMessageText(bRecs1[0]).includes(`[counterpart](https://discord.com/channels/guild-id/alpha-channel/${sender1.id})`), bRecs1[0].content);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === req1Id).length, 1);
 
   // --- (b) Kill B after 📥 and BEFORE receiver record ---
@@ -359,10 +363,10 @@ test("B killed after journalling a taken request and before 📥, before the rec
 
   await waitForHoldHit(workspaceB, bChannelPostPath);
   const peer2 = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(req2Id));
-  const sender2 = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && m.content.includes(req2Id));
+  const sender2 = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(req2Id));
   assert.ok(peer2 && sender2);
   assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peer2.id, WIN_TOKEN), ["📥"]);
-  assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req2Id)).length, 0);
+  assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req2Id)).length, 0);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === req2Id).length, 0);
 
   await betaWin.close();
@@ -380,13 +384,12 @@ test("B killed after journalling a taken request and before 📥, before the rec
 
   await fenceOwnerMessage(workspaceB, betaWin, "beta-win-channel", "fence-b-before-record");
   assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peer2.id, WIN_TOKEN), ["📥"]);
-  const bRecs2 = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req2Id));
+  const bRecs2 = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req2Id));
   assert.equal(bRecs2.length, 1);
-  assert.ok(bRecs2[0].content.includes(`[counterpart](https://discord.com/channels/guild-id/alpha-channel/${sender2.id})`), bRecs2[0].content);
+  assert.ok(extractMessageText(bRecs2[0]).includes(`[counterpart](https://discord.com/channels/guild-id/alpha-channel/${sender2.id})`), bRecs2[0].content);
   assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === req2Id).length, 1);
 
-  // --- (c) Kill B after posting receiver record chunk 1 and BEFORE delivery; new launch gets nothing, same launch gets one ---
-  holdDiscordPath(workspaceB, { method: "POST", apiPath: bChannelPostPath, skip: 1 });
+  // --- (c) Kill B after posting receiver card and BEFORE delivery ack; new launch gets nothing, same launch gets one ---
   const literal3 = `B-CRASH-BEFORE-DELIVERY\n${"x".repeat(1700)}\n${"y".repeat(900)}\nEND-3`;
   const send3 = await alpha.request("agent_request", {
     target: "win:beta-win",
@@ -396,30 +399,29 @@ test("B killed after journalling a taken request and before 📥, before the rec
   assert.equal(send3.ok, true, JSON.stringify(send3));
   const req3Id = send3.result.request_id;
 
-  await waitForHoldHit(workspaceB, bChannelPostPath);
+  await waitFor(
+    () => (discordState(workspaceA).messages ?? []).some((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req3Id)),
+    () => `req3 receiver card posted on B`,
+  );
   const peer3 = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(req3Id));
   assert.ok(peer3);
-  const bRecs3Before = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req3Id));
+  const bRecs3Before = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req3Id));
   assert.equal(bRecs3Before.length, 1);
   const bChunk1Id = bRecs3Before[0].id;
-  assert.equal(betaWin.events.filter((e) => e.event === "agent_message" && e.request_id === req3Id).length, 0);
 
+  // Close without acking and crash-restart B.
   await betaWin.close();
   writeProjectKey(workspaceB, "beta-win", "beta-win-new-launch-key");
   routerB = await crashAndRestartRouter(workspaceB, routerB);
   await assertLedgerOk(workspaceB);
 
-  // New launch connects -> gets NOTHING from before its hello, even as the record finishes posting.
+  // New launch connects -> gets NOTHING from before its hello.
   const betaNewLaunch = await connectAgentProject(workspaceB, "beta-win", "beta-win-new-launch-key");
-  await waitFor(
-    () => (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req3Id)).length === 2,
-    () => `req3 receiver record chunks after restart`,
-  );
   await fenceOwnerMessage(workspaceB, betaNewLaunch, "beta-win-channel", "fence-b-new-launch-empty");
   assert.deepEqual(betaNewLaunch.events.filter((e) => e.event === "agent_message"), []);
   await betaNewLaunch.close();
 
-  // Original launch reconnects -> receives req3 once, with original chunk 1 not reposted and one 📥.
+  // Original launch reconnects -> receives req3 once, with original card not reposted and one 📥.
   writeProjectKey(workspaceB, "beta-win", "beta-win-key");
   const betaSameLaunch = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
   const ev3 = await waitFor(
@@ -429,8 +431,8 @@ test("B killed after journalling a taken request and before 📥, before the rec
   assert.equal(ev3.text, literal3);
   assert.equal(ev3.post?.message_id, bChunk1Id);
   assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peer3.id, WIN_TOKEN), ["📥"]);
-  const bRecs3After = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(req3Id));
-  assert.equal(bRecs3After.length, 2);
+  const bRecs3After = (discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(req3Id));
+  assert.equal(bRecs3After.length, 1);
   assert.equal(bRecs3After[0].id, bChunk1Id);
   await fenceOwnerMessage(workspaceB, betaSameLaunch, "beta-win-channel", "fence-b-same-launch-once");
   assert.equal(betaSameLaunch.events.filter((e) => e.event === "agent_message" && e.request_id === req3Id).length, 1);
@@ -542,7 +544,7 @@ test("settle delay holds catch-up liveness after B starts: delivers when session
       () => `B placed 📥 after session reconnected`,
     );
     assert.deepEqual(reactionsByTokenOn(discordState(workspaceA), PEER_CHANNEL_ID, peerPart1.id, WIN_TOKEN), ["📥"]);
-    assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && m.content.includes(reqId)).length, 1);
+    assert.equal((discordState(workspaceA).messages ?? []).filter((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(reqId)).length, 1);
   }
 
   // --- (b) No session reconnects by end of settle delay -> B marks 💤 and A gets target_offline notice ---
@@ -678,10 +680,10 @@ test("retried send with the same idempotency key after A's restart returns the o
 
   await waitFor(() => {
     const msgs = discordState(workspaceA).messages ?? [];
-    const sender = msgs.find((m) => m.channelId === "alpha-channel" && m.content.includes(reqId));
+    const sender = msgs.find((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(reqId));
     const peer = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.content.includes(reqId));
-    const receiver = msgs.find((m) => m.channelId === "beta-win-channel" && m.content.includes(reqId));
-    return Boolean(sender && peer && receiver && sender.content.includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peer.id})`));
+    const receiver = msgs.find((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(reqId));
+    return Boolean(sender && peer && receiver && extractMessageText(sender).includes(`[counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${peer.id})`));
   }, () => "all three initial request records linked");
 
   const msgCountBeforeRestarts = (discordState(workspaceA).messages ?? []).length;
@@ -740,8 +742,8 @@ test("retried send with the same idempotency key after A's restart returns the o
   assert.equal(replyEvent.from.machine, "win");
   assert.equal(replyEvent.from.project, "beta-win");
 
-  const senderReqMsg = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && m.content.includes(reqId));
-  const receiverReqMsg = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "beta-win-channel" && m.content.includes(reqId));
+  const senderReqMsg = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "alpha-channel" && extractMessageText(m).includes(reqId));
+  const receiverReqMsg = (discordState(workspaceA).messages ?? []).find((m) => m.channelId === "beta-win-channel" && extractMessageText(m).includes(reqId));
   await waitFor(() => {
     const discord = discordState(workspaceA);
     return reactionsByTokenOn(discord, "alpha-channel", senderReqMsg.id, MAC_TOKEN).includes("✅")

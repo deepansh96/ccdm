@@ -6,6 +6,7 @@ const path = require("node:path");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { ResolveError, resolveConversation } = require("./conversation-resolver.js");
+const { extractMessageText } = require("./router/agent-messages/record-format.js");
 const { expandHome } = require("./platform/paths.js");
 const { privateTmpDir } = require("./platform/privacy.js");
 
@@ -118,7 +119,7 @@ function transcript(messages, saved) {
     const lines = [
       `[${message.timestamp}] ${author} (${message.author?.id || "unknown"})`,
       `Message ID: ${message.id}`,
-      message.content || "(no text)",
+      extractMessageText(message) || "(no text)",
     ];
     for (const attachment of message.attachments || []) {
       lines.push(`Attachment: ${attachment.filename || attachment.id}`);

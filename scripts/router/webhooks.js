@@ -52,10 +52,11 @@ async function ensureWebhook({ project, registryFile, stateDir, token }) {
 }
 
 // The channel's `ccdm-<project>` webhook with its token, created when the
-// channel has none whose token is known.
-async function findOrCreateWebhook(channelId, { project, stateDir, token }) {
+// channel has none owned by this application whose token is known.
+async function findOrCreateWebhook(channelId, { project, stateDir, token, applicationId = null }) {
   let webhook = (await discordRequest("GET", `/channels/${channelId}/webhooks`, { token }))
-    .find(existing => existing.name === webhookName(project));
+    .find(existing => existing.name === webhookName(project)
+      && (!applicationId || !existing.application_id || String(existing.application_id) === String(applicationId)));
   if (!webhook?.token) {
     const stored = await readWebhookSecret(stateDir, project);
     if (webhook && stored?.webhook_id === webhook.id) webhook = { ...webhook, token: stored.token };
@@ -124,7 +125,8 @@ async function withProjectWebhook(ctx, send) {
   // A thread session's webhook lives in the thread's parent channel.
   const { project, parent_channel_id: parentChannelId, channel_id: routeChannelId } = ctx.session.route;
   const channelId = parentChannelId ?? routeChannelId;
-  const options = { project, registryFile: ctx.registryFile, stateDir: ctx.stateDir, token: ctx.token };
+  const applicationId = ctx.bot?.id ?? ctx.discord?.client?.application?.id ?? ctx.discord?.client?.user?.id ?? null;
+  const options = { project, registryFile: ctx.registryFile, stateDir: ctx.stateDir, token: ctx.token, applicationId };
   const deletedAgain = () => new OpError("webhook_deleted",
     `the ${webhookName(project)} webhook was deleted again right after it was recreated; run ensure-webhook ${project}`);
   try {

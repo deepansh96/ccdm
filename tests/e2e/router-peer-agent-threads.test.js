@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import {
@@ -23,6 +24,9 @@ import {
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -106,8 +110,8 @@ test("a thread session on A sends to win:beta-win, B names alpha-claude › fix-
   assert.deepEqual(parsedPeerReq.envelope.target, { project: "beta-win" });
 
   assert.equal(
-    bReqPost.content,
-    `-# ⇄ Agent Request from **alpha-claude › fix-login @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/alpha-thread/${aReqPost.id})\nDoes login pass on Windows?`,
+    extractMessageText(bReqPost),
+    `-# ⇄ **Agent Request ← alpha-claude › fix-login @ mac** · ${requestId} · 27 chars · [counterpart](https://discord.com/channels/guild-id/alpha-thread/${aReqPost.id})`,
   );
 
   const replyRes = await betaWin.request("agent_reply", {
@@ -145,7 +149,7 @@ test("a thread session on A sends to win:beta-win, B names alpha-claude › fix-
     const peerReply = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID);
     const aCheck = reactions.some((r) => r.channelId === "alpha-thread" && r.messageId === aReqPost.id && r.authorization === `Bot ${MAC_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
     const bCheck = reactions.some((r) => r.channelId === "beta-win-channel" && r.messageId === bReqPost.id && r.authorization === `Bot ${WIN_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
-    const aReqRepointed = aReq && aReq.content.includes(`https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id}`);
+    const aReqRepointed = aReq && extractMessageText(aReq).includes(`https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id}`);
     if (aReq && aReply && bReply && peerReply && aCheck && bCheck && aReqRepointed) {
       return { aReq, aReply, bReply, peerReply };
     }
@@ -153,16 +157,16 @@ test("a thread session on A sends to win:beta-win, B names alpha-claude › fix-
   }, () => `settled thread sender round trip: ${JSON.stringify(readState(workspaceA.stateDir).fixtures.discord)}`);
 
   assert.equal(
-    settled.aReq.content,
-    `-# ⇄ Agent Request to **beta-win @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id})\nDoes login pass on Windows?`,
+    extractMessageText(settled.aReq),
+    `-# ⇄ **Agent Request → beta-win @ win** · ${requestId} · 27 chars · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${bReqPost.id})`,
   );
   assert.equal(
-    settled.bReply.content,
-    `-# ⇄ Agent Reply to **alpha-claude › fix-login @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})\nLogin tests pass on Windows.`,
+    extractMessageText(settled.bReply),
+    `-# ⇄ **Agent Reply → alpha-claude › fix-login @ mac** · ${requestId} · 28 chars · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})`,
   );
   assert.equal(
-    settled.aReply.content,
-    `-# ⇄ Agent Reply from **beta-win-codex @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${settled.bReply.id})\nLogin tests pass on Windows.`,
+    extractMessageText(settled.aReply),
+    `-# ⇄ **Agent Reply ← beta-win-codex @ win** · ${requestId} · 28 chars · [counterpart](https://discord.com/channels/guild-id/beta-win-channel/${settled.bReply.id})`,
   );
 });
 
@@ -234,8 +238,8 @@ test("a session on A sends to win:beta-win/<thread id>, B's thread receives it i
   const parsedPeerReq = parsePeerPart1(peerReqPart1.content);
   assert.deepEqual(parsedPeerReq.envelope.target, { project: "beta-win", thread: "beta-thread" });
   assert.equal(
-    bReqPost.content,
-    `-# ⇄ Agent Request from **alpha-claude @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${aReqPost.id})\nCheck login thread on Windows`,
+    extractMessageText(bReqPost),
+    `-# ⇄ **Agent Request ← alpha-claude @ mac** · ${requestId} · 29 chars · [counterpart](https://discord.com/channels/guild-id/alpha-channel/${aReqPost.id})`,
   );
 
   // Channel session on B cannot reply to a request addressed to beta-thread.
@@ -279,7 +283,7 @@ test("a session on A sends to win:beta-win/<thread id>, B's thread receives it i
     const peerReply = msgs.find((m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID);
     const aCheck = reactions.some((r) => r.channelId === "alpha-channel" && r.messageId === aReqPost.id && r.authorization === `Bot ${MAC_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
     const bCheck = reactions.some((r) => r.channelId === "beta-thread" && r.messageId === bReqPost.id && r.authorization === `Bot ${WIN_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
-    const aReqRepointed = aReq && aReq.content.includes(`https://discord.com/channels/guild-id/beta-thread/${bReqPost.id}`);
+    const aReqRepointed = aReq && extractMessageText(aReq).includes(`https://discord.com/channels/guild-id/beta-thread/${bReqPost.id}`);
     if (aReq && aReply && bReply && peerReply && aCheck && bCheck && aReqRepointed) {
       return { aReq, aReply, bReply, peerReply };
     }
@@ -288,16 +292,16 @@ test("a session on A sends to win:beta-win/<thread id>, B's thread receives it i
 
   assert.equal(settled.bReply.username, "beta-win-codex · 52%");
   assert.equal(
-    settled.aReq.content,
-    `-# ⇄ Agent Request to **beta-win › beta-thread @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-thread/${bReqPost.id})\nCheck login thread on Windows`,
+    extractMessageText(settled.aReq),
+    `-# ⇄ **Agent Request → beta-win › beta-thread @ win** · ${requestId} · 29 chars · [counterpart](https://discord.com/channels/guild-id/beta-thread/${bReqPost.id})`,
   );
   assert.equal(
-    settled.bReply.content,
-    `-# ⇄ Agent Reply to **alpha-claude @ mac** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})\nFixed login on Windows.`,
+    extractMessageText(settled.bReply),
+    `-# ⇄ **Agent Reply → alpha-claude @ mac** · ${requestId} · 23 chars · [counterpart](https://discord.com/channels/guild-id/${PEER_CHANNEL_ID}/${settled.peerReply.id})`,
   );
   assert.equal(
-    settled.aReply.content,
-    `-# ⇄ Agent Reply from **beta-win-codex › fix-login @ win** · ${requestId} · [counterpart](https://discord.com/channels/guild-id/beta-thread/${settled.bReply.id})\nFixed login on Windows.`,
+    extractMessageText(settled.aReply),
+    `-# ⇄ **Agent Reply ← beta-win-codex › fix-login @ win** · ${requestId} · 23 chars · [counterpart](https://discord.com/channels/guild-id/beta-thread/${settled.bReply.id})`,
   );
 });
 
@@ -376,8 +380,8 @@ test("a session on A reaches a unique live peer thread by name and thread-to-thr
   });
   const alphaChReplyMsg = readState(workspaceA.stateDir).fixtures.discord.messages.find((m) => m.id === alphaChReply.post.message_id);
   assert.match(
-    alphaChReplyMsg.content,
-    new RegExp(`^-# ⇄ Agent Reply from \\*\\*beta-win-codex › Fix Login @ win\\*\\* · ${byNameId} · \\[counterpart\\]\\(`),
+    extractMessageText(alphaChReplyMsg),
+    new RegExp(`^-# ⇄ \\*\\*Agent Reply ← beta-win-codex › Fix Login @ win\\*\\* · ${byNameId} · 17 chars · \\[counterpart\\]\\(`),
   );
 
   // 2. Thread on A -> thread on B (different provider: gemini) -> reply back to thread on A.
@@ -431,13 +435,13 @@ test("a session on A reaches a unique live peer thread by name and thread-to-thr
     const discord = readState(workspaceA.stateDir).fixtures.discord;
     const msgs = discord.messages ?? [];
     const reactions = discord.reactions ?? [];
-    const aReq = msgs.find((m) => m.channelId === "alpha-t1" && m.webhookId && m.content.includes(t2tId));
-    const bReq = msgs.find((m) => m.channelId === "beta-t2" && m.authorId === WIN_BOT_ID && m.content.includes(t2tId));
-    const bRep = msgs.find((m) => m.channelId === "beta-t2" && m.webhookId && m.content.includes(t2tId));
+    const aReq = msgs.find((m) => m.channelId === "alpha-t1" && m.webhookId && extractMessageText(m).includes(t2tId));
+    const bReq = msgs.find((m) => m.channelId === "beta-t2" && m.authorId === WIN_BOT_ID && extractMessageText(m).includes(t2tId));
+    const bRep = msgs.find((m) => m.channelId === "beta-t2" && m.webhookId && extractMessageText(m).includes(t2tId));
     const aRep = msgs.find((m) => m.id === alphaThreadReply.post.message_id);
     const aCheck = aReq && reactions.some((r) => r.channelId === "alpha-t1" && r.messageId === aReq.id && r.authorization === `Bot ${MAC_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
     const bCheck = bReq && reactions.some((r) => r.channelId === "beta-t2" && r.messageId === bReq.id && r.authorization === `Bot ${WIN_TOKEN}` && decodeURIComponent(r.emoji) === "✅");
-    const repointed = aReq && bReq && aReq.content.includes(`https://discord.com/channels/guild-id/beta-t2/${bReq.id}`);
+    const repointed = aReq && bReq && extractMessageText(aReq).includes(`https://discord.com/channels/guild-id/beta-t2/${bReq.id}`);
     if (aReq && bReq && bRep && aRep && aCheck && bCheck && repointed) {
       return { aReq, bReq, bRep, aRep };
     }
@@ -447,16 +451,16 @@ test("a session on A reaches a unique live peer thread by name and thread-to-thr
   assert.equal(settled.aReq.username, "alpha-claude · 28%");
   assert.equal(settled.bRep.username, "beta-win-gemini · 17%");
   assert.equal(
-    settled.aReq.content,
-    `-# ⇄ Agent Request to **beta-win › deploy-check @ win** · ${t2tId} · [counterpart](https://discord.com/channels/guild-id/beta-t2/${settled.bReq.id})\nThread to thread deploy check`,
+    extractMessageText(settled.aReq),
+    `-# ⇄ **Agent Request → beta-win › deploy-check @ win** · ${t2tId} · 29 chars · [counterpart](https://discord.com/channels/guild-id/beta-t2/${settled.bReq.id})`,
   );
   assert.equal(
-    settled.bReq.content,
-    `-# ⇄ Agent Request from **alpha-claude › fix-login @ mac** · ${t2tId} · [counterpart](https://discord.com/channels/guild-id/alpha-t1/${settled.aReq.id})\nThread to thread deploy check`,
+    extractMessageText(settled.bReq),
+    `-# ⇄ **Agent Request ← alpha-claude › fix-login @ mac** · ${t2tId} · 29 chars · [counterpart](https://discord.com/channels/guild-id/alpha-t1/${settled.aReq.id})`,
   );
   assert.equal(
-    settled.aRep.content,
-    `-# ⇄ Agent Reply from **beta-win-gemini › deploy-check @ win** · ${t2tId} · [counterpart](https://discord.com/channels/guild-id/beta-t2/${settled.bRep.id})\nDeploy green on Windows.`,
+    extractMessageText(settled.aRep),
+    `-# ⇄ **Agent Reply ← beta-win-gemini › deploy-check @ win** · ${t2tId} · 24 chars · [counterpart](https://discord.com/channels/guild-id/beta-t2/${settled.bRep.id})`,
   );
 
   // Both machines' `scripts/ccdm agent-messages log` read thread exchanges cleanly.
@@ -569,7 +573,7 @@ test("invalid/unmatched peer thread targets get ❓ unknown_target, duplicate li
           && r.authorization === `Bot ${WIN_TOKEN}` && decodeURIComponent(r.emoji) === expectedEmoji,
       );
       const senderPost = (discord.messages ?? []).find(
-        (m) => m.channelId === "alpha-channel" && m.webhookId && m.content.includes(reqId) && !m.content.includes("· part "),
+        (m) => m.channelId === "alpha-channel" && m.webhookId && extractMessageText(m).includes(reqId) && !extractMessageText(m).includes("· part "),
       );
       const hasWarn = senderPost && (discord.reactions ?? []).some(
         (r) => r.channelId === "alpha-channel" && r.messageId === senderPost.id

@@ -11,11 +11,12 @@
 //   the round-1 format (without `post_chunk`) still load cleanly.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 
-import { injectDiscordMessage } from "./support/bridge.js";
+import { injectDiscordInteraction, injectDiscordMessage } from "./support/bridge.js";
 import {
   OWNER_ID,
   ROOT_TOKEN,
@@ -31,6 +32,9 @@ import {
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup, registerTeardownCallback } from "./support/teardown.js";
+
+const require = createRequire(import.meta.url);
+const { IS_COMPONENTS_V2, extractMessageText } = require("../../scripts/router/agent-messages/record-format.js");
 
 test.afterEach(cleanup);
 
@@ -266,15 +270,20 @@ test("G2: a request accepted before crash that expires while the Router is down 
 
   // Both request records are posted once and linked.
   await waitFor(
-    () => (readState(workspace.stateDir).fixtures.discord.messages ?? []).length === 2,
-    () => `two request records after overdue recovery: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`,
+    () => {
+      const list = readState(workspace.stateDir).fixtures.discord.messages ?? [];
+      const sender = list.find((m) => m.channelId === "demo-channel");
+      const receiver = list.find((m) => m.channelId === "beta-channel");
+      return list.length === 2 && sender && receiver && extractMessageText(sender).includes("[counterpart]");
+    },
+    () => `two linked request records after overdue recovery: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.messages)}`,
   );
   const msgs = readState(workspace.stateDir).fixtures.discord.messages;
   const senderPost = msgs.find((m) => m.channelId === "demo-channel");
   const receiverPost = msgs.find((m) => m.channelId === "beta-channel");
   assert.ok(senderPost && receiverPost, JSON.stringify(msgs));
-  assert.match(senderPost.content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${receiverPost.id}\\)`));
-  assert.match(receiverPost.content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${senderPost.id}\\)`));
+  assert.match(extractMessageText(senderPost), new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${receiverPost.id}\\)`));
+  assert.match(extractMessageText(receiverPost), new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${senderPost.id}\\)`));
 
   // Sender gets expiry notice once with post pointing at senderPost.
   const notice = await waitFor(
@@ -302,7 +311,7 @@ test("G2: a request accepted before crash that expires while the Router is down 
   assert.equal((readState(workspace.stateDir).fixtures.discord.messages ?? []).length, 2);
 });
 
-test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 and 3 on restart, in order, with counterpart link and marks on chunk 1", async () => {
+test("G3: Router killed between sender card, receiver card, and link edit recovers a 4000-char V2 card without duplicates and preserves lossless expansion", async () => {
   const workspace = createRouterWorkspace(routerRegistry({
     demo: { channel_id: "demo-channel", type: "claude", transport: "router", agent_message_targets: ["beta"] },
     beta: { channel_id: "beta-channel", type: "codex", transport: "router" },
@@ -312,26 +321,12 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
   const demo1 = await connectAgentProject(workspace, "demo", "demo-key");
   const beta1 = await connectAgentProject(workspace, "beta", "beta-key");
 
-  // 4000 characters splits into 3 chunks (header + link reserve < 2000 each).
   const longText = Array.from({ length: 80 }, (_, i) => `CHUNK-${String(i).padStart(2, "0")}-${"z".repeat(41)}`).join("\n").slice(0, 4000);
   assert.equal(longText.length, 4000);
 
-  // Let chunk 1 of demo's webhook succeed, then hold chunk 2!
-  // We can do this by setting a 1-shot rate limit on chunk 2 right after chunk 1 lands?
-  // Wait: chunks post in a tight loop, so use a short rate-limit on chunk 1 (0.05s) or
-  // use preload's rateLimits? Look: if we set two rules or wait: let's check if preload
-  // has a way to hold the 2nd POST! Wait: let's check preload.cjs — rateLimits matches
-  // the FIRST rule with count > 0 on every request. Instead, we can let chunk 1 succeed
-  // on sender side by holding ONLY when messages.length >= 1, OR wait — let's check
-  // whether preload supports skip/after! Let's test via a 3-chunk post on sender side:
-  // If we use a helper or check preload.cjs first.
-  const demoWebhookPath = webhookExecutePath(workspace, "demo-channel");
-  updateState(workspace.stateDir, (state) => {
-    state.fixtures.discord.rateLimits = [
-      { method: "POST", path: demoWebhookPath, count: 1, retryAfter: 10, skip: 1 },
-    ];
-    state.fixtures.discord.rateLimitHits = [];
-  });
+  // Let sender card post succeed, then hold receiver bot post!
+  const betaBotPath = "/api/v10/channels/beta-channel/messages";
+  holdDiscordPath(workspace, { method: "POST", apiPath: betaBotPath });
 
   const sent = await demo1.request("agent_request", {
     target: "beta",
@@ -341,12 +336,12 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
   assert.equal(sent.ok, true, JSON.stringify(sent));
   const reqId = sent.result.request_id;
 
-  await waitForHoldHit(workspace, demoWebhookPath);
+  await waitForHoldHit(workspace, betaBotPath);
 
   const preCrashDemoMsgs = (readState(workspace.stateDir).fixtures.discord.messages ?? [])
     .filter((m) => m.channelId === "demo-channel");
-  assert.equal(preCrashDemoMsgs.length, 1, `expected exactly chunk 1 posted before crash, got ${preCrashDemoMsgs.length}`);
-  const firstSenderChunkId = preCrashDemoMsgs[0].id;
+  assert.equal(preCrashDemoMsgs.length, 1, `expected 1 sender card posted before crash, got ${preCrashDemoMsgs.length}`);
+  const firstSenderCardId = preCrashDemoMsgs[0].id;
 
   await demo1.close();
   await beta1.close();
@@ -354,26 +349,21 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
   await router.closed;
   clearDiscordHolds(workspace);
 
-  // Also test receiver mid-chunk crash on the same request: hold chunk 2 of receiver bot post!
-  const betaBotPath = "/api/v10/channels/beta-channel/messages";
-  updateState(workspace.stateDir, (state) => {
-    state.fixtures.discord.rateLimits = [
-      { method: "POST", path: betaBotPath, count: 1, retryAfter: 10, skip: 1 },
-    ];
-    state.fixtures.discord.rateLimitHits = [];
-  });
+  // Crash #2 right after receiver card posts, before counterpart link PATCH completes!
+  const demoWebhook = readState(workspace.stateDir).fixtures.discord.webhooks.find((w) => w.channel_id === "demo-channel");
+  const linkPatchPath = `/api/v10/webhooks/${demoWebhook.id}/${demoWebhook.token}/messages/${firstSenderCardId}`;
+  holdDiscordPath(workspace, { method: "PATCH", apiPath: linkPatchPath });
 
   router = await startRouter(workspace);
-  await waitForHoldHit(workspace, betaBotPath);
+  await waitForHoldHit(workspace, linkPatchPath);
 
-  // Sender finished all 3 chunks without duplicating chunk 1, and receiver posted chunk 1.
   const midMsgs = readState(workspace.stateDir).fixtures.discord.messages ?? [];
   const midDemoMsgs = midMsgs.filter((m) => m.channelId === "demo-channel");
   const midBetaMsgs = midMsgs.filter((m) => m.channelId === "beta-channel");
-  assert.equal(midDemoMsgs.length, 3, `expected 3 sender chunks, got ${midDemoMsgs.length}`);
-  assert.equal(midDemoMsgs[0].id, firstSenderChunkId);
-  assert.equal(midBetaMsgs.length, 1, `expected 1 receiver chunk before 2nd crash, got ${midBetaMsgs.length}`);
-  const firstReceiverChunkId = midBetaMsgs[0].id;
+  assert.equal(midDemoMsgs.length, 1);
+  assert.equal(midDemoMsgs[0].id, firstSenderCardId);
+  assert.equal(midBetaMsgs.length, 1);
+  const firstReceiverCardId = midBetaMsgs[0].id;
 
   killRouter(router);
   await router.closed;
@@ -385,10 +375,10 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
 
   const reqEv = await waitFor(
     () => beta2.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === reqId),
-    () => `beta2 recovered 3-chunk request: ${JSON.stringify(beta2.events)}`,
+    () => `beta2 recovered 4000-char request: ${JSON.stringify(beta2.events)}`,
   );
   assert.equal(reqEv.text, longText);
-  assert.deepEqual(reqEv.post, { channel_id: "beta-channel", message_id: firstReceiverChunkId });
+  assert.deepEqual(reqEv.post, { channel_id: "beta-channel", message_id: firstReceiverCardId });
   assert.equal((await beta2.request("agent_message_ack", { delivery_id: reqEv.delivery_id })).ok, true);
 
   await waitFor(
@@ -396,36 +386,47 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
       const msgs = readState(workspace.stateDir).fixtures.discord.messages ?? [];
       const sender = msgs.filter((m) => m.channelId === "demo-channel");
       const receiver = msgs.filter((m) => m.channelId === "beta-channel");
-      return sender.length === 3 && receiver.length === 3 && sender[0].content.includes("[counterpart]");
+      return sender.length === 1 && receiver.length === 1 && extractMessageText(sender[0]).includes("[counterpart]");
     },
-    () => "all 3 sender + 3 receiver chunks posted and linked",
+    () => "sender and receiver cards posted once and linked",
   );
 
   const allMsgs = readState(workspace.stateDir).fixtures.discord.messages ?? [];
   const senderMsgs = allMsgs.filter((m) => m.channelId === "demo-channel");
   const receiverMsgs = allMsgs.filter((m) => m.channelId === "beta-channel");
-  assert.equal(senderMsgs.length, 3);
-  assert.equal(receiverMsgs.length, 3);
-  assert.equal(senderMsgs[0].id, firstSenderChunkId);
-  assert.equal(receiverMsgs[0].id, firstReceiverChunkId);
+  assert.equal(senderMsgs.length, 1);
+  assert.equal(receiverMsgs.length, 1);
+  assert.equal(senderMsgs[0].id, firstSenderCardId);
+  assert.equal(receiverMsgs[0].id, firstReceiverCardId);
+  assert.equal(senderMsgs[0].flags, IS_COMPONENTS_V2);
+  assert.equal(receiverMsgs[0].flags, IS_COMPONENTS_V2);
+  assert.match(extractMessageText(senderMsgs[0]), new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${firstReceiverCardId}\\)`));
+  assert.match(extractMessageText(receiverMsgs[0]), new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${firstSenderCardId}\\)`));
 
-  for (const [side, chunks] of [["sender", senderMsgs], ["receiver", receiverMsgs]]) {
-    for (let i = 0; i < chunks.length; i += 1) {
-      assert.ok(chunks[i].content.startsWith("-# ⇄ Agent "), `${side} chunk ${i + 1} missing prefix`);
-      assert.ok(chunks[i].content.length <= 2000, `${side} chunk ${i + 1} > 2000`);
-      if (i > 0) {
-        assert.equal(chunks[i].content.split("\n", 1)[0], `-# ⇄ Agent Request · ${reqId} · part ${i + 1}/3`);
-      }
-    }
-    assert.equal(chunks.map((c) => stripHeaderLine(c.content)).join(""), longText);
-  }
-  assert.match(senderMsgs[0].content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/beta-channel/${firstReceiverChunkId}\\)`));
-  assert.match(receiverMsgs[0].content, new RegExp(`\\[counterpart\\]\\(https://discord\\.com/channels/guild-id/demo-channel/${firstSenderChunkId}\\)`));
+  // Expanding the recovered 4000-char card still yields the exact 4000-char body.
+  const expand = injectDiscordInteraction(workspace, {
+    channelId: "beta-channel",
+    messageId: firstReceiverCardId,
+    customId: receiverMsgs[0].components[0].components[0].accessory.custom_id,
+    user: { id: OWNER_ID, username: "Owner" },
+  });
+  await waitFor(
+    () => (readState(workspace.stateDir).fixtures.discord.interactionFollowups ?? [])
+      .some((f) => f.interactionId === expand.id),
+    () => "recovered 4000-char overflow follow-up",
+  );
+  const expandedMsg = readState(workspace.stateDir).fixtures.discord.messages.find((m) => m.id === firstReceiverCardId);
+  const inline = expandedMsg.components[0].components[2].content;
+  const remainder = readState(workspace.stateDir).fixtures.discord.interactionFollowups
+    .filter((f) => f.interactionId === expand.id)
+    .map((f) => f.content.slice(f.content.indexOf("\n") + 1))
+    .join("");
+  assert.equal(`${inline}${remainder}`, longText);
 
-  // Reply marks ✅ on chunk 1 of both sides.
+  // Reply marks ✅ on both request cards.
   const replied = await beta2.request("agent_reply", {
     request_id: reqId,
-    text: "All 3 chunks received cleanly",
+    text: "All 4000 chars received cleanly",
     idempotency_key: "fixg-g3-reply-1",
   });
   assert.equal(replied.ok, true, JSON.stringify(replied));
@@ -433,15 +434,15 @@ test("G3: Router killed after chunk 1 of a 3-chunk record posts only chunks 2 an
   const checkEmoji = encodeURIComponent("✅");
   await waitFor(
     () => (readState(workspace.stateDir).fixtures.discord.reactions ?? []).filter((r) => r.emoji === checkEmoji).length === 2,
-    () => `two ✅ marks on chunk 1: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.reactions)}`,
+    () => `two ✅ marks on cards: ${JSON.stringify(readState(workspace.stateDir).fixtures.discord.reactions)}`,
   );
   const checks = readState(workspace.stateDir).fixtures.discord.reactions.filter((r) => r.emoji === checkEmoji);
   assert.deepEqual(
     checks.map((r) => `${r.channelId}:${r.messageId}`).sort(),
-    [`beta-channel:${firstReceiverChunkId}`, `demo-channel:${firstSenderChunkId}`],
+    [`beta-channel:${firstReceiverCardId}`, `demo-channel:${firstSenderCardId}`],
   );
 
-  // `scripts/ccdm agent-messages log` reads the ledger containing `post_chunk` cleanly with no skipped-record note.
+  // `scripts/ccdm agent-messages log` reads the ledger cleanly with no skipped-record note.
   await demo2.close();
   await beta2.close();
   await router.stop();
