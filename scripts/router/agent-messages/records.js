@@ -189,6 +189,17 @@ async function sendInteractionFollowup(applicationId, interactionToken, content)
   });
 }
 
+async function editBotCard(context, { channelId, messageId, card }) {
+  return discordRequest("PATCH", `/channels/${channelId}/messages/${messageId}`, {
+    token: context.token,
+    body: {
+      flags: card.flags,
+      components: card.components,
+      allowed_mentions: ALLOWED_MENTIONS,
+    },
+  });
+}
+
 async function reactMark(context, { channelId, messageId, emoji }) {
   await discordRequest(
     "PUT",
@@ -198,6 +209,7 @@ async function reactMark(context, { channelId, messageId, emoji }) {
 }
 
 module.exports = {
+  editBotCard,
   editInteractionOriginal,
   editWebhookRecord,
   postRecord,

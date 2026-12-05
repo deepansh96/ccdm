@@ -1,4 +1,4 @@
-"""`ccdm agent-messages allow|accept|revoke|list|log`: manage Agent Message Grants and Accepts and inspect history."""
+"""`ccdm agent-messages allow|accept|revoke|list|policy|log`: manage Agent Message Grants, Accepts, Policy and inspect history."""
 
 from __future__ import annotations
 
@@ -39,12 +39,16 @@ _KNOWN_RECORD_TYPES = frozenset((
     "peer_post_part",
     "peer_expiry",
     "peer_mark",
+    "pending_approval",
+    "approval_decision",
 ))
 _VALID_OPS = frozenset(("agent_request", "agent_reply"))
-_VALID_POST_KINDS = frozenset(("request", "reply"))
+_VALID_POST_KINDS = frozenset(("request", "reply", "approval"))
 _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
 _VALID_PEER_MARK_DIRECTIONS = frozenset(("placed", "received"))
+_VALID_APPROVAL_DECISIONS = frozenset(("approved", "denied", "expired", "failed"))
+_POLICY_KEYS = ("allow_all_local", "allow_all_peers")
 _BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
 
 
@@ -294,8 +298,129 @@ def _is_stale_peer_pair(raw: str, recorded_peers: Set[str], own_label: Optional[
     return label not in recorded_peers or (own_label is not None and label == own_label)
 
 
+def _read_policy(data: Dict[str, Any]) -> Dict[str, bool]:
+    raw = data.get("agent_message_policy")
+    if raw is None:
+        return {"allow_all_local": False, "allow_all_peers": False}
+    if not isinstance(raw, dict):
+        raise CommandError("agent_message_policy must be an object")
+    for key, value in raw.items():
+        if key not in _POLICY_KEYS:
+            raise CommandError(f"agent_message_policy has unknown key: {key}")
+        if not isinstance(value, bool):
+            raise CommandError(f"agent_message_policy.{key} must be a boolean")
+    return {
+        "allow_all_local": bool(raw.get("allow_all_local", False)),
+        "allow_all_peers": bool(raw.get("allow_all_peers", False)),
+    }
+
+
+def _parse_on_off(value: Optional[str]) -> Optional[bool]:
+    if value is None:
+        return None
+    return value == "on"
+
+
+def _policy(args: argparse.Namespace) -> int:
+    if args.all is not None and (args.local is not None or args.peers is not None):
+        fail("--all cannot be combined with --local or --peers")
+
+    want_local = _parse_on_off(args.all if args.all is not None else args.local)
+    want_peers = _parse_on_off(args.all if args.all is not None else args.peers)
+
+    if want_local is None and want_peers is None:
+        data, _ = _read_registry_data()
+        try:
+            current = _read_policy(data)
+        except CommandError as error:
+            fail(str(error))
+        if args.as_json:
+            print(json.dumps(current, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"allow_all_local: {'on' if current['allow_all_local'] else 'off'}\n"
+            f"allow_all_peers: {'on' if current['allow_all_peers'] else 'off'}"
+        )
+        return 0
+
+    result: Dict[str, bool] = {}
+    guest_projects: List[str] = []
+    missing_peer_setup = False
+
+    def apply(registry: Dict[str, Any]) -> None:
+        nonlocal result, guest_projects, missing_peer_setup
+        current = _read_policy(registry)
+        updated = {
+            "allow_all_local": current["allow_all_local"] if want_local is None else want_local,
+            "allow_all_peers": current["allow_all_peers"] if want_peers is None else want_peers,
+        }
+        result = updated
+        projects = registry.get("projects")
+        if isinstance(projects, dict):
+            guest_projects = sorted(
+                name
+                for name, entry in projects.items()
+                if isinstance(entry, dict) and not _is_remote(entry) and _guest_count(entry) > 0
+            )
+        has_label = _own_label(registry) is not None
+        raw_peers = registry.get("peers")
+        has_peers = isinstance(raw_peers, dict) and len(raw_peers) > 0
+        raw_peer_channel = registry.get("peer_channel_id")
+        has_peer_channel = (
+            (isinstance(raw_peer_channel, int) and not isinstance(raw_peer_channel, bool))
+            or _is_non_empty_str(raw_peer_channel)
+        )
+        missing_peer_setup = not (has_label and has_peers and has_peer_channel)
+        if updated == current and ("agent_message_policy" in registry or any(updated.values())):
+            raise NoChange()
+        if not updated["allow_all_local"] and not updated["allow_all_peers"]:
+            if "agent_message_policy" not in registry:
+                raise NoChange()
+            registry.pop("agent_message_policy", None)
+        else:
+            registry["agent_message_policy"] = updated
+
+    changed = locked_update(apply)
+    if args.as_json:
+        print(json.dumps({"changed": changed, **result}, indent=2, ensure_ascii=False))
+        return 0
+
+    status_prefix = "Updated Agent Message policy" if changed else "Agent Message policy unchanged"
+    print(
+        f"{status_prefix}: allow_all_local={'on' if result['allow_all_local'] else 'off'}, "
+        f"allow_all_peers={'on' if result['allow_all_peers'] else 'off'}"
+    )
+    if result["allow_all_local"] or result["allow_all_peers"]:
+        if guest_projects:
+            names = ", ".join(guest_projects)
+            print(
+                f"Note: projects with guests ({names}) require owner approval in Discord "
+                "whenever a guest triggers a policy-allowed Agent Request.",
+                file=sys.stderr,
+            )
+    if result["allow_all_peers"]:
+        if missing_peer_setup:
+            print(
+                "Note: cross-machine Agent Messages also need a machine label, Peer Channel, "
+                "and registered peers (`scripts/ccdm peer ...`), plus `agent-messages policy --peers on` "
+                "(or explicit accepts) on each receiving Peer Machine.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "Note: receiving Peer Machines also need `scripts/ccdm agent-messages policy --peers on` "
+                "(or explicit accepts) to accept incoming requests.",
+                file=sys.stderr,
+            )
+    return 0
+
+
 def _list(args: argparse.Namespace) -> int:
     data, projects = _read_registry_data()
+    try:
+        policy = _read_policy(data)
+    except CommandError as error:
+        fail(str(error))
     raw_peers = data.get("peers")
     recorded_peers = set(raw_peers.keys()) if isinstance(raw_peers, dict) else set()
     own = _own_label(data)
@@ -333,6 +458,11 @@ def _list(args: argparse.Namespace) -> int:
     if args.as_json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
+    if policy["allow_all_local"] or policy["allow_all_peers"]:
+        print(
+            f"policy: allow_all_local={'on' if policy['allow_all_local'] else 'off'}, "
+            f"allow_all_peers={'on' if policy['allow_all_peers'] else 'off'}"
+        )
     for row in rows:
         suffix = " (stale)" if row["stale"] else ""
         if row.get("kind") == "accept":
@@ -572,6 +702,35 @@ def _validate_ledger_record(record: Any) -> Optional[str]:
         if record.get("direction") not in _VALID_PEER_MARK_DIRECTIONS:
             return "peer_mark invalid direction"
         return None
+    if rec_type == "pending_approval":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "pending_approval missing request_id"
+        if not _is_valid_conversation(record.get("from")) or not _is_valid_any_conversation(record.get("to")):
+            return "pending_approval missing conversation"
+        if not _is_non_empty_str(record.get("from_launch")):
+            return "pending_approval missing from_launch"
+        if not _is_non_empty_str(record.get("raw_target")):
+            return "pending_approval missing raw_target"
+        if not isinstance(record.get("text"), str):
+            return "pending_approval missing text"
+        depth = record.get("depth")
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+            return "pending_approval invalid depth"
+        if not _is_valid_iso(record.get("expires_at")):
+            return "pending_approval invalid expires_at"
+        if not _is_non_empty_str(record.get("idempotency_key")):
+            return "pending_approval missing idempotency_key"
+        if "delivery_id" in record and not _is_non_empty_str(record["delivery_id"]):
+            return "pending_approval invalid delivery_id"
+        return None
+    if rec_type == "approval_decision":
+        if not _is_non_empty_str(record.get("request_id")):
+            return "approval_decision missing request_id"
+        if record.get("decision") not in _VALID_APPROVAL_DECISIONS:
+            return "approval_decision invalid decision"
+        if "delivery_id" in record and not _is_non_empty_str(record["delivery_id"]):
+            return "approval_decision invalid delivery_id"
+        return None
     return f"unknown record type: {rec_type}"
 
 
@@ -665,9 +824,9 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     for record in records:
         rec_type = record["type"]
-        if rec_type == "request":
+        if rec_type == "pending_approval":
             is_outbound_peer = bool(record["to"].get("machine"))
-            entry: Dict[str, Any] = {
+            entry = {
                 "kind": "exchange",
                 "request_id": record["request_id"],
                 "from": _public_conversation(record["from"]),
@@ -676,7 +835,7 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "expires_at": record["expires_at"],
                 "ended_at": None,
                 "depth": record["depth"],
-                "outcome": "open",
+                "outcome": "pending_approval",
                 "peer_state": "not seen" if is_outbound_peer else None,
                 "_text": record["text"],
                 "_reply": None,
@@ -684,6 +843,53 @@ def _build_log_entries(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             }
             exchanges[record["request_id"]] = entry
             entries.append(entry)
+        elif rec_type == "approval_decision":
+            exchange = exchanges.get(record["request_id"])
+            if exchange is not None:
+                decision = record["decision"]
+                if decision == "denied":
+                    exchange["outcome"] = "denied"
+                    exchange["ended_at"] = record["at"]
+                    exchange["_reason"] = record.get("reason") or "owner_denied"
+                elif decision == "expired":
+                    exchange["outcome"] = "expired"
+                    exchange["ended_at"] = record["at"]
+                    exchange["_reason"] = record.get("reason") or "approval_expired"
+                elif decision == "failed":
+                    exchange["outcome"] = "failed"
+                    exchange["ended_at"] = record["at"]
+                    reason = record.get("reason") or record.get("code")
+                    if isinstance(reason, str) and reason:
+                        exchange["_reason"] = reason
+        elif rec_type == "request":
+            is_outbound_peer = bool(record["to"].get("machine"))
+            existing = exchanges.get(record["request_id"])
+            if existing is not None and existing["outcome"] == "pending_approval":
+                existing["from"] = _public_conversation(record["from"])
+                existing["to"] = _public_conversation(record["to"])
+                existing["expires_at"] = record["expires_at"]
+                existing["depth"] = record["depth"]
+                existing["outcome"] = "open"
+                existing["peer_state"] = "not seen" if is_outbound_peer else None
+                existing["_text"] = record["text"]
+            else:
+                entry = {
+                    "kind": "exchange",
+                    "request_id": record["request_id"],
+                    "from": _public_conversation(record["from"]),
+                    "to": _public_conversation(record["to"]),
+                    "opened_at": record["at"],
+                    "expires_at": record["expires_at"],
+                    "ended_at": None,
+                    "depth": record["depth"],
+                    "outcome": "open",
+                    "peer_state": "not seen" if is_outbound_peer else None,
+                    "_text": record["text"],
+                    "_reply": None,
+                    "_reason": None,
+                }
+                exchanges[record["request_id"]] = entry
+                entries.append(entry)
         elif rec_type == "peer_expiry":
             exchange = exchanges.get(record["request_id"])
             if exchange is not None:
@@ -830,11 +1036,11 @@ def _format_log_entry_text(entry: Dict[str, Any], include_text: bool) -> List[st
         parts.append(f"peer_state={entry['peer_state']}")
     if entry["outcome"] == "replied" and entry["ended_at"]:
         parts.append(f"replied_at={entry['ended_at']}")
-    elif entry["outcome"] in ("expired", "failed") and entry["ended_at"]:
+    elif entry["outcome"] in ("expired", "failed", "denied") and entry["ended_at"]:
         parts.append(f"ended_at={entry['ended_at']}")
         if entry["_reason"]:
             parts.append(f"reason={entry['_reason']}")
-    elif entry["outcome"] == "open":
+    elif entry["outcome"] in ("open", "pending_approval"):
         parts.append(f"expires_at={entry['expires_at']}")
     lines = ["  ".join(parts)]
     if include_text:
@@ -948,6 +1154,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     listing.add_argument("project", nargs="?", help="Filter grants and accepts involving one project.")
     listing.add_argument("--json", dest="as_json", action="store_true", help="Print a JSON array.")
     listing.set_defaults(func=_list)
+    policy_parser = verbs.add_parser(
+        "policy",
+        help="Show or update global allow-all Agent Message policies (local and/or peers).",
+    )
+    policy_parser.add_argument("--local", choices=("on", "off"), help="Allow all local channels and threads to message each other.")
+    policy_parser.add_argument("--peers", choices=("on", "off"), help="Allow cross-machine Agent Messages with all configured Peer Machines.")
+    policy_parser.add_argument("--all", choices=("on", "off"), help="Turn both local and peer allow-all policies on or off together.")
+    policy_parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON output.")
+    policy_parser.set_defaults(func=_policy)
     log_parser = verbs.add_parser("log", help="Print Agent Message exchange history from the Router ledger.")
     log_parser.add_argument("--project", help="Show only entries where this project is sender or target.")
     log_parser.add_argument("--request", dest="request_id", help="Show one exchange by request ID.")

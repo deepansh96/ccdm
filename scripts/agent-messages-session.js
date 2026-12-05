@@ -176,6 +176,9 @@ async function requestAgentIdempotent(getClient, op, args, {
 }
 
 function formatAgentRequestResult(result) {
+  if (result?.status === "pending_approval") {
+    return `agent request pending owner approval (id: ${result.request_id}); expires_at=${result.expires_at}, depth=${result.depth}. Waiting for the owner to click Approve or Deny in Discord; the reply or denial notice will arrive asynchronously.`;
+  }
   return `sent agent request (id: ${result.request_id}); expires_at=${result.expires_at}, depth=${result.depth}`;
 }
 
@@ -191,6 +194,9 @@ function formatAgentTargets(result) {
   const targets = Array.isArray(result?.targets) ? result.targets : [];
   if (targets.length === 0) return "(no granted agent message targets)";
   return targets.map((target) => {
+    if (target.peer && target.wildcard) {
+      return `${target.project} (Peer Machine — any project; specify ${target.machine}:<project> or ${target.machine}:<project>/<thread>)`;
+    }
     if (target.peer) return `${target.project} (Peer Machine)`;
     const header = `${target.project} (channel: ${target.channel_live ? "live" : "offline"})`;
     const threads = Array.isArray(target.threads) ? target.threads : [];

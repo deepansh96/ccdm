@@ -1554,6 +1554,20 @@ function routeDiscordApi(url, init = {}) {
   const editMessageMatch = /^\/api\/v10\/channels\/([^/]+)\/messages\/([^/]+)$/.exec(url.pathname);
   if (url.hostname === "discord.com" && editMessageMatch && method === "PATCH") {
     const parsedBody = init.body ? JSON.parse(String(init.body)) : {};
+    const isV2 = isComponentsV2Payload(parsedBody);
+    if (isV2) {
+      const v2Problem = validateComponentsV2Payload(parsedBody);
+      if (v2Problem) {
+        updateState((state) => {
+          state.fixtures.discord.malformedRequests ||= [];
+          state.fixtures.discord.malformedRequests.push({ method, url: url.href, reason: v2Problem });
+        });
+        return response(JSON.stringify({ code: 50035, message: "Invalid Form Body", errors: { components: v2Problem } }), {
+          headers: { "content-type": "application/json" },
+          status: 400,
+        });
+      }
+    }
     // A message the fake sent and then deleted is gone, as in Discord.
     const gone = readState().fixtures.discord.messages?.some(message => message.id === editMessageMatch[2] && message.deleted);
     if (gone) {
@@ -1562,42 +1576,59 @@ function routeDiscordApi(url, init = {}) {
         status: 404,
       });
     }
+    let edited = null;
     updateState((state) => {
       state.fixtures.discord.edits ||= [];
       state.fixtures.discord.edits.push({
         authorization: headerValue(init.headers, "Authorization"),
         channelId: editMessageMatch[1],
-        content: parsedBody.content ?? "",
+        content: isV2 ? "" : (parsedBody.content ?? ""),
+        ...(isV2 ? { flags: parsedBody.flags, components: parsedBody.components } : {}),
         messageId: editMessageMatch[2],
       });
       // A message the fake sent now reads (GET) with its edited content. The
       // recorded POST keeps the content it was sent with.
       const sent = state.fixtures.discord.messages?.find(message => message.id === editMessageMatch[2] && !message.deleted);
-      if (sent && sent.channelId === editMessageMatch[1] && parsedBody.content !== undefined) {
-        const previousContent = sent.editedContent ?? sent.content;
-        sent.editedContent = parsedBody.content;
-        sent.editedTimestamp = Date.now();
-        const editToken = tokenFromAuthorization(headerValue(init.headers, "Authorization"));
-        const editor = editToken ? resolveBotUser(state, editToken) : null;
-        if (editor) {
-          (state.fixtures.discord.gatewayBotMessageUpdates ||= []).push({
-            seq: nextEventSeq(state),
-            id: sent.id,
-            channelId: sent.channelId,
-            oldContent: previousContent,
-            content: parsedBody.content,
-            type: 0,
-            excludeUserId: editor.id,
-            deliveredTo: [],
-            author: { id: sent.authorId ?? editor.id, username: sent.authorUsername ?? editor.username, bot: true },
-            attachments: [],
-            createdTimestamp: sent.timestamp ? Date.parse(sent.timestamp) : Date.now(),
-            editedTimestamp: sent.editedTimestamp,
-          });
+      if (sent && sent.channelId === editMessageMatch[1]) {
+        if (isV2) {
+          sent.content = "";
+          sent.editedContent = "";
+          sent.flags = parsedBody.flags;
+          sent.components = parsedBody.components;
+          sent.editedTimestamp = Date.now();
+          edited = sent;
+        } else if (parsedBody.content !== undefined) {
+          const previousContent = sent.editedContent ?? sent.content;
+          sent.editedContent = parsedBody.content;
+          sent.editedTimestamp = Date.now();
+          edited = sent;
+          const editToken = tokenFromAuthorization(headerValue(init.headers, "Authorization"));
+          const editor = editToken ? resolveBotUser(state, editToken) : null;
+          if (editor) {
+            (state.fixtures.discord.gatewayBotMessageUpdates ||= []).push({
+              seq: nextEventSeq(state),
+              id: sent.id,
+              channelId: sent.channelId,
+              oldContent: previousContent,
+              content: parsedBody.content,
+              type: 0,
+              excludeUserId: editor.id,
+              deliveredTo: [],
+              author: { id: sent.authorId ?? editor.id, username: sent.authorUsername ?? editor.username, bot: true },
+              attachments: [],
+              createdTimestamp: sent.timestamp ? Date.parse(sent.timestamp) : Date.now(),
+              editedTimestamp: sent.editedTimestamp,
+            });
+          }
         }
       }
     });
-    return response(JSON.stringify({ id: editMessageMatch[2], content: parsedBody.content ?? "" }), {
+    return response(JSON.stringify({
+      id: editMessageMatch[2],
+      content: isV2 ? "" : (parsedBody.content ?? ""),
+      ...(edited?.flags !== undefined ? { flags: edited.flags } : {}),
+      ...(Array.isArray(edited?.components) ? { components: edited.components } : {}),
+    }), {
       headers: { "content-type": "application/json" },
     });
   }

@@ -553,6 +553,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     handleInteraction(interaction) {
       return agentMessages.handleInteraction(interaction);
     },
+    noteConversationHumanInput(conversationId, author, options) {
+      return agentMessages.noteConversationHumanInput(conversationId, author, options);
+    },
     catchUpPeerChannel(trigger) {
       return peerChannel.catchUp(trigger);
     },

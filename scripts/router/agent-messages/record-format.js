@@ -14,13 +14,16 @@ const EPHEMERAL_FLAG = 1 << 6;
 const ACCENT_REQUEST = 0x5865F2;
 const ACCENT_REPLY = 0x23A55A;
 const ACCENT_FAILED = 0xED4245;
+const ACCENT_PENDING = 0xFAA61A;
 // Safe headroom under Discord's 4000-char cap across all display text in a
 // Components V2 message (leaving room for button labels and formatting).
 const COMPONENTS_V2_TEXT_LIMIT = 3900;
 const COUNTERPART_LINK_RESERVE = 110;
 const TOGGLE_CUSTOM_ID_PREFIX = "ccdm:am:";
+const APPROVAL_CUSTOM_ID_PREFIX = "ccdm:ama:";
 const SAFE_REQUEST_KEY_RE = /^[A-Za-z0-9_-]{1,70}$/;
 const TOGGLE_CUSTOM_ID_RE = /^ccdm:am:([qp]):([sr]):([A-Za-z0-9_-]{1,70}):([01])$/;
+const APPROVAL_CUSTOM_ID_RE = /^ccdm:ama:([ad]):([A-Za-z0-9_-]{1,70})$/;
 
 // Room reserved on a sender-side first chunk for the counterpart message ID
 // added by the link edit once the receiver-side record exists.
@@ -133,6 +136,93 @@ function parseToggleCustomId(customId) {
     side: match[2] === "r" ? "receiver" : "sender",
     requestId: match[3],
     expand: match[4] === "1",
+  };
+}
+
+function buildApprovalCustomId({ action, requestId }) {
+  const actionCode = action === "deny" ? "d" : "a";
+  return `${APPROVAL_CUSTOM_ID_PREFIX}${actionCode}:${toggleKeyForRequestId(requestId)}`;
+}
+
+function parseApprovalCustomId(customId) {
+  if (typeof customId !== "string") return null;
+  const match = APPROVAL_CUSTOM_ID_RE.exec(customId);
+  if (!match) return null;
+  return {
+    action: match[1] === "d" ? "deny" : "approve",
+    requestId: match[2],
+  };
+}
+
+function buildApprovalCard({
+  label,
+  requestId,
+  text,
+  requestedBy = null,
+  status = "pending",
+  detail = null,
+}) {
+  const safeText = typeof text === "string" ? text : "";
+  const body = safeText.length > 0 ? safeText : "(empty)";
+  const guestLabel = requestedBy?.name ? ` (${requestedBy.name})` : "";
+  let accentColor = ACCENT_PENDING;
+  let title = `${CARD_RECORD_PREFIX}Request Approval Needed → ${label}** · ${requestId} · ${safeText.length} ${safeText.length === 1 ? "char" : "chars"}`;
+  let subline = `-# Triggered during guest input${guestLabel} · Only the owner can approve or deny.`;
+  if (status === "approved") {
+    accentColor = ACCENT_REQUEST;
+    title = `${CARD_RECORD_PREFIX}Request Approved → ${label}** · ${requestId}`;
+    subline = `-# Approved by owner${detail ? ` · ${detail}` : ""}`;
+  } else if (status === "denied") {
+    accentColor = ACCENT_FAILED;
+    title = `${CARD_RECORD_PREFIX}Request Denied → ${label}** · ${requestId}`;
+    subline = `-# Denied by owner${detail ? ` · ${detail}` : ""}`;
+  } else if (status === "expired") {
+    accentColor = ACCENT_FAILED;
+    title = `${CARD_RECORD_PREFIX}Request Approval Expired → ${label}** · ${requestId}`;
+    subline = `-# Expired without owner approval${detail ? ` · ${detail}` : ""}`;
+  } else if (status === "failed") {
+    accentColor = ACCENT_FAILED;
+    title = `${CARD_RECORD_PREFIX}Request Approval Failed → ${label}** · ${requestId}`;
+    subline = `-# Approved by owner, but could not be sent${detail ? `: ${detail}` : ""}`;
+  }
+
+  const children = [
+    { type: 10, content: `${title}\n${subline}` },
+  ];
+
+  if (status === "pending") {
+    const truncatedNote = `-# *(Preview truncated — ${safeText.length} chars total)*`;
+    const budget = Math.max(2, COMPONENTS_V2_TEXT_LIMIT - title.length - subline.length - truncatedNote.length - 10);
+    const preview = body.length <= budget
+      ? body
+      : body.slice(0, sliceChunk(body, budget));
+    children.push({ type: 14, divider: true, spacing: 1 });
+    children.push({ type: 10, content: preview });
+    if (body.length > budget) {
+      children.push({ type: 10, content: truncatedNote });
+    }
+    children.push({
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 3,
+          label: "✓ Approve",
+          custom_id: buildApprovalCustomId({ action: "approve", requestId }),
+        },
+        {
+          type: 2,
+          style: 4,
+          label: "✕ Deny",
+          custom_id: buildApprovalCustomId({ action: "deny", requestId }),
+        },
+      ],
+    });
+  }
+
+  return {
+    flags: IS_COMPONENTS_V2,
+    components: [{ type: 17, accent_color: accentColor, components: children }],
   };
 }
 
@@ -325,14 +415,18 @@ function withCounterpartLink(firstChunk, updatedHeader) {
 
 module.exports = {
   ACCENT_FAILED,
+  ACCENT_PENDING,
   ACCENT_REPLY,
   ACCENT_REQUEST,
+  APPROVAL_CUSTOM_ID_PREFIX,
   CARD_RECORD_PREFIX,
   COMPONENTS_V2_TEXT_LIMIT,
   EPHEMERAL_FLAG,
   IS_COMPONENTS_V2,
   RECORD_PREFIX,
   TOGGLE_CUSTOM_ID_PREFIX,
+  buildApprovalCard,
+  buildApprovalCustomId,
   buildRecordCard,
   buildToggleCustomId,
   collectComponentText,
@@ -346,6 +440,7 @@ module.exports = {
   linkSuffixReserve,
   looksLikeAgentMessageRecord,
   messageLink,
+  parseApprovalCustomId,
   parseToggleCustomId,
   toggleKeyForRequestId,
   withCounterpartLink,

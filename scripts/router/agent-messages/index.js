@@ -12,14 +12,18 @@ const { parsePeerPair } = require("../registry.js");
 const { channelName, isId, mintId } = require("./helpers.js");
 const { createAgentMessageLedger } = require("./ledger.js");
 const {
+  APPROVAL_CUSTOM_ID_PREFIX,
   TOGGLE_CUSTOM_ID_PREFIX,
+  buildApprovalCard,
   buildRecordCard,
   formatConversationLabel,
   messageLink,
+  parseApprovalCustomId,
   parseToggleCustomId,
   toggleKeyForRequestId,
 } = require("./record-format.js");
 const {
+  editBotCard,
   editInteractionOriginal,
   editWebhookRecord,
   postRecord,
@@ -82,12 +86,17 @@ function isProjectPublicThread(channel, projectRoute) {
   );
 }
 
-function isGrantedProject(senderRoute, targetProjectRoute) {
-  return Boolean(
-    senderRoute && !senderRoute.remote
-    && targetProjectRoute && !targetProjectRoute.remote
-    && senderRoute.agent_message_targets.has(targetProjectRoute.project),
-  );
+function checkLocalGrant(table, senderRoute, targetProjectRoute) {
+  if (!senderRoute || senderRoute.remote || !targetProjectRoute || targetProjectRoute.remote) {
+    return { granted: false, viaPolicy: false };
+  }
+  if (senderRoute.agent_message_targets.has(targetProjectRoute.project)) {
+    return { granted: true, viaPolicy: false };
+  }
+  if (table?.agentMessagePolicy?.allow_all_local) {
+    return { granted: true, viaPolicy: true };
+  }
+  return { granted: false, viaPolicy: false };
 }
 
 function retentionMs(env = process.env) {
@@ -294,6 +303,12 @@ function createAgentMessages({
   const undeliveredCards = new Map();
   // `${requestId}:${kind}:${side}` -> tail promise serializing link edits and toggle clicks
   const cardEditLocks = new Map();
+  // conversation_id -> { is_owner, id, name, ts } tracking whether the latest human input was owner vs guest
+  const conversationHumanInputs = new Map();
+  // request_id -> pending owner approval state for guest-triggered mesh requests
+  const pendingApprovals = new Map();
+  // request_id -> tail promise serializing approve/deny/expire transitions
+  const approvalLocks = new Map();
   // delivery_id -> delivery record
   const deliveries = new Map();
   // sending project -> timestamps (ms) of counted requests in the sliding window
@@ -478,6 +493,34 @@ function createAgentMessages({
     }
   }
 
+  async function withApprovalLock(requestId, fn) {
+    const previous = approvalLocks.get(requestId) ?? Promise.resolve();
+    let release;
+    const lock = new Promise(resolve => { release = resolve; });
+    approvalLocks.set(requestId, lock);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      if (approvalLocks.get(requestId) === lock) approvalLocks.delete(requestId);
+      release();
+    }
+  }
+
+  function noteConversationHumanInput(conversationId, author, { isMessage = true } = {}) {
+    if (!conversationId || !author) return;
+    const key = String(conversationId);
+    const isOwner = Boolean(author.is_owner);
+    // An owner reaction never clears guest taint; only an owner message does.
+    if (isOwner && !isMessage) return;
+    conversationHumanInputs.set(key, {
+      is_owner: isOwner,
+      id: author.id ? String(author.id) : null,
+      name: author.name ? String(author.name) : null,
+      ts: Date.now(),
+    });
+  }
+
   function pruneRate(project, now) {
     const list = rateTimestamps.get(project);
     if (!list) return [];
@@ -521,6 +564,11 @@ function createAgentMessages({
     let count = 0;
     for (const exchange of exchanges.values()) {
       if (isOpenUnexpired(exchange, now) && sameConversation(exchange.from, conversation)) count += 1;
+    }
+    for (const approval of pendingApprovals.values()) {
+      if (approval.state === "pending" && approval.expires_at_ms > now && sameConversation(approval.from, conversation)) {
+        count += 1;
+      }
     }
     return count;
   }
@@ -605,7 +653,8 @@ function createAgentMessages({
         channel = await fetchChannel(linkedId);
         projectRoute = channel?.parentId ? (ctx.table.channels.get(String(channel.parentId)) ?? null) : null;
       }
-      if (!isGrantedProject(senderRoute, projectRoute)) return deny();
+      const grant = checkLocalGrant(ctx.table, senderRoute, projectRoute);
+      if (!grant.granted) return deny();
       if (!isProjectPublicThread(channel, projectRoute)) return unknown();
       const listener = findListener({ project: projectRoute.project, conversation_id: linkedId, thread_id: linkedId });
       const to = {
@@ -615,7 +664,7 @@ function createAgentMessages({
         thread_id: linkedId,
         thread_name: channelName(channel),
       };
-      return { ok: true, to, targetListener: listener, archived: Boolean(channel.archived) };
+      return { ok: true, to, targetListener: listener, archived: Boolean(channel.archived), viaPolicy: grant.viaPolicy };
     }
 
     const slash = rawTarget.indexOf("/");
@@ -632,7 +681,9 @@ function createAgentMessages({
       const peer = ctx.table.peers?.get(pair.label);
       if (!peer || (ownBotId && peer.bot_user_id === ownBotId)) return deny();
       const canonical = `${pair.label}:${pair.project}`;
-      if (!senderRoute.agent_message_targets.has(canonical)) return deny();
+      const explicitGrant = senderRoute.agent_message_targets.has(canonical);
+      const policyGrant = !explicitGrant && Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
+      if (!explicitGrant && !policyGrant) return deny();
       if (slash >= 0 && !isValidPeerThreadSpec(targetThreadSpec)) return unknown();
       const to = {
         project: pair.project,
@@ -641,14 +692,15 @@ function createAgentMessages({
         machine: pair.label,
         ...(targetThreadSpec ? { thread: targetThreadSpec } : {}),
       };
-      return { ok: true, peer: true, to, targetThread: targetThreadSpec, targetListener: null, archived: false };
+      return { ok: true, peer: true, to, targetThread: targetThreadSpec, targetListener: null, archived: false, viaPolicy: policyGrant };
     }
 
     if (slash >= 0) {
       const projectName = targetHead;
       const threadSpec = targetThreadSpec;
       const projectRoute = projectName === "root" ? null : (ctx.table.projects.get(projectName) ?? null);
-      if (!isGrantedProject(senderRoute, projectRoute)) return deny();
+      const grant = checkLocalGrant(ctx.table, senderRoute, projectRoute);
+      if (!grant.granted) return deny();
       if (!threadSpec) return unknown();
       if (isId(threadSpec)) {
         const byId = await fetchChannel(threadSpec);
@@ -661,7 +713,7 @@ function createAgentMessages({
             thread_id: threadSpec,
             thread_name: channelName(byId),
           };
-          return { ok: true, to, targetListener: listener, archived: Boolean(byId.archived) };
+          return { ok: true, to, targetListener: listener, archived: Boolean(byId.archived), viaPolicy: grant.viaPolicy };
         }
       }
       const matches = [];
@@ -687,13 +739,14 @@ function createAgentMessages({
         thread_id: threadId,
         thread_name: channelName(channel),
       };
-      return { ok: true, to, targetListener: connection, archived: Boolean(channel.archived) };
+      return { ok: true, to, targetListener: connection, archived: Boolean(channel.archived), viaPolicy: grant.viaPolicy };
     }
 
     const targetRoute = rawTarget === "root" ? null : (ctx.table.projects.get(rawTarget) ?? null);
-    if (!isGrantedProject(senderRoute, targetRoute)) return deny();
+    const grant = checkLocalGrant(ctx.table, senderRoute, targetRoute);
+    if (!grant.granted) return deny();
     const to = conversationOf(targetRoute);
-    return { ok: true, to, targetListener: findListener(to), archived: false };
+    return { ok: true, to, targetListener: findListener(to), archived: false, viaPolicy: grant.viaPolicy };
   }
 
   async function appendBestEffort(fields) {
@@ -1827,7 +1880,7 @@ function createAgentMessages({
         throw new OpError(resolved.code, resolved.message);
       }
 
-      const { to, targetThread = null, targetListener, archived, peer: isPeer = false } = resolved;
+      const { to, targetThread = null, targetListener, archived, peer: isPeer = false, viaPolicy = false } = resolved;
       return withProjectSendLock(from.project, async () => {
         const limits = ctx.table.agentMessageLimits ?? DEFAULT_LIMITS;
         if (args.text.length > limits.max_characters) {
@@ -1896,12 +1949,74 @@ function createAgentMessages({
         const expiresAtMs = now + timeoutMinutes * minuteMs();
         const expiresAt = new Date(expiresAtMs).toISOString();
         const requestText = isPeer ? args.text.trim() : args.text;
+        const contextPct = normalizeContextPct(args.context_pct);
+
+        // Mesh-policy sends from guest-enabled projects require owner approval
+        // whenever the latest human input was a guest (or unknown after restart).
+        const hasGuests = Array.isArray(senderRoute.guests) && senderRoute.guests.length > 0;
+        const humanInput = conversationHumanInputs.get(from.conversation_id) ?? null;
+        const guestTriggered = hasGuests && (!humanInput || !humanInput.is_owner);
+        if (viaPolicy && guestTriggered) {
+          const noticeDeliveryId = mintId("del");
+          const requestedBy = humanInput && !humanInput.is_owner
+            ? { id: humanInput.id, name: humanInput.name }
+            : null;
+          await ledger.append({
+            type: "pending_approval",
+            at: ts,
+            request_id: requestId,
+            delivery_id: noticeDeliveryId,
+            from,
+            to,
+            raw_target: targetName,
+            peer: isPeer,
+            from_channel_id: senderRoute.channel_id,
+            from_launch: fromLaunch,
+            text: requestText,
+            depth,
+            timeout_minutes: timeoutMinutes,
+            expires_at: expiresAt,
+            idempotency_key: args.idempotency_key,
+            ...(contextPct !== undefined ? { context_pct: contextPct } : {}),
+            ...(requestedBy ? { requested_by: requestedBy } : {}),
+          });
+          recordRate(from.project, now);
+
+          const approval = {
+            request_id: requestId,
+            delivery_id: noticeDeliveryId,
+            from,
+            to,
+            raw_target: targetName,
+            peer: isPeer,
+            from_channel_id: senderRoute.channel_id,
+            from_launch: fromLaunch,
+            text: requestText,
+            depth,
+            timeout_minutes: timeoutMinutes,
+            expires_at: expiresAt,
+            expires_at_ms: expiresAtMs,
+            idempotency_key: args.idempotency_key,
+            context_pct: contextPct,
+            requested_by: requestedBy,
+            ts,
+            state: "pending",
+            card: null,
+            timer: null,
+          };
+          pendingApprovals.set(requestId, approval);
+          withDeadline(null, () => publishApprovalCard(approval))
+            .catch(error => log?.(`agent_message_approval_post_failed id=${requestId} error=${error.message}`));
+          scheduleApprovalExpiry(approval);
+          log?.(`agent_request_pending_approval id=${requestId} from=${from.project} to=${isPeer ? `${to.machine}:${to.project}` : to.project}`);
+          return { request_id: requestId, expires_at: expiresAt, depth, status: "pending_approval" };
+        }
+
         const toLaunch = isPeer ? null : targetListener.keyFingerprint;
         const targetProjectRoute = isPeer ? null : ctx.table.projects.get(to.project);
         const requestDeliveryId = isPeer ? null : mintId("del");
         const fromMachine = isPeer ? ctx.table.machineLabel : null;
         const peerChannelId = isPeer ? ctx.table.peerChannelId : null;
-        const contextPct = normalizeContextPct(args.context_pct);
 
         await ledger.append({
           type: "request",
@@ -2215,25 +2330,15 @@ function createAgentMessages({
     const senderRoute = ctx.table.projects.get(ctx.session.route.project);
     if (!senderRoute || senderRoute.remote) return { targets: [] };
     const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
+    const allowAllLocal = Boolean(ctx.table.agentMessagePolicy?.allow_all_local);
+    const allowAllPeers = Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
     const list = [];
-    for (const targetName of senderRoute.agent_message_targets) {
-      if (targetName === "root") continue;
-      if (targetName.includes(":")) {
-        const pair = parsePeerPair(targetName);
-        if (!pair) continue;
-        if (pair.label === ctx.table.machineLabel) continue;
-        const peer = ctx.table.peers?.get(pair.label);
-        if (!peer || !ctx.table.peerChannelId) continue;
-        if (ownBotId && peer.bot_user_id === ownBotId) continue;
-        list.push({
-          project: `${pair.label}:${pair.project}`,
-          peer: true,
-          machine: pair.label,
-        });
-        continue;
-      }
-      const targetRoute = ctx.table.projects.get(targetName);
-      if (!targetRoute || targetRoute.remote) continue;
+    const seenLocal = new Set();
+    const seenPeer = new Set();
+
+    const addLocalTarget = async (targetRoute) => {
+      if (!targetRoute || targetRoute.remote || targetRoute.project === "root" || seenLocal.has(targetRoute.project)) return;
+      seenLocal.add(targetRoute.project);
       const channelListener = findListener({ project: targetRoute.project, conversation_id: targetRoute.channel_id });
       const threads = [];
       for (const connection of listThreadListeners(targetRoute.project)) {
@@ -2247,7 +2352,54 @@ function createAgentMessages({
         channel_live: isCapableListener(channelListener),
         threads,
       });
+    };
+
+    for (const targetName of senderRoute.agent_message_targets) {
+      if (targetName === "root") continue;
+      if (targetName.includes(":")) {
+        const pair = parsePeerPair(targetName);
+        if (!pair) continue;
+        if (pair.label === ctx.table.machineLabel) continue;
+        const peer = ctx.table.peers?.get(pair.label);
+        if (!peer || !ctx.table.peerChannelId) continue;
+        if (ownBotId && peer.bot_user_id === ownBotId) continue;
+        const key = `${pair.label}:${pair.project}`;
+        if (seenPeer.has(key)) continue;
+        seenPeer.add(key);
+        list.push({
+          project: key,
+          peer: true,
+          machine: pair.label,
+        });
+        continue;
+      }
+      await addLocalTarget(ctx.table.projects.get(targetName));
     }
+
+    if (allowAllLocal) {
+      const allProjects = [...ctx.table.projects.values()].sort((a, b) => a.project.localeCompare(b.project));
+      for (const targetRoute of allProjects) {
+        await addLocalTarget(targetRoute);
+      }
+    }
+
+    if (allowAllPeers && ctx.table.machineLabel && ctx.table.peerChannelId && ctx.table.peers) {
+      const peerLabels = [...ctx.table.peers.values()].sort((a, b) => a.label.localeCompare(b.label));
+      for (const peer of peerLabels) {
+        if (peer.label === ctx.table.machineLabel) continue;
+        if (ownBotId && peer.bot_user_id === ownBotId) continue;
+        const wildcardKey = `${peer.label}:*`;
+        if (seenPeer.has(wildcardKey)) continue;
+        seenPeer.add(wildcardKey);
+        list.push({
+          project: wildcardKey,
+          peer: true,
+          machine: peer.label,
+          wildcard: true,
+        });
+      }
+    }
+
     return { targets: list };
   }
 
@@ -2325,6 +2477,10 @@ function createAgentMessages({
             expires_at_ms: Date.parse(record.expires_at),
             postReady: Promise.resolve(),
           }));
+          const resolvedApproval = pendingApprovals.get(record.request_id);
+          if (resolvedApproval && resolvedApproval.state === "pending") {
+            resolvedApproval.state = "approved";
+          }
           if (record.from?.machine) {
             const basePartIds = Array.isArray(record.peer_part_message_ids)
               ? record.peer_part_message_ids
@@ -2336,7 +2492,7 @@ function createAgentMessages({
               outcome: "taken",
             });
           } else {
-            addRateTimestamp(record.from.project, atMs);
+            if (!resolvedApproval) addRateTimestamp(record.from.project, atMs);
             if (now - atMs < IDEMPOTENCY_TTL_MS && record.from_launch) {
               const cacheKey = idempotencyKeyFromParts(
                 "agent_request", record.from.project, record.from.conversation_id, record.from_launch, record.idempotency_key,
@@ -2415,6 +2571,11 @@ function createAgentMessages({
             if (Array.isArray(record.message_ids)) slot.setChunks([...record.message_ids]);
             if (record.kind === "reply" || isComplete) slot.setDone(true);
             if (typeof record.linked_url === "string" && record.linked_url) slot.setLinkedUrl?.(record.linked_url);
+          } else if (record.kind === "approval" && record.side === "sender") {
+            const approval = pendingApprovals.get(record.request_id);
+            if (approval && record.message_id && !record.error && !record.skipped) {
+              approval.card = { channel_id: record.channel_id, message_id: record.message_id };
+            }
           } else if (
             record.kind === "request"
             && record.side === "sender"
@@ -2494,6 +2655,10 @@ function createAgentMessages({
               at_ms: atMs,
             };
           }
+          const resolvedApproval = pendingApprovals.get(record.request_id);
+          if (resolvedApproval && resolvedApproval.state === "pending") {
+            resolvedApproval.state = "approved";
+          }
           if (record.from?.machine) {
             if (exchange) {
               exchange.peer_reply_channel_id = record.peer_channel_id ?? exchange.peer_channel_id ?? null;
@@ -2545,8 +2710,65 @@ function createAgentMessages({
           }
           break;
         }
+        case "pending_approval": {
+          const approval = {
+            request_id: record.request_id,
+            delivery_id: record.delivery_id ?? null,
+            from: record.from,
+            to: record.to,
+            raw_target: record.raw_target,
+            peer: Boolean(record.peer),
+            from_channel_id: record.from_channel_id ?? record.from.conversation_id,
+            from_launch: record.from_launch,
+            text: record.text,
+            depth: record.depth,
+            timeout_minutes: record.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES,
+            expires_at: record.expires_at,
+            expires_at_ms: Date.parse(record.expires_at),
+            idempotency_key: record.idempotency_key,
+            context_pct: record.context_pct,
+            requested_by: record.requested_by ?? null,
+            ts: record.at,
+            state: "pending",
+            card: null,
+            timer: null,
+          };
+          pendingApprovals.set(record.request_id, approval);
+          addRateTimestamp(record.from.project, atMs);
+          if (now - atMs < IDEMPOTENCY_TTL_MS && record.from_launch) {
+            const cacheKey = idempotencyKeyFromParts(
+              "agent_request", record.from.project, record.from.conversation_id, record.from_launch, record.idempotency_key,
+            );
+            storeIdempotency(cacheKey, {
+              at_ms: atMs,
+              ok: true,
+              result: {
+                request_id: record.request_id,
+                expires_at: record.expires_at,
+                depth: record.depth,
+                status: "pending_approval",
+              },
+            });
+          }
+          break;
+        }
+        case "approval_decision": {
+          const approval = pendingApprovals.get(record.request_id);
+          if (approval) {
+            approval.state = record.decision;
+            if (record.delivery_id) approval.delivery_id = record.delivery_id;
+            approval.decision_code = record.code ?? null;
+            approval.decision_reason = record.reason ?? null;
+            approval.decision_at_ms = atMs;
+          }
+          break;
+        }
         case "refusal": {
           if (atMs >= retentionCutoff) pushRecentRefusal(record);
+          const resolvedApproval = pendingApprovals.get(record.request_id);
+          if (resolvedApproval && resolvedApproval.state === "pending") {
+            resolvedApproval.state = "approved";
+          }
           if (record.from?.machine) {
             const extraPart1Ids = Array.isArray(record.peer_extra_part1_ids)
               ? record.peer_extra_part1_ids.filter((id) => isNonEmptyString(id) && id !== record.peer_message_id)
@@ -2603,6 +2825,7 @@ function createAgentMessages({
     const isPendingKept = (delivery) => {
       if (delivery.acked) return false;
       if (exchanges.get(delivery.request_id)?.state === "open") return true;
+      if (pendingApprovals.get(delivery.request_id)?.state === "pending") return true;
       return (deliveryAtMs.get(delivery.delivery_id) ?? 0) >= retentionCutoff;
     };
 
@@ -2618,6 +2841,13 @@ function createAgentMessages({
         keptExchangeIds.add(requestId);
       }
     }
+    const keptApprovalIds = new Set();
+    for (const [requestId, approval] of pendingApprovals) {
+      const lastAtMs = exchangeLastAtMs.get(requestId) ?? 0;
+      if (approval.state === "pending" || pendingRequestIds.has(requestId) || lastAtMs >= retentionCutoff) {
+        keptApprovalIds.add(requestId);
+      }
+    }
 
     const keptRecords = readResult.records.filter(record => {
       if (record.type === "refusal") return Date.parse(record.at) >= retentionCutoff;
@@ -2625,9 +2855,11 @@ function createAgentMessages({
         const delivery = deliveries.get(record.delivery_id);
         if (!delivery) return false;
         if (!delivery.acked) return isPendingKept(delivery);
-        return exchanges.has(record.request_id) && keptExchangeIds.has(record.request_id);
+        return (exchanges.has(record.request_id) && keptExchangeIds.has(record.request_id))
+          || (pendingApprovals.has(record.request_id) && keptApprovalIds.has(record.request_id));
       }
       if (exchanges.has(record.request_id)) return keptExchangeIds.has(record.request_id);
+      if (pendingApprovals.has(record.request_id)) return keptApprovalIds.has(record.request_id);
       if (record.type === "post" || record.type === "post_chunk" || record.type === "peer_mark") {
         return Date.parse(record.at) >= retentionCutoff;
       }
@@ -2636,6 +2868,9 @@ function createAgentMessages({
 
     for (const requestId of [...exchanges.keys()]) {
       if (!keptExchangeIds.has(requestId)) exchanges.delete(requestId);
+    }
+    for (const requestId of [...pendingApprovals.keys()]) {
+      if (!keptApprovalIds.has(requestId)) pendingApprovals.delete(requestId);
     }
     const droppedDeliveryIds = new Set();
     for (const [deliveryId, delivery] of [...deliveries.entries()]) {
@@ -2650,6 +2885,7 @@ function createAgentMessages({
       const compacted = await ledger.compact(keptRecords);
       if (!compacted.ok) {
         exchanges.clear();
+        pendingApprovals.clear();
         undeliveredCards.clear();
         deliveries.clear();
         rateTimestamps.clear();
@@ -2839,9 +3075,38 @@ function createAgentMessages({
         scheduleExpiry(exchange);
       }
     }
+
+    for (const approval of pendingApprovals.values()) {
+      if (approval.state === "pending") {
+        if (approval.expires_at_ms <= startNow) {
+          expirePendingApproval(approval)
+            .catch(error => log?.(`agent_message_approval_expire_failed id=${approval.request_id} error=${error.message}`));
+        } else {
+          if (!approval.card) {
+            withDeadline(null, () => publishApprovalCard(approval))
+              .catch(error => log?.(`agent_message_approval_post_failed id=${approval.request_id} error=${error.message}`));
+          }
+          scheduleApprovalExpiry(approval);
+        }
+        continue;
+      }
+      if (
+        (approval.state === "denied" || approval.state === "expired" || approval.state === "failed")
+        && approval.delivery_id
+        && (approval.decision_at_ms ?? 0) >= retentionCutoff
+        && !deliveries.has(approval.delivery_id)
+        && !ackedDeliveryIds.has(approval.delivery_id)
+        && !droppedDeliveryIds.has(approval.delivery_id)
+      ) {
+        recoverApprovalDecision(approval)
+          .catch(error => log?.(`agent_message_approval_recover_failed id=${approval.request_id} error=${error.message}`));
+      }
+    }
   }
 
   function status() {
+    const table = getTable?.() ?? null;
+    const policy = table?.agentMessagePolicy ?? { allow_all_local: false, allow_all_peers: false };
     const openRequests = [];
     for (const exchange of exchanges.values()) {
       if (exchange.state !== "open") continue;
@@ -2857,9 +3122,32 @@ function createAgentMessages({
         ...(exchange.peer_state ? { peer_state: exchange.peer_state } : {}),
       });
     }
+    const openApprovals = [];
+    for (const approval of pendingApprovals.values()) {
+      if (approval.state !== "pending") continue;
+      openApprovals.push({
+        request_id: approval.request_id,
+        from: statusConversation(approval.from),
+        to: statusConversation(approval.to),
+        opened_at: approval.ts,
+        expires_at: approval.expires_at,
+        depth: approval.depth,
+        ...(approval.requested_by ? { requested_by: approval.requested_by } : {}),
+      });
+    }
+    const policyActive = Boolean(policy.allow_all_local || policy.allow_all_peers);
     return {
       ledger: ledger.health(),
+      ...(policyActive
+        ? {
+          policy: {
+            allow_all_local: Boolean(policy.allow_all_local),
+            allow_all_peers: Boolean(policy.allow_all_peers),
+          },
+        }
+        : {}),
       open_requests: openRequests,
+      ...(openApprovals.length > 0 ? { pending_approvals: openApprovals } : {}),
       recent_refusals: recentRefusals.map(entry => ({
         at: entry.at,
         from: statusConversation(entry.from),
@@ -2898,6 +3186,411 @@ function createAgentMessages({
       clearExpiry(exchange);
       clearFailRetry(exchange);
     }
+    for (const approval of pendingApprovals.values()) {
+      clearApprovalTimer(approval);
+    }
+  }
+
+  function clearApprovalTimer(approval) {
+    if (approval?.timer) {
+      clearTimeout(approval.timer);
+      approval.timer = null;
+    }
+  }
+
+  function scheduleApprovalExpiry(approval) {
+    clearApprovalTimer(approval);
+    if (closed || approval.state !== "pending") return;
+    const delay = Math.max(0, approval.expires_at_ms - Date.now());
+    approval.timer = setTimeout(() => {
+      approval.timer = null;
+      expirePendingApproval(approval)
+        .catch(error => log?.(`agent_message_approval_expire_failed id=${approval.request_id} error=${error.message}`));
+    }, delay);
+    approval.timer.unref?.();
+  }
+
+  async function publishApprovalCard(approval) {
+    if (closed || approval.state !== "pending" || approval.card) return;
+    if (!(await waitForGatewayReady(recoveryReadyWaitMs()))) return;
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed || approval.state !== "pending" || approval.card) return;
+      if (await isThreadArchived(approval.from)) return;
+      const card = buildApprovalCard({
+        label: formatConversationLabel(approval.to),
+        requestId: approval.request_id,
+        text: approval.text,
+        requestedBy: approval.requested_by,
+        status: "pending",
+      });
+      const posted = await postRecord(context, {
+        mode: "bot",
+        channelId: approval.from.conversation_id,
+        card,
+      });
+      approval.card = { channel_id: posted.channel_id, message_id: posted.message_id };
+      await appendBestEffort({
+        type: "post",
+        request_id: approval.request_id,
+        kind: "approval",
+        side: "sender",
+        channel_id: posted.channel_id,
+        message_id: posted.message_id,
+      });
+    });
+  }
+
+  async function updateApprovalCard(interaction, approval, card) {
+    try {
+      await respondInteractionUpdate(interaction, card);
+    } catch (error) {
+      log?.(`agent_message_approval_interaction_update_failed id=${approval.request_id} error=${error.message}`);
+      if (approval.card) {
+        await withDeadline(null, () => editBotCard(context, {
+          channelId: approval.card.channel_id,
+          messageId: approval.card.message_id,
+          card,
+        })).catch(editError => log?.(`agent_message_approval_edit_failed id=${approval.request_id} error=${editError.message}`));
+      }
+    }
+  }
+
+  async function recoverApprovalDecision(approval) {
+    if (closed) return;
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed) return;
+      const label = formatConversationLabel(approval.to);
+      const outcome = approval.state === "expired" ? "expired" : "failed";
+      const code = approval.decision_code
+        ?? (approval.state === "denied" ? "owner_denied"
+          : approval.state === "expired" ? "approval_expired" : "request_failed");
+      const text = approval.state === "denied"
+        ? `Owner denied Agent Request ${approval.request_id} to ${label}.`
+        : approval.state === "expired"
+          ? `Agent Request ${approval.request_id} to ${label} expired without owner approval.`
+          : `Agent Request ${approval.request_id} to ${label} could not be sent after approval: ${approval.decision_reason ?? code}.`;
+      if (approval.card && await waitForGatewayReady(recoveryReadyWaitMs())) {
+        const card = buildApprovalCard({
+          label,
+          requestId: approval.request_id,
+          text: approval.text,
+          requestedBy: approval.requested_by,
+          status: approval.state,
+          ...(approval.state === "failed" && code ? { detail: code } : {}),
+        });
+        await withDeadline(null, () => editBotCard(context, {
+          channelId: approval.card.channel_id,
+          messageId: approval.card.message_id,
+          card,
+        })).catch(error => log?.(`agent_message_approval_edit_failed id=${approval.request_id} error=${error.message}`));
+      }
+      await sendNotice({ ...approval, sender_post: approval.card }, {
+        deliveryId: approval.delivery_id,
+        outcome,
+        code,
+        text,
+      });
+    });
+  }
+
+  async function expirePendingApproval(approval) {
+    if (closed) return;
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed || approval.state !== "pending") return;
+      clearApprovalTimer(approval);
+      const deliveryId = approval.delivery_id ?? mintId("del");
+      await appendBestEffort({
+        type: "approval_decision",
+        request_id: approval.request_id,
+        decision: "expired",
+        delivery_id: deliveryId,
+      });
+      approval.state = "expired";
+      if (approval.card) {
+        const card = buildApprovalCard({
+          label: formatConversationLabel(approval.to),
+          requestId: approval.request_id,
+          text: approval.text,
+          requestedBy: approval.requested_by,
+          status: "expired",
+        });
+        await withDeadline(null, () => editBotCard(context, {
+          channelId: approval.card.channel_id,
+          messageId: approval.card.message_id,
+          card,
+        })).catch(error => log?.(`agent_message_approval_edit_failed id=${approval.request_id} error=${error.message}`));
+      }
+      await sendNotice({ ...approval, sender_post: approval.card }, {
+        deliveryId,
+        outcome: "expired",
+        code: "approval_expired",
+        text: `Agent Request ${approval.request_id} to ${formatConversationLabel(approval.to)} expired without owner approval.`,
+      });
+    });
+  }
+
+  function findPendingApprovalByKey(key) {
+    const direct = pendingApprovals.get(key);
+    if (direct) return direct;
+    for (const candidate of pendingApprovals.values()) {
+      if (toggleKeyForRequestId(candidate.request_id) === key) return candidate;
+    }
+    return null;
+  }
+
+  async function handleApprovalInteraction(interaction, customId) {
+    if (closed) {
+      await respondInteractionEphemeral(interaction, "Router is shutting down.").catch(() => {});
+      return true;
+    }
+    const parsed = parseApprovalCustomId(customId);
+    if (!parsed) {
+      await respondInteractionEphemeral(interaction, "This Agent Message approval button is invalid.");
+      return true;
+    }
+    const userId = String(interaction.user?.id ?? interaction.member?.user?.id ?? "");
+    const channelId = String(interaction.channelId ?? interaction.channel?.id ?? "");
+    const messageId = String(interaction.message?.id ?? "");
+    const initialTable = getTable?.() ?? null;
+    if (!initialTable || userId !== initialTable.ownerId) {
+      await respondInteractionEphemeral(interaction, "Only the server owner can approve or deny this Agent Request.");
+      return true;
+    }
+
+    const approval = findPendingApprovalByKey(parsed.requestId);
+    if (!approval) {
+      await respondInteractionEphemeral(interaction, "This Agent Request approval is no longer pending.");
+      return true;
+    }
+
+    await withApprovalLock(approval.request_id, async () => {
+      if (closed) {
+        await respondInteractionEphemeral(interaction, "Router is shutting down.").catch(() => {});
+        return;
+      }
+      const latestTable = getTable?.() ?? initialTable;
+      if (!latestTable || userId !== latestTable.ownerId) {
+        await respondInteractionEphemeral(interaction, "Only the server owner can approve or deny this Agent Request.");
+        return;
+      }
+      if (
+        approval.state !== "pending"
+        || !approval.card
+        || String(approval.card.channel_id) !== channelId
+        || String(approval.card.message_id) !== messageId
+      ) {
+        await respondInteractionEphemeral(interaction, "This Agent Request approval is no longer pending.");
+        return;
+      }
+      if (approval.expires_at_ms <= Date.now()) {
+        await respondInteractionEphemeral(interaction, "This Agent Request approval has expired.");
+        return;
+      }
+      clearApprovalTimer(approval);
+      const label = formatConversationLabel(approval.to);
+
+      if (parsed.action === "deny") {
+        const deliveryId = approval.delivery_id ?? mintId("del");
+        await appendBestEffort({
+          type: "approval_decision",
+          request_id: approval.request_id,
+          decision: "denied",
+          by_user_id: userId,
+          delivery_id: deliveryId,
+        });
+        approval.state = "denied";
+        const deniedCard = buildApprovalCard({
+          label,
+          requestId: approval.request_id,
+          text: approval.text,
+          requestedBy: approval.requested_by,
+          status: "denied",
+        });
+        await updateApprovalCard(interaction, approval, deniedCard);
+        await sendNotice({ ...approval, sender_post: approval.card }, {
+          deliveryId,
+          outcome: "failed",
+          code: "owner_denied",
+          text: `Owner denied Agent Request ${approval.request_id} to ${label}.`,
+        });
+        log?.(`agent_request_denied id=${approval.request_id} by=${userId}`);
+        return;
+      }
+
+      // Owner approved: re-validate sender route, channel identity, target grant/policy, and liveness.
+      const senderRoute = latestTable.projects.get(approval.from.project) ?? null;
+      const senderValid = Boolean(
+        senderRoute
+        && !senderRoute.remote
+        && senderRoute.project !== "root"
+        && senderRoute.channel_id === approval.from_channel_id,
+      );
+      const syntheticRoute = senderValid
+        ? {
+            ...senderRoute,
+            ...(approval.from.thread_id
+              ? {
+                  thread_id: approval.from.thread_id,
+                  parent_channel_id: senderRoute.channel_id,
+                  channel_id: approval.from.conversation_id,
+                  type: approval.from.provider,
+                }
+              : {}),
+          }
+        : null;
+      const approveCtx = {
+        table: latestTable,
+        bot: context.bot,
+        discord: context.discord,
+        session: { route: syntheticRoute ?? { project: approval.from.project, channel_id: approval.from.conversation_id } },
+      };
+      const resolved = senderValid
+        ? await resolveTarget(approveCtx, senderRoute, approval.raw_target)
+        : {
+            ok: false,
+            code: "not_granted",
+            message: senderRoute
+              ? `sender project ${approval.from.project} is no longer on this channel`
+              : `unknown project: ${approval.from.project}`,
+          };
+
+      let failCode = null;
+      let failMessage = null;
+      if (!resolved.ok) {
+        failCode = resolved.code;
+        failMessage = resolved.message;
+      } else if (!resolved.peer && (resolved.archived || !isCapableListener(resolved.targetListener))) {
+        failCode = resolved.archived ? "target_closed" : "target_offline";
+        failMessage = resolved.archived
+          ? `${formatConversationLabel(resolved.to)} is archived`
+          : `${formatConversationLabel(resolved.to)} has no live agent_messages listener`;
+      }
+
+      if (failCode) {
+        const deliveryId = approval.delivery_id ?? mintId("del");
+        await appendBestEffort({
+          type: "approval_decision",
+          request_id: approval.request_id,
+          decision: "failed",
+          code: failCode,
+          reason: failCode,
+          by_user_id: userId,
+          delivery_id: deliveryId,
+        });
+        approval.state = "failed";
+        const failedCard = buildApprovalCard({
+          label,
+          requestId: approval.request_id,
+          text: approval.text,
+          requestedBy: approval.requested_by,
+          status: "failed",
+          detail: failCode,
+        });
+        await updateApprovalCard(interaction, approval, failedCard);
+        await sendNotice({ ...approval, sender_post: approval.card }, {
+          deliveryId,
+          outcome: "failed",
+          code: failCode,
+          text: `Agent Request ${approval.request_id} to ${label} could not be sent after approval: ${failMessage}.`,
+        });
+        return;
+      }
+
+      const isPeer = Boolean(resolved.peer);
+      const to = resolved.to;
+      const targetThread = resolved.targetThread ?? null;
+      const now = Date.now();
+      const ts = new Date(now).toISOString();
+      const expiresAtMs = now + approval.timeout_minutes * minuteMs();
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const toLaunch = isPeer ? null : resolved.targetListener.keyFingerprint;
+      const targetProjectRoute = isPeer ? null : latestTable.projects.get(to.project);
+      const requestDeliveryId = isPeer ? null : mintId("del");
+      const fromMachine = isPeer ? latestTable.machineLabel : null;
+      const peerChannelId = isPeer ? latestTable.peerChannelId : null;
+
+      try {
+        await ledger.append({
+          type: "request",
+          at: ts,
+          request_id: approval.request_id,
+          ...(requestDeliveryId ? { delivery_id: requestDeliveryId } : {}),
+          from: approval.from,
+          to,
+          from_channel_id: senderRoute.channel_id,
+          ...(targetProjectRoute ? { to_channel_id: targetProjectRoute.channel_id } : {}),
+          from_launch: approval.from_launch,
+          ...(toLaunch ? { to_launch: toLaunch } : {}),
+          ...(isPeer ? { from_machine: fromMachine, peer_channel_id: peerChannelId, timeout_minutes: approval.timeout_minutes } : {}),
+          text: approval.text,
+          depth: approval.depth,
+          expires_at: expiresAt,
+          idempotency_key: approval.idempotency_key,
+          ...(approval.context_pct !== undefined ? { context_pct: approval.context_pct } : {}),
+        });
+      } catch (error) {
+        scheduleApprovalExpiry(approval);
+        log?.(`agent_request_approve_ledger_error id=${approval.request_id} error=${error.message}`);
+        await respondInteractionEphemeral(interaction, "Agent message ledger is currently unavailable; please try again.").catch(() => {});
+        return;
+      }
+      await appendBestEffort({
+        type: "approval_decision",
+        request_id: approval.request_id,
+        decision: "approved",
+        by_user_id: userId,
+      });
+      approval.state = "approved";
+
+      let resolvePeerPart1 = null;
+      const peerPart1Ready = isPeer
+        ? new Promise(resolve => { resolvePeerPart1 = resolve; })
+        : null;
+      const exchange = newExchange({
+        request_id: approval.request_id,
+        request_delivery_id: requestDeliveryId,
+        context_pct: approval.context_pct,
+        from: approval.from,
+        to,
+        from_channel_id: senderRoute.channel_id,
+        to_channel_id: targetProjectRoute?.channel_id ?? null,
+        from_launch: approval.from_launch,
+        to_launch: toLaunch,
+        from_machine: fromMachine,
+        peer_channel_id: peerChannelId,
+        target_thread: targetThread,
+        timeout_minutes: approval.timeout_minutes,
+        peer_part1_ready: peerPart1Ready,
+        resolve_peer_part1: resolvePeerPart1,
+        peer_state: isPeer ? "not seen" : null,
+        text: approval.text,
+        ts,
+        depth: approval.depth,
+        expires_at: expiresAt,
+        expires_at_ms: expiresAtMs,
+      });
+      exchanges.set(approval.request_id, exchange);
+
+      const approvedCard = buildApprovalCard({
+        label: formatConversationLabel(to),
+        requestId: approval.request_id,
+        text: approval.text,
+        requestedBy: approval.requested_by,
+        status: "approved",
+      });
+      await updateApprovalCard(interaction, approval, approvedCard);
+
+      exchange.postReady = withDeadline(null, () => publishRequest(exchange, {
+        guildId: latestTable.guildId,
+        senderRoute: syntheticRoute,
+        contextPct: approval.context_pct,
+        targetSide: isPeer ? peerExchanges.peerRequestTargetSide : localRequestTargetSide,
+      })).catch(error => log?.(`agent_message_publish_failed id=${approval.request_id} error=${error.message}`))
+        .finally(() => { exchange.resolve_peer_part1?.(); });
+      scheduleExpiry(exchange);
+      log?.(`agent_request_approved id=${approval.request_id} by=${userId} to=${isPeer ? `${to.machine}:${to.project}` : to.project}`);
+    });
+    return true;
   }
 
   async function isInteractionUserAllowed(table, channelId, channel, userId) {
@@ -3013,7 +3706,11 @@ function createAgentMessages({
   async function handleInteraction(interaction) {
     if (!interaction || !isButtonInteraction(interaction)) return false;
     const customId = interaction.customId ?? interaction.data?.custom_id ?? "";
-    if (typeof customId !== "string" || !customId.startsWith(TOGGLE_CUSTOM_ID_PREFIX)) return false;
+    if (typeof customId !== "string") return false;
+    if (customId.startsWith(APPROVAL_CUSTOM_ID_PREFIX)) {
+      return handleApprovalInteraction(interaction, customId);
+    }
+    if (!customId.startsWith(TOGGLE_CUSTOM_ID_PREFIX)) return false;
 
     if (closed) {
       await respondInteractionEphemeral(interaction, "Router is shutting down.").catch(() => {});
@@ -3122,6 +3819,7 @@ function createAgentMessages({
     ack,
     status,
     handleInteraction,
+    noteConversationHumanInput,
     onListenerHello,
     onRoutesRefreshed,
     onPeerStartupReady: rescheduleAllDiscordClockExchanges,

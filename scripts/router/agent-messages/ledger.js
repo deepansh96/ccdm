@@ -12,10 +12,11 @@ const { OpError } = require("../ops/errors.js");
 const LEDGER_VERSION = 1;
 const LEDGER_FILENAME = "agent-messages.jsonl";
 const VALID_OPS = new Set(["agent_request", "agent_reply"]);
-const VALID_POST_KINDS = new Set(["request", "reply"]);
+const VALID_POST_KINDS = new Set(["request", "reply", "approval"]);
 const VALID_POST_SIDES = new Set(["sender", "receiver"]);
 const VALID_DELIVERY_KINDS = new Set(["request", "reply", "notice"]);
 const VALID_PEER_MARK_DIRECTIONS = new Set(["placed", "received"]);
+const VALID_APPROVAL_DECISIONS = new Set(["approved", "denied", "expired", "failed"]);
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
 const isNonEmptyStringArray = value => Array.isArray(value) && value.every(isNonEmptyString);
@@ -138,6 +139,22 @@ function validateRecord(record) {
       if (!isNonEmptyString(record.message_id)) return "peer_mark missing message_id";
       if (!isNonEmptyString(record.emoji)) return "peer_mark missing emoji";
       if (!VALID_PEER_MARK_DIRECTIONS.has(record.direction)) return "peer_mark invalid direction";
+      return null;
+    case "pending_approval":
+      if (!isNonEmptyString(record.request_id)) return "pending_approval missing request_id";
+      if (!isValidConversation(record.from) || !isValidAnyConversation(record.to)) return "pending_approval missing conversation";
+      if (!isNonEmptyString(record.from_launch)) return "pending_approval missing from_launch";
+      if (!isNonEmptyString(record.raw_target)) return "pending_approval missing raw_target";
+      if (typeof record.text !== "string") return "pending_approval missing text";
+      if (!Number.isInteger(record.depth) || record.depth < 1) return "pending_approval invalid depth";
+      if (!isValidIso(record.expires_at)) return "pending_approval invalid expires_at";
+      if (!isNonEmptyString(record.idempotency_key)) return "pending_approval missing idempotency_key";
+      if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "pending_approval invalid delivery_id";
+      return null;
+    case "approval_decision":
+      if (!isNonEmptyString(record.request_id)) return "approval_decision missing request_id";
+      if (!VALID_APPROVAL_DECISIONS.has(record.decision)) return "approval_decision invalid decision";
+      if (record.delivery_id !== undefined && !isNonEmptyString(record.delivery_id)) return "approval_decision invalid delivery_id";
       return null;
     default:
       return `unknown record type: ${record.type}`;
