@@ -731,7 +731,7 @@ test("Gemini /clear keeps acknowledged queued Agent Reply and live Agent Request
     sessionIds: [sessionBefore, sessionAfter],
     turns: [
       { mcpCalls: [{ name: "send_agent_request", args: { target: "beta", text: "Need Gemini answer across clear" }, withScopeToken: true }] },
-      { holdUntilCancel: true },
+      { holdUntilCancel: true, rejectSteer: true },
       {},
       {},
       {},

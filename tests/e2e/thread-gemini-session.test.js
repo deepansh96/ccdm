@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { injectDiscordMessage } from "./support/bridge.js";
 import { runScript } from "./support/runner.js";
-import { OWNER_ID, ROOT_TOKEN, createRouterWorkspace, routerRegistry, routerWithWebhooks, runRouterCli, waitFor } from "./support/router.js";
+import { OWNER_ID, ROOT_TOKEN, createRouterWorkspace, rawRouterSocket, routerRegistry, routerWithWebhooks, runRouterCli, waitFor, writeProjectKey } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 import { startThreadSupervisor, supervisorEnv, supervisorStateDir, supervisorStatus, waitForThreadIdle } from "./support/thread-supervisor.js";
@@ -64,6 +64,17 @@ const clientRequests = (workspace, method) => agyEvents(workspace)
   .filter((event) => event.event === "client" && event.message.method === method).map((event) => event.message);
 const promptTexts = (workspace) => clientRequests(workspace, "session/prompt")
   .map((message) => message.params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n"));
+const turnStarts = (workspace) => agyEvents(workspace).filter((event) => event.event === "turn-start");
+const turnEnds = (workspace) => agyEvents(workspace).filter((event) => event.event === "turn-end");
+const steers = (workspace) => agyEvents(workspace).filter((event) => event.event === "steer");
+const steerRejections = (workspace) => agyEvents(workspace).filter((event) => event.event === "steer-rejected");
+const overlaps = (workspace) => agyEvents(workspace).filter((event) => event.event === "overlap");
+
+function registeredContextFile(workspace) {
+  const created = clientRequests(workspace, "session/new")[0];
+  const env = created?.params?.mcpServers?.[0]?.env ?? [];
+  return env.find((entry) => entry.name === "CCDM_REMINDER_CONTEXT_FILE")?.value ?? null;
+}
 
 async function supervised(workspace, extraEnv = {}) {
   await routerWithWebhooks(workspace, ["demo"]);
@@ -512,4 +523,276 @@ test("Gemini thread auto-compaction runs with turn_agent_started and preserves �
     "Auto-compaction started (context at 50% · 524.3k tokens, threshold 50%).",
     "**Error:** Auto-compaction failed.",
   ]);
+});
+
+test("mid-turn steer in a Gemini thread (bootstrap and post-restart) keeps turn_running true across handoff and never re-prepends the thread preamble", async () => {
+  const workspace = threadWorkspace();
+  const gateBoot = path.join(workspace.tmpDir, "gate-boot-steer");
+  const gateRestart = path.join(workspace.tmpDir, "gate-restart-steer");
+  const activityPath = path.join(workspace.routerStateDir, "launches", "demo", "threads", THREAD_ID, "activity.json");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { holdUntilFile: gateBoot, reply: "boot done", appendSteersToReply: true },
+      { holdUntilFile: gateRestart, reply: "restart done", appendSteersToReply: true },
+    ],
+  });
+  await supervised(workspace);
+  requestThread(workspace);
+  await threadRow(workspace, (row) => row.provider === "gemini");
+
+  // 1. Steer during the bootstrap turn.
+  threadMessage(workspace, "boot-message-1", "start parser fix");
+  await threadRow(workspace, (row) => row.state === "live");
+  await waitFor(() => turnStarts(workspace).length === 1, () => "bootstrap turn started", 15000);
+  await waitFor(
+    () => fs.existsSync(activityPath) && JSON.parse(fs.readFileSync(activityPath, "utf8")).turn_running === true,
+    () => "activity turn_running true during bootstrap",
+    10000,
+  );
+
+  threadMessage(workspace, "boot-steer-1", "also check edge cases");
+  await waitFor(() => steers(workspace).length === 1, () => "bootstrap steer delivered", 15000);
+  assert.equal(JSON.parse(fs.readFileSync(activityPath, "utf8")).turn_running, true);
+  assert.equal(turnStarts(workspace).length, 1);
+  assert.equal(turnEnds(workspace).length, 0);
+
+  const bootSteerReq = clientRequests(workspace, "session/prompt")[1];
+  assert.deepEqual(bootSteerReq.params.prompt.map((b) => b.text), ["also check edge cases"]);
+
+  fs.writeFileSync(gateBoot, "go");
+  await waitFor(
+    () => webhookPosts(workspace).some((post) => post.content === "boot done | also check edge cases"),
+    () => `boot steer reply: ${JSON.stringify(webhookPosts(workspace).map((p) => p.content))}`,
+    20000,
+  );
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  assert.equal(turnEnds(workspace).length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(activityPath, "utf8")).turn_running, false);
+
+  // 2. Restart thread: first prompt carries pendingThreadPreamble, steer into it must NOT re-prepend preamble.
+  const restarted = await runScript(workspace, "scripts/threads.sh", { args: ["restart", THREAD_ID], env: supervisorEnv(workspace) });
+  assert.equal(restarted.exitCode, 0, restarted.stderr || restarted.stdout);
+  await waitFor(() => clientRequests(workspace, "session/resume").length === 1, () => "resumed thread session", 20000);
+  await threadRow(workspace, (row) => row.state === "live", 20000);
+
+  threadMessage(workspace, "after-restart-1", "resume parser work");
+  await waitFor(() => turnStarts(workspace).length === 2, () => "post-restart turn started", 15000);
+  const restartBlocks = clientRequests(workspace, "session/prompt")[2].params.prompt.map((b) => b.text);
+  assert.equal(restartBlocks.length, 2, JSON.stringify(restartBlocks));
+  assert.match(restartBlocks[0], new RegExp(`serving the Discord thread "Fix flaky test" \\(thread ${THREAD_ID}\\)`));
+  assert.equal(restartBlocks[1], "resume parser work");
+
+  threadMessage(workspace, "after-restart-steer-1", "add logging too");
+  await waitFor(() => steers(workspace).length === 2, () => "post-restart steer delivered", 15000);
+  assert.equal(JSON.parse(fs.readFileSync(activityPath, "utf8")).turn_running, true);
+  assert.equal(turnStarts(workspace).length, 2);
+
+  const restartSteerBlocks = clientRequests(workspace, "session/prompt")[3].params.prompt.map((b) => b.text);
+  assert.deepEqual(restartSteerBlocks, ["add logging too"]);
+
+  fs.writeFileSync(gateRestart, "go");
+  await waitFor(
+    () => webhookPosts(workspace).some((post) => post.content === "restart done | add logging too"),
+    () => `restart steer reply: ${JSON.stringify(webhookPosts(workspace).map((p) => p.content))}`,
+    20000,
+  );
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  assert.equal(turnEnds(workspace).length, 2);
+  assert.deepEqual(overlaps(workspace), []);
+});
+
+test("guest steer into an agent-started Gemini thread turn clears turn_agent_started and settles guest's ⏳ to ✅ without creating reminder context", async () => {
+  const MARKS = ["⏳", "✅", "⚠️"];
+  const FAST_MARKS = { CCDM_THREAD_STATUS_TICK_S: "0.1", CCDM_THREAD_STATUS_SETTLE_S: "0.3", CCDM_THREAD_TURN_MARKS: "1" };
+  const shownMarks = (ws) => {
+    const count = new Map();
+    for (const reaction of discord(ws).reactions ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) + 1);
+      }
+    }
+    for (const reaction of discord(ws).reactionDeletes ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) - 1);
+      }
+    }
+    return [...count].filter(([, times]) => times > 0).map(([key]) => key).sort();
+  };
+
+  const workspace = createRouterWorkspace({
+    ...routerRegistry({
+      demo: {
+        channel_id: "demo-channel",
+        type: "claude",
+        transport: "router",
+        guest_user_ids: ["guest-id"],
+        screen_name: "demo_claude",
+        assignment_generation: "gen-demo",
+      },
+      beta: {
+        channel_id: "beta-channel",
+        type: "claude",
+        transport: "router",
+        agent_message_targets: ["demo"],
+      },
+    }),
+    root_channels: ["root-channel"],
+  });
+  updateRegistry(workspace, (reg) => {
+    reg.projects.demo.path = workspace.tmpDir;
+    reg.projects.beta.path = workspace.tmpDir;
+  });
+
+  const gateAgent = path.join(workspace.tmpDir, "gate-guest-steer-agent");
+  const activityPath = path.join(workspace.routerStateDir, "launches", "demo", "threads", THREAD_ID, "activity.json");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { reply: "boot ok" },
+      { holdUntilFile: gateAgent, reply: "handled guest steer", appendSteersToReply: true },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+  await startThreadSupervisor(workspace, { env: { CCDM_AGY_BIN: fakeAgyBin(workspace), ...FAST_MARKS } });
+
+  writeProjectKey(workspace, "beta", "beta-thread-guest-key");
+  const betaSocket = await rawRouterSocket(workspace);
+  betaSocket.send({
+    type: "hello",
+    v: 1,
+    role: "project",
+    project: "beta",
+    key: "beta-thread-guest-key",
+    capabilities: ["agent_messages"],
+  });
+  await waitFor(() => betaSocket.frames.some((f) => f.type === "hello_ok"), () => "beta hello_ok", 10000);
+
+  requestThread(workspace);
+  await threadRow(workspace, (row) => row.provider === "gemini");
+  threadMessage(workspace, "boot-message-1", "start thread");
+  await threadRow(workspace, (row) => row.state === "live");
+  await waitFor(() => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅"]), () => "boot settled", 20000);
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+
+  const threadContextFile = registeredContextFile(workspace);
+  assert.ok(threadContextFile, "expected thread reminder context file in MCP config");
+
+  // Beta sends an Agent Request to the Gemini thread.
+  betaSocket.send({
+    type: "request",
+    id: "req-guest-1",
+    op: "agent_request",
+    args: { target: `demo/${THREAD_ID}`, text: "Run background check", idempotency_key: "thread-guest-steer-1" },
+  });
+  await waitFor(() => betaSocket.frames.some((f) => f.type === "response" && f.id === "req-guest-1" && f.ok), () => "agent_request ok", 10000);
+  await waitFor(() => turnStarts(workspace).length === 2, () => "agent-started thread turn started", 15000);
+  await waitFor(
+    () => {
+      const a = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+      return a.turn_running === true && a.turn_agent_started === true;
+    },
+    () => "agent-started activity.json",
+    10000,
+  );
+  assert.equal(fs.existsSync(threadContextFile), false, "agent-started turn must have no reminder context");
+
+  // Guest steers into the agent-started thread turn: clears turn_agent_started (thread driver) without creating reminder context.
+  threadMessage(workspace, "guest-steer-1", "also inspect metrics", { id: "guest-id", username: "Guest" });
+  await waitFor(() => steers(workspace).length === 1, () => "guest steer delivered", 15000);
+  await waitFor(
+    () => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅", "guest-steer-1 ⏳"]),
+    () => `guest steer ⏳: ${JSON.stringify(shownMarks(workspace))}`,
+    15000,
+  );
+  const duringGuestSteer = JSON.parse(fs.readFileSync(activityPath, "utf8"));
+  assert.equal(duringGuestSteer.turn_running, true);
+  assert.equal(Boolean(duringGuestSteer.turn_agent_started), false);
+  assert.equal(fs.existsSync(threadContextFile), false, "guest steer must not create activeReminderContext");
+
+  fs.writeFileSync(gateAgent, "go");
+  await waitFor(
+    () => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅", "guest-steer-1 ✅"]),
+    () => `guest steer ✅: ${JSON.stringify(shownMarks(workspace))}`,
+    20000,
+  );
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  assert.equal(fs.existsSync(threadContextFile), false, "guest steer must still have no activeReminderContext after turn");
+  assert.ok(webhookPosts(workspace).some((p) => p.content === "handled guest steer | also inspect metrics"));
+});
+
+test("steer rejection in a Gemini thread while an ordinary turn is active queues the follow-up and settles Thread Supervisor ⏳ cleanly", async () => {
+  const MARKS = ["⏳", "✅", "⚠️"];
+  const FAST_MARKS = { CCDM_THREAD_STATUS_TICK_S: "0.1", CCDM_THREAD_STATUS_SETTLE_S: "0.3", CCDM_THREAD_TURN_MARKS: "1" };
+  const shownMarks = (ws) => {
+    const count = new Map();
+    for (const reaction of discord(ws).reactions ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) + 1);
+      }
+    }
+    for (const reaction of discord(ws).reactionDeletes ?? []) {
+      const emoji = decodeURIComponent(reaction.emoji);
+      if (reaction.channelId === THREAD_ID && MARKS.includes(emoji)) {
+        const key = `${reaction.messageId} ${emoji}`;
+        count.set(key, (count.get(key) ?? 0) - 1);
+      }
+    }
+    return [...count].filter(([, times]) => times > 0).map(([key]) => key).sort();
+  };
+
+  const workspace = threadWorkspace();
+  const gateP1 = path.join(workspace.tmpDir, "gate-reject-p1");
+  const gateP2 = path.join(workspace.tmpDir, "gate-reject-p2");
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { reply: "boot done" },
+      { holdUntilFile: gateP1, rejectSteer: true, reply: "p1 done" },
+      { holdUntilFile: gateP2, reply: "p2 done" },
+    ],
+  });
+  await supervised(workspace, FAST_MARKS);
+  requestThread(workspace);
+  await threadRow(workspace, (row) => row.provider === "gemini");
+
+  threadMessage(workspace, "boot-message-1", "start");
+  await threadRow(workspace, (row) => row.state === "live");
+  await waitFor(() => JSON.stringify(shownMarks(workspace)) === JSON.stringify(["boot-message-1 ✅"]), () => "boot settled", 20000);
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+
+  // Start ordinary P1, then send owner-2 which agy rejects as a steer -> queues behind P1.
+  threadMessage(workspace, "owner-1", "first task");
+  await waitFor(() => turnStarts(workspace).length === 2, () => "P1 started", 15000);
+  await waitFor(() => shownMarks(workspace).includes("owner-1 ⏳"), () => "owner-1 ⏳", 15000);
+
+  threadMessage(workspace, "owner-2", "follow-up rejected steer");
+  await waitFor(() => steerRejections(workspace).length === 1, () => "steer rejected", 15000);
+  await waitFor(() => shownMarks(workspace).includes("owner-2 ⏳"), () => "owner-2 ⏳", 15000);
+  assert.equal(turnStarts(workspace).length, 2);
+
+  // Release P1 -> queued owner-2 starts Turn 3; release P2 -> both replies post and no ⏳ is stranded.
+  fs.writeFileSync(gateP1, "go");
+  await waitFor(() => turnStarts(workspace).length === 3, () => "queued owner-2 started Turn 3", 15000);
+  fs.writeFileSync(gateP2, "go");
+  await waitFor(() => turnEnds(workspace).length === 3, () => "all 3 turns ended", 15000);
+  await waitForThreadIdle(workspace, "demo", THREAD_ID);
+  await waitFor(
+    () => shownMarks(workspace).includes("owner-2 ✅") && !shownMarks(workspace).some((m) => m.endsWith("⏳")),
+    () => `marks settled with no stranded ⏳: ${JSON.stringify(shownMarks(workspace))}`,
+    15000,
+  );
+
+  const row = await threadRow(workspace);
+  assert.equal(row.whose_turn, "owner");
+  assert.equal(row.turn_outcome, "completed");
+  assert.deepEqual(webhookPosts(workspace).map((p) => p.content), ["boot done", "p1 done", "p2 done"]);
+  assert.equal(steerRejections(workspace).length, 1);
+  assert.deepEqual(overlaps(workspace), []);
 });
