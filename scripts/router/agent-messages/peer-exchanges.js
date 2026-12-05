@@ -669,7 +669,12 @@ function createPeerExchanges({
     const table = getTable?.() ?? null;
     const targetRoute = table?.projects?.get(rawTarget.project) ?? null;
     const acceptKey = `${fromMachine}:${rawFrom.project}`;
-    if (!targetRoute || targetRoute.remote || !targetRoute.agent_message_accepts?.has(acceptKey)) {
+    const accepted = Boolean(
+      targetRoute
+      && !targetRoute.remote
+      && (targetRoute.agent_message_accepts?.has(acceptKey) || table?.agentMessagePolicy?.allow_all_peers),
+    );
+    if (!accepted) {
       await refuseInbound({
         code: "not_accepted",
         emoji: PEER_MARK_NOT_ACCEPTED,

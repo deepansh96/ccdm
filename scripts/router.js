@@ -102,6 +102,9 @@ async function serve() {
   async function routeThreadMessage(message, thread) {
     const routed = classifyMessage(table, message, thread);
     if (routed) attachments.remember(routed.event);
+    if (routed?.thread && routed.event?.event === "message") {
+      server.noteConversationHumanInput(thread.thread_id, routed.event.author, { isMessage: true });
+    }
     const delivered = Boolean(routed?.thread) && server.deliverThread(thread.thread_id, routed.event);
     const supervised = server.deliverSupervisor(supervisedMessage(table, message, thread, delivered));
     if (!routed || delivered) return;
@@ -134,6 +137,9 @@ async function serve() {
         if (!server.deliverSupervisor(routed.event)) await markOffline(routed.route.channel_id, message.id);
         return;
       }
+      if (!routed.root && routed.event?.event === "message") {
+        server.noteConversationHumanInput(routed.route.channel_id, routed.event.author, { isMessage: true });
+      }
       if (routed.root ? server.deliverRoot(routed.event) : server.deliver(routed.route.project, routed.event)) return;
       // A project without `webhook_id` is not migrated yet and may still be
       // served by its old pool bot, so its message is dropped without a mark.
@@ -159,12 +165,16 @@ async function serve() {
         // observer. One on a root-bot message (a supervisor notice, the
         // `/config` confirmation, root's reply) is never the thread session's.
         const { project, thread_id: threadId } = routed.route;
-        if (!routed.event.message_from_bot) server.deliverThread(threadId, routed.event);
+        if (!routed.event.message_from_bot) {
+          server.noteConversationHumanInput(threadId, routed.event.user, { isMessage: false });
+          server.deliverThread(threadId, routed.event);
+        }
         server.deliverSupervisor({ ...routed.event, event: "thread_reaction", project, thread_id: threadId });
         return void server.deliverObserver({ ...routed.event, project, conversation_id: threadId, thread_id: threadId });
       }
       // Root-channel reactions are root's alone: no project or observer sees them.
       if (routed.root) return void server.deliverRoot(routed.event);
+      server.noteConversationHumanInput(routed.route.channel_id, routed.event.user, { isMessage: false });
       server.deliver(routed.route.project, routed.event);
       server.deliverObserver({ ...routed.event, project: routed.route.project });
     } catch (error) {
@@ -312,13 +322,28 @@ async function status(json = false) {
     console.log(`  ${violation.at} project=${violation.project} op=${violation.op} target=${violation.target}`);
   }
   if (result.agent_messages) {
-    const { ledger, open_requests: openRequests, recent_refusals: recentRefusals } = result.agent_messages;
+    const {
+      ledger,
+      policy,
+      open_requests: openRequests,
+      pending_approvals: pendingApprovals = [],
+      recent_refusals: recentRefusals,
+    } = result.agent_messages;
     console.log(ledger.ok ? "agent messages: ledger ok"
       : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
+    if (policy && (policy.allow_all_local || policy.allow_all_peers)) {
+      console.log(`agent message policy: local=${policy.allow_all_local ? "on" : "off"} peers=${policy.allow_all_peers ? "on" : "off"}`);
+    }
     console.log(`open agent requests: ${openRequests.length}`);
     for (const req of openRequests) {
       const peerState = req.peer_state ? ` peer_state=${req.peer_state}` : "";
       console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at} depth=${req.depth}${peerState}`);
+    }
+    if (pendingApprovals.length > 0) {
+      console.log(`pending agent approvals: ${pendingApprovals.length}`);
+      for (const req of pendingApprovals) {
+        console.log(`  ${req.request_id} from=${formatAgentConversation(req.from)} to=${formatAgentConversation(req.to)} opened_at=${req.opened_at} expires_at=${req.expires_at}`);
+      }
     }
     console.log(`recent agent refusals: ${recentRefusals.length}`);
     for (const refusal of recentRefusals) {

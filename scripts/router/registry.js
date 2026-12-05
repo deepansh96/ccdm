@@ -24,6 +24,11 @@ const DEFAULT_AGENT_MESSAGE_LIMITS = Object.freeze({
   max_characters: 4000,
 });
 const AGENT_MESSAGE_LIMIT_KEYS = new Set(Object.keys(DEFAULT_AGENT_MESSAGE_LIMITS));
+const DEFAULT_AGENT_MESSAGE_POLICY = Object.freeze({
+  allow_all_local: false,
+  allow_all_peers: false,
+});
+const AGENT_MESSAGE_POLICY_KEYS = new Set(Object.keys(DEFAULT_AGENT_MESSAGE_POLICY));
 
 // On Windows an open can fail for a moment while a writer replaces the file. A
 // reload that gave up there would keep a stale routing table.
@@ -113,6 +118,19 @@ function validateRegistry(registry) {
           problems.push(`agent_message_limits: unknown key ${key}`);
         } else if (!Number.isInteger(value) || value < 1) {
           problems.push(`agent_message_limits.${key} must be a positive integer`);
+        }
+      }
+    }
+  }
+  if (registry.agent_message_policy !== undefined) {
+    if (!isObject(registry.agent_message_policy)) {
+      problems.push("agent_message_policy must be an object of booleans");
+    } else {
+      for (const [key, value] of Object.entries(registry.agent_message_policy)) {
+        if (!AGENT_MESSAGE_POLICY_KEYS.has(key)) {
+          problems.push(`agent_message_policy: unknown key ${key}`);
+        } else if (typeof value !== "boolean") {
+          problems.push(`agent_message_policy.${key} must be a boolean`);
         }
       }
     }
@@ -271,6 +289,10 @@ function buildRoutingTable(registry) {
     agentMessageLimits: {
       ...DEFAULT_AGENT_MESSAGE_LIMITS,
       ...(isObject(registry.agent_message_limits) ? registry.agent_message_limits : {}),
+    },
+    agentMessagePolicy: {
+      ...DEFAULT_AGENT_MESSAGE_POLICY,
+      ...(isObject(registry.agent_message_policy) ? registry.agent_message_policy : {}),
     },
   };
 }

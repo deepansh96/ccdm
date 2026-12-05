@@ -19,7 +19,7 @@ edges:
     condition: when registering or deregistering a project that may have stale grants
   - target: patterns/root-commands.md
     condition: for root's full everyday command list
-last_updated: 2026-11-30
+last_updated: 2026-12-06
 ---
 
 # Manage Agent Message Grants And Accepts
@@ -57,8 +57,18 @@ Project sessions never edit Grants or Accepts, and root never hand-edits `agent_
 
 ### List Grants and Accepts and clean up stale entries
 1. Run `scripts/ccdm agent-messages list` (or `scripts/ccdm agent-messages list <project>` to filter both Grants and Accepts involving one project, and add `--json` to include Grants and Accepts in JSON).
-2. Grants print as `from -> to`; Accepts print as `from => to (accept)`. Any entry naming an unregistered local target or an unknown peer label is flagged `(stale)`.
+2. Grants print as `from -> to`; Accepts print as `from => to (accept)`. When global allow-all policy is enabled, text output starts with a `policy:` summary line. Any entry naming an unregistered local target or an unknown peer label is flagged `(stale)`.
 3. Revoke stale entries with `scripts/ccdm agent-messages revoke <from> <stale_target>` (Grant) or `scripts/ccdm agent-messages revoke <stale_peer_source> <local_project>` (Accept).
+
+### Global allow-all policy (`agent_message_policy`)
+1. Show current policy: `scripts/ccdm agent-messages policy [--json]`.
+2. Toggle local allow-all, peer allow-all, or both:
+   - `scripts/ccdm agent-messages policy --local on|off`
+   - `scripts/ccdm agent-messages policy --peers on|off`
+   - `scripts/ccdm agent-messages policy --all on|off`
+3. Local allow-all lets every local non-`remote:` channel and thread message any other local non-`remote:` channel or thread (including same-project channel ↔ thread). Peer allow-all lets local projects send to and accept from any configured Peer Machine (two-sided: each receiving Peer Machine also needs `--peers on` or explicit accepts). Root and `remote:` projects remain excluded.
+4. Projects with `guest_user_ids` are not blocked from global allow-all policies: owner turns send immediately, while guest-triggered policy sends pause for owner-only click-to-approve (**✓ Approve** / **✕ Deny**) in Discord.
+5. No Router or session restart is needed: the Router hot-reloads `agent_message_policy` immediately.
 
 ## Gotchas
 - Grants and Accepts are one-way: allowing `alpha` to message `win:beta-win` does not let `win:beta-win` send requests to `alpha`, and accepting `win:beta-win` on `alpha` does not grant `alpha` to send to `win:beta-win` (replies to an open request need neither).
