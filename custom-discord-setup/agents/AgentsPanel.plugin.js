@@ -1,7 +1,7 @@
 /**
  * @name AgentsPanel
  * @author CCDM
- * @version 1.5.1
+ * @version 1.5.2
  * @description Floating "Agents" inbox panel (Problems, New reply, Working, Your turn (seen), Older), channel-header bar with "Where was I" thread memory card (goal, per-thread notes, last asked/answer, grouped links, media shelf), status dots on thread rows / pins / panes, finished-turn alerts, and main-chat command bar with CCDM "/" command builder from local CCDM state. Reads a local JSON file; makes no network requests beyond Discord's own user-triggered message fetch.
  */
 
@@ -1423,13 +1423,11 @@ module.exports = class AgentsPanel {
         const generated = this.data && this.data.generated_at ? Date.parse(this.data.generated_at) : NaN;
         const stale = !isNaN(generated) && (now - generated) > STALE_MS;
         const isChannel = conv.kind === "channel";
-        const statusText = isChannel ? "" : statusWord(conv, now);
         const modelText = isChannel ? "" : fullModelLabel(conv);
         const ctxLevel = pct === null ? "" : pct >= CTX_RED ? "red" : pct >= CTX_AMBER ? "amber" : "ok";
         const compactCmd = compactPhraseFor(conv);
-        const dk = isChannel ? "" : this.dotKindFor(conv, now);
 
-        const key = JSON.stringify([cid, conv.kind, conv.status, dk, statusText, modelText, pct, ctxLevel, compactCmd, stale, conv.stop_reason || "", !!this.whereEl]);
+        const key = JSON.stringify([cid, conv.kind, conv.status, modelText, pct, ctxLevel, compactCmd, stale, conv.stop_reason || "", !!this.whereEl]);
         if (this.strip && this.strip.parentNode === found.children && this.strip.nextSibling === null && key === this.stripKey) return;
 
         if (!this.strip) {
@@ -1454,27 +1452,17 @@ module.exports = class AgentsPanel {
             this.strip.classList.toggle("ap-strip-stale", stale);
             this.strip.classList.toggle("ap-strip-channel", isChannel);
 
-            if (!isChannel) {
-                const st = el("span", "ap-strip-st");
-                st.appendChild(el("span", "ap-strip-dot ap-dk-" + dk));
-                st.appendChild(el("span", "ap-strip-word", statusText));
-                const tipParts = [statusText];
-                if (modelText) tipParts.push(modelText);
+            if (!isChannel && modelText) {
+                const mod = el("span", "ap-strip-model", modelText);
+                const tipParts = [modelText];
                 if (conv.stop_reason) tipParts.push(stopReasonText(conv.stop_reason));
                 if (stale) tipParts.push(staleText(generated));
-                st.title = tipParts.join("\n");
-                this.strip.appendChild(st);
-
-                if (modelText) {
-                    this.strip.appendChild(el("span", "ap-strip-div ap-strip-div-model", "|"));
-                    const mod = el("span", "ap-strip-model", modelText);
-                    mod.title = modelText;
-                    this.strip.appendChild(mod);
-                }
+                mod.title = tipParts.join("\n");
+                this.strip.appendChild(mod);
             }
 
             if (pct !== null) {
-                if (!isChannel) this.strip.appendChild(el("span", "ap-strip-div ap-strip-div-ctx", "|"));
+                if (!isChannel && modelText) this.strip.appendChild(el("span", "ap-strip-div ap-strip-div-ctx", "|"));
                 const btn = el("button", "ap-ctx ap-ctx-" + ctxLevel);
                 btn.type = "button";
                 btn.setAttribute("data-act", "compact");
@@ -1489,7 +1477,7 @@ module.exports = class AgentsPanel {
             }
 
             if (!isChannel) {
-                this.strip.appendChild(el("span", "ap-strip-div ap-strip-div-where", "|"));
+                if (modelText || pct !== null) this.strip.appendChild(el("span", "ap-strip-div ap-strip-div-where", "|"));
                 const wb = el("button", "ap-where-btn" + (this.whereEl ? " ap-on" : ""));
                 wb.type = "button";
                 wb.setAttribute("data-act", "where-was-i");
@@ -1509,8 +1497,8 @@ module.exports = class AgentsPanel {
 
     // Deterministically cap and compact our strip from Discord's title & toolbar rects (never reading .pc-row)
     // so pinned chips keep room without any layout feedback loop.
-    // Crowding order: (c1) move model to tooltip -> (c2) compact "Where was I" to icon -> (c3) show context as "NN%" only;
-    // the coloured status dot always remains visible.
+    // Crowding order: (c2) compact "Where was I" to icon -> (c3) show context as "NN%" only;
+    // provider/model/effort/account always stays visible and wraps onto additional lines if needed.
     fitStrip() {
         if (!this.strip || !this.strip.isConnected) return;
         const parent = this.strip.parentElement;
@@ -1523,20 +1511,23 @@ module.exports = class AgentsPanel {
             const r = child.getBoundingClientRect();
             if (r.width > 0 && r.height > 0) titleRight = Math.max(titleRight, r.right);
         }
-        const gap = Math.max(0, pr.right - titleRight - 10);
-        const reserve = hasPins ? Math.min(110, Math.round(gap * 0.24)) : 10;
-        const cap = Math.max(120, Math.min(430, Math.floor(gap - reserve)));
-        if (hasPins) {
-            const val = cap + "px";
-            if (this.strip.style.maxWidth !== val) this.strip.style.maxWidth = val;
-        } else if (this.strip.style.maxWidth) {
-            this.strip.style.maxWidth = "";
+        const sameLineGap = Math.max(0, pr.right - titleRight - 10);
+        const minSameLine = hasPins ? 160 : 200;
+        const wrapped = pr.width > 0 && sameLineGap < minSameLine;
+        this.strip.classList.toggle("ap-strip-wrapped", wrapped);
+        let cap;
+        if (wrapped) {
+            cap = Math.max(80, Math.floor(pr.width - 4));
+        } else {
+            const reserve = hasPins ? Math.min(110, Math.round(sameLineGap * 0.24)) : 4;
+            const raw = Math.floor(sameLineGap - reserve);
+            cap = hasPins ? Math.max(120, Math.min(430, raw)) : Math.max(80, raw);
         }
+        const val = cap + "px";
+        if (this.strip.style.maxWidth !== val) this.strip.style.maxWidth = val;
         const isChannel = this.strip.classList.contains("ap-strip-channel");
-        const avail = hasPins ? cap : Math.floor(gap - reserve);
-        this.strip.classList.toggle("ap-strip-c1", !isChannel && avail < 340);
-        this.strip.classList.toggle("ap-strip-c2", !isChannel && avail < 255);
-        this.strip.classList.toggle("ap-strip-c3", !isChannel && avail < 190);
+        this.strip.classList.toggle("ap-strip-c2", !isChannel && cap < 340);
+        this.strip.classList.toggle("ap-strip-c3", !isChannel && cap < 230);
     }
 
     // Shared box-insert path (reused by header bar compact click, command-bar chips, and "/" builder).
@@ -1993,6 +1984,7 @@ module.exports = class AgentsPanel {
             this._dropSlot = null;
             dkDock().attach("agents", {el: root, order: 40, flex: "1 1 0", minH: 180, restore: !!this._dkStart, slot: dropSlot});
             this.updateCovered();
+            this.fitStrip();
             if (this.whereEl) this.positionWhereCard();
             this.syncToastOffset();
             return;
@@ -4867,25 +4859,21 @@ html[data-cv-nosidebar] .ap-root.ap-collapsed .ap-orb { transform: scale(0.75); 
 .ap-root :focus-visible { outline: 2px solid var(--ap-accent-hi); outline-offset: -2px; }
 
 /* ---- conversation strip in Discord's channel header -------------------------------------- */
-.ap-strip { flex: 0 1 auto; min-width: 0; max-width: min(460px, 60%); height: 24px; margin-left: 10px; padding: 0 7px;
-  display: inline-flex; align-items: center; gap: 6px; border-radius: 12px; box-sizing: border-box;
+section[class*="title_"]:has(.ap-strip) { height: auto !important; min-height: 49px; }
+div[class*="upperContainer_"]:has(.ap-strip) { padding-top: 4px; padding-bottom: 4px; align-items: center; }
+div[class*="children_"]:has(> .ap-strip) { height: auto !important; min-height: 32px; flex-wrap: wrap; row-gap: 4px; overflow: visible; }
+.ap-strip { flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 24px; height: auto; margin-left: 10px; padding: 3px 8px;
+  display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px; border-radius: 12px; box-sizing: border-box;
   background: rgba(15, 20, 26, 0.88); border: 1px solid rgba(255, 255, 255, 0.11);
-  color: #e4e9ee; font: 500 11.5px/1 var(--main-font, "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif);
-  font-variant-numeric: tabular-nums; white-space: nowrap; user-select: none; overflow: hidden;
+  color: #e4e9ee; font: 500 11.5px/1.25 var(--main-font, "gg sans", "Helvetica Neue", Helvetica, Arial, sans-serif);
+  font-variant-numeric: tabular-nums; user-select: none;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28); }
+.ap-strip.ap-strip-wrapped { margin-left: 0; flex-basis: 100%; }
 .ap-strip.ap-strip-channel { padding: 0 6px; }
 .ap-strip.ap-strip-stale { border-color: rgba(243, 178, 62, 0.45); opacity: 0.82; }
-.ap-strip .ap-strip-st { flex: 0 1 auto; min-width: 0; overflow: hidden; display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: #f1f5f8; }
-.ap-strip .ap-strip-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.ap-strip .ap-strip-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #8a95a3; }
-.ap-strip .ap-dk-working { border-radius: 50%; background: #58a6ff; box-shadow: 0 0 6px rgba(88, 166, 255, 0.6); }
-.ap-strip .ap-dk-new-reply { border-radius: 50%; background: #3fcf8e; box-shadow: 0 0 6px rgba(63, 207, 142, 0.55); }
-.ap-strip .ap-dk-read-turn { border-radius: 50%; background: transparent; box-shadow: inset 0 0 0 1.8px #3fcf8e; }
-.ap-strip .ap-dk-problem { border-radius: 2px; background: linear-gradient(#fff, #fff) center / 62% 1.6px no-repeat, #f2565c; box-shadow: 0 0 6px rgba(242, 86, 92, 0.55); }
-.ap-strip .ap-dk-paused { border-radius: 2px; background: transparent; box-shadow: inset 0 0 0 1.6px #f3b23e; }
-.ap-strip .ap-dk-no-session { border-radius: 50%; background: transparent; box-shadow: inset 0 0 0 1.5px #8a95a3; }
 .ap-strip .ap-strip-div { flex: none; color: rgba(255, 255, 255, 0.2); font-size: 10px; }
-.ap-strip .ap-strip-model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #b7c1cb; font-size: 11px; }
+.ap-strip .ap-strip-model { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere;
+  color: #e4e9ee; font-size: 11.5px; font-weight: 600; line-height: 1.25; }
 .ap-strip .ap-ctx { all: unset; box-sizing: border-box; flex: none; display: inline-flex; align-items: center; gap: 5px;
   height: 18px; padding: 0 4px; border-radius: 6px; cursor: pointer;
   transition: background-color 120ms ease; }
@@ -4906,8 +4894,7 @@ html[data-cv-nosidebar] .ap-root.ap-collapsed .ap-orb { transform: scale(0.75); 
 .ap-strip .ap-where-btn:hover, .ap-strip .ap-where-btn.ap-on { color: #fff; background: rgba(42, 157, 143, 0.48); border-color: rgba(69, 194, 177, 0.65); }
 .ap-strip .ap-where-btn:focus-visible { outline: 1.5px solid #45c2b1; outline-offset: 1px; }
 .ap-strip .ap-wb-ico { font-size: 11px; line-height: 1; }
-/* W6 narrow header crowding order: c1 hides model (in tooltip) -> c2 iconizes Where was I -> c3 hides context track ("NN%" only); status dot always stays */
-.ap-strip.ap-strip-c1 .ap-strip-model, .ap-strip.ap-strip-c1 .ap-strip-div-model { display: none; }
+/* Narrow header crowding order: c2 iconizes Where was I -> c3 hides context track ("NN%" only); provider/model/effort/account always stays visible and wraps */
 .ap-strip.ap-strip-c2 .ap-wb-txt { display: none; }
 .ap-strip.ap-strip-c2 .ap-where-btn { padding: 0 5px; }
 .ap-strip.ap-strip-c3 .ap-ctx-track { display: none; }
