@@ -602,7 +602,7 @@ Each provider keeps its login, configuration and saved conversations in a **home
 
 ### Claude homes
 
-A project's `claude_home` is the `CLAUDE_CONFIG_DIR` its session runs with. Log in to an extra home by running `claude` once with `CLAUDE_CONFIG_DIR` set to it. The top-level `claude_accounts` map (alias → Claude home) lets a thread's `--account` or `/config account=` name a home by alias, and names that home in the Usage Report; a thread without one uses the project's `claude_home`, then the default.
+A project's `claude_home` is the `CLAUDE_CONFIG_DIR` its session runs with. Log in to an extra home by running `claude` once with `CLAUDE_CONFIG_DIR` set to it, and symlink your user-level global `AGENTS.md` (outside any repo checkout) to `<claude_home>/CLAUDE.md` so the new home shares your global instructions. The top-level `claude_accounts` map (alias → Claude home) lets a thread's `--account` or `/config account=` name a home by alias, and names that home in the Usage Report; a thread without one uses the project's `claude_home`, then the default.
 
 ### Codex Accounts
 
@@ -639,7 +639,7 @@ CODEX_HOME=$HOME/.codex-secondary codex login
 CODEX_HOME=$HOME/.codex-secondary codex login status
 ```
 
-Do not use `--with-api-key` for a subscription account. Keep each `auth.json` private.
+Do not use `--with-api-key` for a subscription account. Keep each `auth.json` private, and symlink your user-level global `AGENTS.md` (outside any repo checkout) into `<codex_home>/AGENTS.md` (for API-key homes created by `scripts/setup-codex-*.py`, create the symlink after the helper runs).
 
 #### Precedence and legacy compatibility
 
@@ -781,7 +781,7 @@ python3 scripts/setup-codex-openrouter.py --home ~/.codex-openrouter --rotate-ke
 
 ### Gemini accounts
 
-agy keeps its Google sign-in under `$HOME/.gemini`, so a second account is a second home folder. Sign in there once with `mkdir ~/.agy-work && HOME=~/.agy-work agy`, and trust the CCDM checkout when asked. Then name the homes in the registry and pick one per project with `gemini_account` (unset, agy runs under your own home):
+agy keeps its Google sign-in under `$HOME/.gemini`, so a second account is a second home folder. Sign in there once with `mkdir -p ~/.agy-work/.gemini && HOME=~/.agy-work agy`, trust the CCDM checkout when asked, and symlink your user-level global `AGENTS.md` (outside any repo checkout) to `~/.agy-work/.gemini/AGENTS.md` so `agy` loads your global instructions there too. Then name the homes in the registry and pick one per project with `gemini_account` (unset, agy runs under your own home):
 
 ```json
 "gemini_accounts": { "agy-main": "~", "agy-work": "~/.agy-work" },

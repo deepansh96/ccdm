@@ -42,11 +42,12 @@ Run them with the Bash tool from the CCDM checkout.
      hashed Keychain item and a project with no `claude_home` reads the plain one
      (see Gotchas).
    - Windows: both kinds read the same `.credentials.json` in `~/.claude`.
-2. Status only, no mutation: `CLAUDE_CONFIG_DIR=<home> claude auth status`. If creating a brand-new Claude home, ensure `<home>/CLAUDE.md` is symlinked to the machine's global `AGENTS.md` instruction file (on Windows, symlink or hard link/synced copy) before starting sessions. It
+2. Status only, no mutation: `CLAUDE_CONFIG_DIR=<home> claude auth status`. It
    prints `loggedIn`, `authMethod`, `configDirectory` (confirms which home was
    checked), and for claude.ai logins the email, org, and `subscriptionType`.
    For `~/.claude`, also run `claude auth status` without the variable to check
    the plain item.
+   - If you are creating a brand-new Claude home directory before logging in (step 4), link the user's machine-wide global `AGENTS.md` (not this repo's `AGENTS.md`; see `.mex/context/session-management.md` `## Account Home Global Instructions`) to `<home>/CLAUDE.md` before starting sessions.
 3. Confirm for real with a cheap turn, because status alone has been wrong in
    both directions: `CLAUDE_CONFIG_DIR=<home> claude -p "Reply with exactly: OK"
    --output-format json` and read `is_error` / `result` / `total_cost_usd`.
@@ -127,6 +128,7 @@ Run them with the Bash tool from the CCDM checkout.
   and the step-3 turn to check a login.
 
 ## Verify
+- [ ] For any newly created Claude home, `<home>/CLAUDE.md` is linked to the user's machine-wide global `AGENTS.md` (not this repo's `AGENTS.md`).
 - [ ] `claude auth status` for the home shows `loggedIn: true`, the intended `configDirectory`, and the intended email/org.
 - [ ] A real `claude -p` turn returns `is_error: false` with the expected text, both with and without the variable when both kinds of `~/.claude` projects are affected.
 - [ ] No credential contents or keychain material were printed or shared.

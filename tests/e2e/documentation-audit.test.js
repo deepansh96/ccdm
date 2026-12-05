@@ -655,6 +655,18 @@ test("CLAUDE.md and .mex/AGENTS.md stay symlinks to AGENTS.md", () => {
   const listed = spawnSync("git", ["ls-files", "-s", "CLAUDE.md", ".mex/AGENTS.md"], { encoding: "utf8" }).stdout;
   assert.match(listed, /^120000 \S+ 0\tCLAUDE\.md$/m);
   assert.match(listed, /^120000 \S+ 0\t\.mex\/AGENTS\.md$/m);
+  for (const file of [
+    "AGENTS.md",
+    ".mex/context/session-management.md",
+    ".mex/patterns/manage-claude-home-login.md",
+    ".mex/patterns/setup-chatgpt-codex-account.md",
+    ".mex/patterns/setup-openrouter-codex.md",
+    ".mex/patterns/setup-deepseek-codex.md",
+    ".mex/patterns/setup-mimo-codex.md",
+  ]) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.match(content, /machine-wide global `AGENTS\.md`/, `${file} must document linking the machine-wide global AGENTS.md into new account homes`);
+  }
 });
 
 // --- The session skills and the rest of root's template ---------------------
